@@ -491,6 +491,7 @@ impl AnimeScanner {
                     size_bytes: file.size_bytes,
                     group,
                     special,
+                    special_index: None,
                 };
                 (media_file, season)
             })
@@ -522,6 +523,16 @@ impl AnimeScanner {
         // 解析不到集号的文件（SP / NCOP / 剧场版等）排在已解析最大集号之后顺延编号，
         // 避免与正片集号撞车导致进度互相覆盖。
         fill_missing_episodes(&mut files);
+
+        // 附属内容独立编号：正片 1..N 之后，特典 / NCOP / 图集从 1 重新数，
+        // 界面显示「特典 3」。`episode` 仍是全局唯一的进度键，两者不冲突。
+        let mut special_index = 0_u32;
+        for file in files.iter_mut() {
+            if file.special {
+                special_index += 1;
+                file.special_index = Some(special_index);
+            }
+        }
 
         Ok(MediaProbe {
             file_count: files.len(),
@@ -1257,6 +1268,60 @@ mod tests {
         let episodes: Vec<Option<u32>> = probe.files.iter().map(|file| file.episode).collect();
         assert_eq!(episodes, [Some(1), Some(2), Some(3), Some(4)]);
         assert_eq!(probe.episode_hint.as_deref(), Some("E01–E04"));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn probe_offsets_episodes_across_three_seasons() {
+        let root = temp_root("probe-three-seasons");
+        let show = root.join("Show");
+        // R15 之后「多个季目录」会被拆成多个条目，所以多季偏移只剩「同一目录平铺」这种形态。
+        for season in 1..=3 {
+            for episode in 1..=12 {
+                touch(&show, &format!("Show S{season:02}E{episode:02}.mkv"));
+            }
+        }
+
+        let scanner = AnimeScanner::new().expect("scanner");
+        let probe = scanner.probe(&show, None).expect("probe");
+
+        // 三季逐季累计：S01 1–12、S02 13–24、S03 25–36，各季不会互相撞号。
+        let episodes: Vec<u32> = probe.files.iter().filter_map(|file| file.episode).collect();
+        assert_eq!(episodes.first().copied(), Some(1));
+        assert_eq!(episodes[11], 12);
+        assert_eq!(episodes[12], 13);
+        assert_eq!(episodes[23], 24);
+        assert_eq!(episodes[24], 25);
+        assert_eq!(episodes.last().copied(), Some(36));
+        assert_eq!(probe.episode_hint.as_deref(), Some("E01–E36"));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn specials_get_their_own_sequence() {
+        let root = temp_root("probe-special-index");
+        let show = root.join("Show");
+        touch(&show, "Show - 01.mkv");
+        touch(&show, "Show - 02.mkv");
+        touch(&show.join("SPs"), "SP 01.mkv");
+        touch(&show.join("SPs"), "SP 02.mkv");
+
+        let scanner = AnimeScanner::new().expect("scanner");
+        let probe = scanner.probe(&show, None).expect("probe");
+        let specials: Vec<(Option<u32>, Option<u32>)> = probe
+            .files
+            .iter()
+            .filter(|file| file.special)
+            .map(|file| (file.episode, file.special_index))
+            .collect();
+
+        // 进度键继续用全局集号（避开正片），展示序号从 1 重新数。
+        assert_eq!(specials.len(), 2);
+        assert_eq!(specials[0].1, Some(1));
+        assert_eq!(specials[1].1, Some(2));
+        assert!(specials.iter().all(|(episode, _)| *episode > Some(2)));
 
         fs::remove_dir_all(root).ok();
     }

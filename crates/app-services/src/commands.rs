@@ -9,11 +9,11 @@ use crate::dirs;
 use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
     BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDto, CollectionDto, ConflictDto,
-    DeleteItemDto, DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ItemDetailDto,
-    ItemSummaryDto, MetadataCacheDto, NsfwRescanDto, PluginEntryDto, PluginInvocationDto,
-    PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto,
-    SettingsDto, SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto, SyncStatsDto,
-    UpdateCheckDto,
+    DeleteItemDto, DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ItemCandidateDto,
+    ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto, PluginEntryDto,
+    PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto,
+    ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
+    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
@@ -394,6 +394,13 @@ pub async fn clear_metadata_cache(services: State<'_, Arc<Services>>) -> ApiResu
     run_blocking(move || services.clear_metadata_cache()).await
 }
 
+/// 清理集号漂移留下的孤立进度，返回删除的行数。
+#[tauri::command]
+pub async fn cleanup_orphan_progress(services: State<'_, Arc<Services>>) -> ApiResult<usize> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.cleanup_orphan_progress()).await
+}
+
 #[tauri::command]
 pub async fn open_log_dir(services: State<'_, Arc<Services>>) -> ApiResult<()> {
     let services = Arc::clone(services.inner());
@@ -732,6 +739,17 @@ pub async fn move_category(
 }
 
 #[tauri::command]
+pub async fn move_category_beside(
+    services: State<'_, Arc<Services>>,
+    id: String,
+    target_id: String,
+    after: bool,
+) -> ApiResult<Vec<CategoryDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.move_category_beside(&id, &target_id, after)).await
+}
+
+#[tauri::command]
 pub async fn swap_category_order(
     services: State<'_, Arc<Services>>,
     id: String,
@@ -786,9 +804,33 @@ pub async fn set_item_categories(
 pub async fn list_category_items(
     services: State<'_, Arc<Services>>,
     category_id: String,
-) -> ApiResult<Vec<ItemSummaryDto>> {
+) -> ApiResult<Vec<ItemCandidateDto>> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.list_category_items(&category_id)).await
+}
+
+/// 分类内条目排序：插到目标条目的前面 / 后面。
+#[tauri::command]
+pub async fn move_category_item(
+    services: State<'_, Arc<Services>>,
+    category_id: String,
+    item_id: String,
+    target_id: String,
+    after: bool,
+) -> ApiResult<Vec<ItemCandidateDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.move_category_item(&category_id, &item_id, &target_id, after))
+        .await
+}
+
+/// 待归类抽屉的候选条目（只查库、不探测目录）。
+#[tauri::command]
+pub async fn list_category_candidates(
+    services: State<'_, Arc<Services>>,
+    category_id: Option<String>,
+) -> ApiResult<Vec<ItemCandidateDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.list_category_candidates(category_id.as_deref())).await
 }
 
 /// 切换分类卡封面来源（title / carousel）。自定义图片走 `set_category_cover_image`。

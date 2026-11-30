@@ -25,6 +25,12 @@ pub trait ProgressRepository: Send + Sync {
     fn get(&self, item_id: &str, episode: u32, source: ProgressSource) -> Result<Option<Progress>>;
 
     fn list_by_item(&self, item_id: &str) -> Result<Vec<Progress>>;
+
+    /// 删除该条目上「集号不在给定集合里」的进度行（两个来源都删）。
+    ///
+    /// 用于集号漂移后的清理：补集 / 换压制组之后旧集号会变成孤儿行，
+    /// 不清理就会让「第 N 集已看」永远挂在那里。传空集合表示该条目当前没有任何集号。
+    fn delete_episodes_not_in(&self, item_id: &str, episodes: &[u32]) -> Result<usize>;
 }
 
 pub struct SqliteProgressRepository {
@@ -112,6 +118,31 @@ impl ProgressRepository for SqliteProgressRepository {
             Ok(items)
         })
     }
+
+    fn delete_episodes_not_in(&self, item_id: &str, episodes: &[u32]) -> Result<usize> {
+        // 集号集合来自当前磁盘探测，通常很小；逐集删除比拼动态 IN 更省事也更好读。
+        let keep: std::collections::HashSet<u32> = episodes.iter().copied().collect();
+        self.db.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT episode FROM progress WHERE item_id = ?1")?;
+            let rows = stmt.query_map([item_id], |row| row.get::<_, u32>(0))?;
+            let mut stale: Vec<u32> = Vec::new();
+            for row in rows {
+                let episode = row?;
+                if !keep.contains(&episode) {
+                    stale.push(episode);
+                }
+            }
+            let mut removed = 0;
+            for episode in stale {
+                removed += conn.execute(
+                    "DELETE FROM progress WHERE item_id = ?1 AND episode = ?2",
+                    params![item_id, episode],
+                )?;
+            }
+            Ok(removed)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +203,30 @@ mod tests {
                 .watched_seconds,
             20
         );
+    }
+
+    #[test]
+    fn episodes_outside_current_set_are_deleted() {
+        let (_repo, progress, id) = setup();
+        for episode in [1, 2, 3, 12] {
+            progress
+                .upsert(&id, episode, 30, ProgressSource::Local)
+                .expect("insert");
+        }
+        // 第 12 集已不在磁盘上（补集后集号漂移），应被清掉；其余保留。
+        assert_eq!(
+            progress
+                .delete_episodes_not_in(&id, &[1, 2, 3])
+                .expect("clean"),
+            1
+        );
+        let left: Vec<i64> = progress
+            .list_by_item(&id)
+            .expect("list")
+            .into_iter()
+            .map(|row| row.episode)
+            .collect();
+        assert_eq!(left, vec![1, 2, 3]);
     }
 
     #[test]

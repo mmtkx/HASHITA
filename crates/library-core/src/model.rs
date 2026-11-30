@@ -170,6 +170,12 @@ pub struct MediaFile {
     /// 否则 `SP 01` 会与第 1 集撞号、把两者的进度写到同一行。
     #[serde(default)]
     pub special: bool,
+    /// 附属内容里的序号（1 起），只对 `special = true` 的文件有值。
+    ///
+    /// 特典、NCOP、图集各自独立编号，界面上显示「特典 3」而不是延续正片的第 15 集；
+    /// 进度行仍用 `episode` 作键（那里必须全局唯一），两者互不影响。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_index: Option<u32>,
 }
 
 /// 按需探测磁盘得到的条目媒体摘要。

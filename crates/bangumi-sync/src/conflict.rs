@@ -48,33 +48,37 @@ pub fn detect_collection_conflicts(
 /// 比较单集进度，产出冲突记录。
 ///
 /// Bangumi 的单集进度是布尔状态（看过 / 未看），本地记的是秒数，两者不可直接比大小：
-/// 只要两侧都「看过」，秒数差异不构成冲突；只有「看过 / 未看」不一致才需要裁决。
-/// 冲突值统一写成 `看过` / `未看`，界面上比数字更直观。
+/// 只要两侧都「看过」，秒数差异不构成冲突。
+///
+/// **只有「云端标了看过、本地没有」才算分歧。** 反过来不成立：云端接口对每一集都会
+/// 返回一行 `type=0`，那只是「没标过」，无法与「用户主动取消」区分；把它当成
+/// 「云端明确未看」会在每次启动拉取时，把还没推送的本地进度全报成冲突——
+/// 用户明明在 Bangumi 上标了「看过」，却被提示「云端未看」。本地看过 / 云端没标
+/// 属于待推送，交给同步队列，不打扰用户。
 pub fn detect_progress_conflicts(
     local: &[LocalProgress],
     cloud: &[CloudEpisodeProgress],
 ) -> Vec<NewConflict> {
     let local_by_episode: BTreeMap<u32, &LocalProgress> =
         local.iter().map(|row| (row.episode, row)).collect();
-    let cloud_by_episode: BTreeMap<u32, &CloudEpisodeProgress> =
-        cloud.iter().map(|row| (row.episode, row)).collect();
 
     let mut conflicts = Vec::new();
-    for (episode, cloud_row) in &cloud_by_episode {
-        let Some(local_row) = local_by_episode.get(episode) else {
-            // 只有一侧有记录：按方向直接导入或推送，不算冲突。
+    for cloud_row in cloud {
+        if cloud_row.watched_seconds == 0 {
+            continue;
+        }
+        let Some(local_row) = local_by_episode.get(&cloud_row.episode) else {
+            // 云端看过、本地没有这一集：按方向直接导入，不算冲突。
             continue;
         };
-        let local_watched = local_row.watched_seconds > 0;
-        let cloud_watched = cloud_row.watched_seconds > 0;
-        if local_watched == cloud_watched {
+        if local_row.watched_seconds > 0 {
             continue;
         }
         conflicts.push(NewConflict {
             item_id: Some(local_row.item_id.clone()),
-            field: format!("{}:{}", conflict_field::PROGRESS_PREFIX, episode),
-            local_value: Some(watched_label(local_watched).to_owned()),
-            cloud_value: Some(watched_label(cloud_watched).to_owned()),
+            field: format!("{}:{}", conflict_field::PROGRESS_PREFIX, cloud_row.episode),
+            local_value: Some(watched_label(false).to_owned()),
+            cloud_value: Some(watched_label(true).to_owned()),
             local_ts: local_row.updated_at.clone(),
             cloud_ts: cloud_row.updated_at.clone(),
         });
@@ -171,7 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn watched_locally_but_unwatched_on_cloud_is_a_conflict() {
+    fn local_watched_but_cloud_unmarked_is_not_a_conflict() {
+        // 云端 type=0 只是「没标过」：本地看完但还没推送时不该报冲突。
+        // 这正是「Bangumi 上标了看过，却被提示云端未看」的来源。
         let local = vec![LocalProgress {
             item_id: "item-1".into(),
             subject_id: 1,
@@ -185,11 +191,7 @@ mod tests {
             watched_seconds: 0,
             updated_at: Some("2026-10-29T09:00:00Z".into()),
         }];
-        let conflicts = detect_progress_conflicts(&local, &cloud);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].field, "progress:5");
-        assert_eq!(conflicts[0].local_value.as_deref(), Some("看过"));
-        assert_eq!(conflicts[0].cloud_value.as_deref(), Some("未看"));
+        assert!(detect_progress_conflicts(&local, &cloud).is_empty());
     }
 
     #[test]

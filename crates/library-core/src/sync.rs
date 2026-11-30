@@ -205,6 +205,13 @@ pub trait ConflictRepository: Send + Sync {
 
     fn clear_for_item(&self, item_id: &str) -> Result<usize>;
 
+    /// 清掉按旧规则误记的单集进度冲突（「本地看过 / 云端未看」）。
+    ///
+    /// Bangumi 对每一集都会返回 `type=0`，那只是「没标过」，不是「明确取消」；
+    /// 旧版本把它当成分歧，给未推送的本地进度全记了冲突。新规则不再产生这类记录，
+    /// 这里负责把历史遗留的未解决记录一次清干净，避免用户升级后还要手工点一遍。
+    fn discard_stale_progress_conflicts(&self) -> Result<usize>;
+
     fn list_resolved(&self) -> Result<Vec<Conflict>>;
 }
 
@@ -313,6 +320,17 @@ impl ConflictRepository for SqliteConflictRepository {
     fn clear_for_item(&self, item_id: &str) -> Result<usize> {
         self.db.with_conn(|conn| {
             Ok(conn.execute("DELETE FROM conflict WHERE item_id = ?1", [item_id])?)
+        })
+    }
+
+    fn discard_stale_progress_conflicts(&self) -> Result<usize> {
+        self.db.with_conn(|conn| {
+            // 「未看」是 bangumi-sync 写进 cloud_value 的人读标签，这里按字面匹配。
+            Ok(conn.execute(
+                "DELETE FROM conflict
+                 WHERE resolved = 0 AND field LIKE 'progress:%' AND cloud_value = '未看'",
+                [],
+            )?)
         })
     }
 
@@ -444,6 +462,43 @@ mod tests {
             queue.count_by_status(SyncStatus::Pending).expect("pending"),
             1
         );
+    }
+
+    #[test]
+    fn stale_progress_conflicts_are_discarded_but_others_kept() {
+        let (_repo, _queue, conflict, id) = setup();
+        for (field, local, cloud) in [
+            ("progress:1", "看过", "未看"),
+            ("progress:2", "未看", "看过"),
+            ("collection_status", "3", "2"),
+        ] {
+            conflict
+                .insert(&NewConflict {
+                    item_id: Some(id.clone()),
+                    field: field.into(),
+                    local_value: Some(local.into()),
+                    cloud_value: Some(cloud.into()),
+                    local_ts: None,
+                    cloud_ts: None,
+                })
+                .expect("insert");
+        }
+
+        assert_eq!(
+            conflict
+                .discard_stale_progress_conflicts()
+                .expect("discard"),
+            1
+        );
+        let left: Vec<String> = conflict
+            .list_unresolved()
+            .expect("list")
+            .into_iter()
+            .map(|row| row.field)
+            .collect();
+        assert!(left.contains(&"progress:2".to_owned()));
+        assert!(left.contains(&"collection_status".to_owned()));
+        assert!(!left.contains(&"progress:1".to_owned()));
     }
 
     #[test]
