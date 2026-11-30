@@ -38,8 +38,7 @@ apps/desktop/src-tauri/icons/icon.icns
 *.swp
 
 # 内部文档：仅供本地开发/审批，不随仓库公开
-push.md
-src.md
+handoff-archive.md
 Plan.md
 agent.md
 handoff.md
