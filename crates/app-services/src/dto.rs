@@ -61,6 +61,21 @@ pub struct ItemSummaryDto {
     pub media: MediaSummaryDto,
 }
 
+/// 待归类抽屉的候选条目：只读库，不逐条探测目录。
+///
+/// 抽屉需要的是「标题 / 类型 / 封面」，文件数与集数要遍历目录才能拿到；
+/// 上千条时那一步才是卡顿来源，因此这里刻意不带 `media`。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemCandidateDto {
+    pub id: String,
+    pub kind: ItemKind,
+    pub title: String,
+    pub folder_path: String,
+    /// 成人内容标记：unknown / safe / adult。
+    pub nsfw: NsfwState,
+}
+
 /// 详情页数据：条目 + 实时探测到的文件列表。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

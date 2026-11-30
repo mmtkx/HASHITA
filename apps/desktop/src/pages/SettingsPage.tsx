@@ -6,6 +6,7 @@ import {
   appVersion,
   checkUpdate,
   clearMetadataCache,
+  cleanupOrphanProgress,
   formatBytes,
   getSettings,
   installUpdate,
@@ -62,6 +63,7 @@ const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[
     group: '维护',
     items: [
       { key: 'cache-stats', label: '缓存统计' },
+      { key: 'progress', label: '进度清理' },
       { key: 'logs', label: '日志' },
     ],
   },
@@ -111,6 +113,7 @@ export default function SettingsPage({ onSaved }: Props) {
   const [logs, setLogs] = useState<LogLocation | null>(null);
   const [cache, setCache] = useState<CacheStats | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
+  const [progressBusy, setProgressBusy] = useState(false);
   const [invokingId, setInvokingId] = useState<string | null>(null);
   const [invokeInput, setInvokeInput] = useState('{"file":"[Group] 夏日重现 - 12 [1080p].mkv"}');
   const [invokeResult, setInvokeResult] = useState<PluginInvocation | null>(null);
@@ -280,6 +283,27 @@ export default function SettingsPage({ onSaved }: Props) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setCacheBusy(false);
+    }
+  }
+
+  async function handleCleanupProgress() {
+    if (
+      !window.confirm(
+        '逐条扫描动画目录，删除磁盘上已不存在的集号对应的进度记录？条目与磁盘文件不受影响。',
+      )
+    ) {
+      return;
+    }
+    setProgressBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const removed = await cleanupOrphanProgress();
+      setNotice(removed > 0 ? `已清理 ${removed} 条孤立进度` : '没有发现孤立进度，无需清理');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProgressBusy(false);
     }
   }
 
@@ -950,6 +974,27 @@ export default function SettingsPage({ onSaved }: Props) {
               当前占用：{cache ? formatBytes(cache.totalBytes) : '—'} · {cache?.subjectDirs ?? 0}{' '}
               个条目 · {cache?.fileCount ?? 0} 个文件
             </p>
+          </section>
+
+          <section className="card" data-sec="progress">
+            <div className="card-head">
+              <h2>孤立进度</h2>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-tiny"
+                  onClick={() => void handleCleanupProgress()}
+                  disabled={progressBusy}
+                >
+                  {progressBusy ? '清理中…' : '清理孤立进度'}
+                </button>
+              </div>
+            </div>
+            <p className="muted">
+              补齐缺失集、换压制组或重命名之后，旧集号会留在进度表里，表现为「第 12
+              集已看」却选不到第 12 集。清理会逐条扫描动画目录，删掉磁盘上已不存在的集号对应的进度。
+            </p>
+            <p className="muted">只删进度记录：条目、Bangumi 绑定与磁盘文件都不动。</p>
           </section>
 
           <section className="card" data-sec="logs">

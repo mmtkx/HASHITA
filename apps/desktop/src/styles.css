@@ -1782,6 +1782,13 @@ tr.row:focus-within .row-quick {
   min-width: 0;
 }
 
+/* 拖条目到本层空白处：整层作为「加入当前分类」的落点，给一圈虚线提示。 */
+.cat-main.is-drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: 8px;
+  border-radius: 12px;
+}
+
 .cat-card,
 .cat-add {
   position: relative;
@@ -1981,6 +1988,11 @@ tr.row:focus-within .row-quick {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.cat-drawer-more {
+  padding: 8px 4px;
+  font-size: 12px;
 }
 
 .cat-drawer-row {
@@ -2204,14 +2216,63 @@ body.is-cat-dragging {
 }
 
 /* 当前层作为落点时的提示条 */
-.cat-dropzone {
-  margin-bottom: 12px;
-  padding: 10px 14px;
-  border: 1px dashed var(--accent);
+/* 共用消息窗口：夹在页面说明与分类导航之间，始终占位（无消息只留空框），
+   所以出现 / 消失都不会让下面的卡片跳动。 */
+.message-bar {
+  min-height: 38px;
+  margin: 0 0 12px;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--accent-soft);
-  color: #ffb4ae;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
   font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.message-bar.is-info {
+  border-color: rgba(63, 185, 80, 0.5);
+  color: #9be2a5;
+}
+
+.message-bar.is-error {
+  border-color: rgba(248, 81, 73, 0.6);
+  color: #ffb4ae;
+}
+
+.message-bar.is-hint {
+  border-color: var(--accent);
+  color: #ffb4ae;
+}
+
+.message-bar-text {
+  word-break: break-word;
+}
+
+/* 拖动中的分类卡会从网格里摘掉，改由占位卡表示落点；这里只保留占位样式。 */
+.cat-gap {
+  cursor: default;
+  pointer-events: none;
+}
+
+.cat-gap .cover-frame {
+  border-style: dashed;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* 停在某张卡片中心时：告一段落的是「放进它」，占位卡退成中性提示。 */
+.cat-gap.is-muted .cover-frame {
+  border-style: dashed;
+  border-color: var(--border);
+  background: transparent;
+}
+
+.cat-card.is-nest-target .cover-frame {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 /* ---- 设置页：置顶操作栏 + 左侧多级菜单 ---- */

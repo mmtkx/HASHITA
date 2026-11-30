@@ -91,6 +91,11 @@ pub trait CategoryRepository: Send + Sync {
         sort_order: Option<i64>,
     ) -> Result<Category>;
 
+    /// 把分类插入到同级 `target_id` 的前面或后面（拖拽到卡片左右边缘）。
+    ///
+    /// 目标卡同时决定父级与落点：插入后它与 `target_id` 同父，顺序紧邻。
+    fn move_category_beside(&self, id: &str, target_id: &str, after: bool) -> Result<Category>;
+
     /// 删除分类；子分类与归属关系随外键级联删除，条目本身不受影响。
     fn delete_category(&self, id: &str) -> Result<()>;
 
@@ -114,8 +119,19 @@ pub trait CategoryRepository: Send + Sync {
 
     fn category_ids_for_item(&self, item_key: &str) -> Result<Vec<String>>;
 
-    /// 某个分类下的条目（按标题排序）。
+    /// 某个分类下的条目（按手动顺序，未排过的按标题）。
     fn list_items_in_category(&self, category_id: &str) -> Result<Vec<LibraryItem>>;
+
+    /// 把分类里的某个条目插到同级 `target_key` 的前面或后面。
+    ///
+    /// 与分类卡排序同义：在事务里把该分类的条目顺序整组重排成连续 `sort_order`。
+    fn move_category_item_beside(
+        &self,
+        category_id: &str,
+        item_key: &str,
+        target_key: &str,
+        after: bool,
+    ) -> Result<()>;
 
     /// 每个分类直接挂了多少条目。
     fn counts_by_category(&self) -> Result<HashMap<String, i64>>;
@@ -366,6 +382,73 @@ impl CategoryRepository for SqliteRepository {
         })
     }
 
+    fn move_category_beside(&self, id: &str, target_id: &str, after: bool) -> Result<Category> {
+        self.db.with_conn(|conn| {
+            let current = require_category(conn, id)?;
+            let target = require_category(conn, target_id)?;
+            if id == target_id {
+                // 拖到自己身上：位置不可能变化，直接返回，不报错。
+                return Ok(current);
+            }
+            let parent_id = target.parent_id.clone();
+            if let Some(parent) = parent_id.as_deref() {
+                if is_descendant(conn, id, parent)? {
+                    return Err(CoreError::InvalidCategory(
+                        "不能把分类移到它自己的子分类下".to_owned(),
+                    ));
+                }
+                let parent_depth = depth_of(conn, parent)?;
+                let height = height_of(conn, id)?;
+                if parent_depth + height > MAX_CATEGORY_DEPTH {
+                    return Err(CoreError::InvalidCategory(format!(
+                        "移动后层级会超过 {MAX_CATEGORY_DEPTH} 层"
+                    )));
+                }
+            }
+            if sibling_name_taken(conn, parent_id.as_deref(), &current.name, Some(id))? {
+                return Err(CoreError::InvalidCategory(format!(
+                    "目标层级下已经有「{}」",
+                    current.name
+                )));
+            }
+
+            // 取出目标层现有的同级节点（不含被拖动的那一个），算出插入位置。
+            // `sort_order` 可能因手工修改而并列，排序时用 id 兜底，与 swap_order 一致。
+            let siblings: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM category
+                     WHERE IFNULL(parent_id, '') = ?1 AND id <> ?2
+                     ORDER BY sort_order, id",
+                )?;
+                let rows = stmt
+                    .query_map(params![parent_id.as_deref().unwrap_or(""), id], |row| {
+                        row.get(0)
+                    })?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            };
+            let index = siblings
+                .iter()
+                .position(|sibling| sibling == target_id)
+                .map(|position| if after { position + 1 } else { position })
+                .ok_or_else(|| {
+                    CoreError::InvalidCategory(format!("目标分类不存在：{target_id}"))
+                })?;
+
+            let mut ordered = siblings;
+            ordered.insert(index, id.to_owned());
+            // 整组重排成连续序号：插入会挤掉整数间隙，只改一行会与邻居并列。
+            let tx = conn.transaction()?;
+            for (position, sibling) in ordered.iter().enumerate() {
+                tx.execute(
+                    "UPDATE category SET parent_id = ?2, sort_order = ?3 WHERE id = ?1",
+                    params![sibling, parent_id, position as i64],
+                )?;
+            }
+            tx.commit()?;
+            require_category(conn, id)
+        })
+    }
+
     fn delete_category(&self, id: &str) -> Result<()> {
         self.db.with_conn(|conn| {
             let affected = conn.execute("DELETE FROM category WHERE id = ?1", [id])?;
@@ -467,8 +550,10 @@ impl CategoryRepository for SqliteRepository {
             require_category(conn, category_id)?;
             let now = now_iso8601();
             let mut stmt = conn.prepare(
-                "INSERT OR IGNORE INTO item_category (category_id, item_key, assigned_at)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO item_category (category_id, item_key, assigned_at, sort_order)
+                 VALUES (?1, ?2, ?3,
+                         (SELECT IFNULL(MAX(sort_order), -1) + 1
+                          FROM item_category WHERE category_id = ?1))",
             )?;
             let mut added = 0;
             for key in item_keys {
@@ -529,9 +614,10 @@ impl CategoryRepository for SqliteRepository {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {ITEM_COLUMNS} FROM library_item
-                 WHERE (folder_path || '|' || IFNULL(file_filter, '')) IN
-                       (SELECT item_key FROM item_category WHERE category_id = ?1)
-                 ORDER BY title"
+                 JOIN item_category ON item_category.item_key =
+                      (library_item.folder_path || '|' || IFNULL(library_item.file_filter, ''))
+                 WHERE item_category.category_id = ?1
+                 ORDER BY item_category.sort_order, library_item.title"
             ))?;
             let rows = stmt.query_map([category_id], map_item)?;
             let mut out = Vec::new();
@@ -539,6 +625,61 @@ impl CategoryRepository for SqliteRepository {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    fn move_category_item_beside(
+        &self,
+        category_id: &str,
+        item_key: &str,
+        target_key: &str,
+        after: bool,
+    ) -> Result<()> {
+        if item_key == target_key {
+            return Ok(());
+        }
+        self.db.with_conn(|conn| {
+            // 取该分类下的现有顺序（不含被移动项），再算插入位置。
+            let siblings: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT item_key FROM item_category
+                     WHERE category_id = ?1 AND item_key <> ?2
+                     ORDER BY sort_order, assigned_at, item_key",
+                )?;
+                let rows = stmt.query_map(params![category_id, item_key], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            };
+            // 被移动项必须已经归属该分类，否则重排会把它偷偷塞进来。
+            let attached: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM item_category WHERE category_id = ?1 AND item_key = ?2",
+                params![category_id, item_key],
+                |row| row.get(0),
+            )?;
+            if attached == 0 {
+                return Err(CoreError::InvalidCategory(
+                    "条目不在该分类下，无法调整顺序".to_owned(),
+                ));
+            }
+            let index = siblings
+                .iter()
+                .position(|key| key == target_key)
+                .map(|position| if after { position + 1 } else { position })
+                .ok_or_else(|| {
+                    CoreError::InvalidCategory(format!("目标条目不在该分类下：{target_key}"))
+                })?;
+
+            let mut ordered = siblings;
+            ordered.insert(index, item_key.to_owned());
+            let tx = conn.transaction()?;
+            for (position, key) in ordered.iter().enumerate() {
+                tx.execute(
+                    "UPDATE item_category SET sort_order = ?3
+                     WHERE category_id = ?1 AND item_key = ?2",
+                    params![category_id, key, position as i64],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -678,6 +819,71 @@ mod tests {
             .map(|row| row.name)
             .collect();
         assert_eq!(names, vec!["b".to_owned(), "a".to_owned()]);
+    }
+
+    #[test]
+    fn sibling_can_be_inserted_before_and_after_a_target() {
+        let repo = repo();
+        let a = repo.create_category("a", None).expect("a");
+        let b = repo.create_category("b", None).expect("b");
+        let c = repo.create_category("c", None).expect("c");
+
+        // c 插到 a 之前 → [c, a, b]；再把 c 插到 b 之后 → [a, b, c]。
+        repo.move_category_beside(&c.id, &a.id, false)
+            .expect("before");
+        let names = |repo: &SqliteRepository| -> Vec<String> {
+            repo.list_categories()
+                .expect("list")
+                .into_iter()
+                .map(|row| row.name)
+                .collect()
+        };
+        assert_eq!(names(&repo), vec!["c", "a", "b"]);
+
+        repo.move_category_beside(&c.id, &b.id, true)
+            .expect("after");
+        assert_eq!(names(&repo), vec!["a", "b", "c"]);
+
+        // 拖到自己身上是空操作；插到自己的子分类下必须被拒。
+        repo.move_category_beside(&a.id, &a.id, true).expect("self");
+        let child = repo.create_category("kid", Some(&a.id)).expect("kid");
+        assert!(repo.move_category_beside(&a.id, &child.id, false).is_err());
+    }
+
+    #[test]
+    fn category_items_can_be_reordered() {
+        let repo = repo();
+        let category = repo.create_category("c", None).expect("cat");
+        let folders = ["D:/one", "D:/two", "D:/three"];
+        for folder in folders {
+            add_item(&repo, folder, None);
+        }
+        let keys: Vec<String> = folders
+            .iter()
+            .map(|folder| item_key(folder, None))
+            .collect();
+        repo.assign_items(&category.id, &keys).expect("assign");
+
+        let order = |repo: &SqliteRepository| -> Vec<String> {
+            repo.list_items_in_category(&category.id)
+                .expect("list")
+                .into_iter()
+                .map(|item| item.folder_path)
+                .collect()
+        };
+        // 归类时按传入顺序追加，所以刚挂上是原顺序。
+        assert_eq!(order(&repo), vec!["D:/one", "D:/two", "D:/three"]);
+
+        // 把第三个插到最前；未参与排序的条目保持相对顺序。
+        repo.move_category_item_beside(&category.id, &keys[2], &keys[0], false)
+            .expect("move");
+        assert_eq!(order(&repo), vec!["D:/three", "D:/one", "D:/two"]);
+
+        // 不在该分类下的条目不能被「偷偷插进来」。
+        add_item(&repo, "D:/other", None);
+        assert!(repo
+            .move_category_item_beside(&category.id, &item_key("D:/other", None), &keys[0], true)
+            .is_err());
     }
 
     #[test]

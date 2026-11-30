@@ -147,6 +147,7 @@ impl GameScanner {
                 episode: None,
                 group: None,
                 special: false,
+                special_index: None,
             })
             .collect();
 

@@ -38,11 +38,12 @@ use crate::delete::{DeleteMode, FolderRemover, SystemRemover};
 use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
     BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDto, CollectionDto, ConflictDto,
-    DeleteItemDto, GameBindingDto, GameStatusDto, ImportReportDto, ImportedItemDto, ItemDetailDto,
-    ItemSummaryDto, MediaSummaryDto, MetadataCacheDto, NsfwRescanDto, PluginDto, PluginEntryDto,
-    PluginInvocationDto, PluginOverviewDto, PreviewRelatedDto, PreviewTagDto, ProgressDto,
-    PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
-    SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    DeleteItemDto, GameBindingDto, GameStatusDto, ImportReportDto, ImportedItemDto,
+    ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MediaSummaryDto, MetadataCacheDto,
+    NsfwRescanDto, PluginDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto,
+    PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto,
+    ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto,
+    SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::settings::{
@@ -654,6 +655,17 @@ impl Services {
         self.category_dtos()
     }
 
+    /// 拖拽插入排序：放到目标卡左/右边缘时调用，插入后与目标同级且紧邻。
+    pub fn move_category_beside(
+        &self,
+        id: &str,
+        target_id: &str,
+        after: bool,
+    ) -> ApiResult<Vec<CategoryDto>> {
+        self.repo.move_category_beside(id, target_id, after)?;
+        self.category_dtos()
+    }
+
     /// 删除分类。子分类与归属级联清理，条目与磁盘文件不受影响；
     /// 被删掉的分类（含其子树）的自定义封面副本一并清理。
     pub fn delete_category(&self, id: &str) -> ApiResult<Vec<CategoryDto>> {
@@ -733,9 +745,55 @@ impl Services {
         self.category_dtos()
     }
 
-    pub fn list_category_items(&self, category_id: &str) -> ApiResult<Vec<ItemSummaryDto>> {
+    /// 分类层里的条目：只查库，不逐条探测目录（与抽屉候选同一套轻量数据）。
+    pub fn list_category_items(&self, category_id: &str) -> ApiResult<Vec<ItemCandidateDto>> {
         let items = self.repo.list_items_in_category(category_id)?;
-        Ok(items.iter().map(|item| self.to_summary(item)).collect())
+        Ok(items.into_iter().map(candidate_from).collect())
+    }
+
+    /// 分类内条目排序：把 `item_id` 插到 `target_id` 的前面或后面。
+    pub fn move_category_item(
+        &self,
+        category_id: &str,
+        item_id: &str,
+        target_id: &str,
+        after: bool,
+    ) -> ApiResult<Vec<ItemCandidateDto>> {
+        let item = self.require_item(item_id)?;
+        let target = self.require_item(target_id)?;
+        let key = category_item_key(&item.folder_path, item.file_filter.as_deref());
+        let target_key = category_item_key(&target.folder_path, target.file_filter.as_deref());
+        self.repo
+            .move_category_item_beside(category_id, &key, &target_key, after)?;
+        self.list_category_items(category_id)
+    }
+
+    /// 待归类抽屉的候选：只查库，不探测目录。
+    ///
+    /// 排除的是「该分类**直接**收录的条目」，按身份键比较而不是 id；
+    /// `category_id` 为 None（根层）时返回全部条目。
+    pub fn list_category_candidates(
+        &self,
+        category_id: Option<&str>,
+    ) -> ApiResult<Vec<ItemCandidateDto>> {
+        let items = self.repo.list_items(None)?;
+        let excluded: HashSet<String> = match category_id {
+            Some(id) => self
+                .repo
+                .list_items_in_category(id)?
+                .iter()
+                .map(|item| category_item_key(&item.folder_path, item.file_filter.as_deref()))
+                .collect(),
+            None => HashSet::new(),
+        };
+        Ok(items
+            .into_iter()
+            .filter(|item| {
+                let key = category_item_key(&item.folder_path, item.file_filter.as_deref());
+                !excluded.contains(&key)
+            })
+            .map(candidate_from)
+            .collect())
     }
 
     /// 某个条目当前所属的分类（详情页的标签块）。
@@ -1407,6 +1465,13 @@ impl Services {
         };
 
         let mut consecutive_network_failures = 0usize;
+        // 旧规则把「云端没标过」当成分歧，给未推送的本地进度记了冲突；
+        // 新规则不再产生这类记录，这里顺手清掉历史遗留，免得用户还要手工裁决一遍。
+        match self.conflicts.discard_stale_progress_conflicts() {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "清理旧的单集进度冲突"),
+            Err(err) => tracing::warn!(error = %err, "清理旧进度冲突失败"),
+        }
         for item in items {
             let Some(subject_id) = item.bangumi_subject_id else {
                 continue;
@@ -1648,6 +1713,30 @@ impl Services {
             stats.total_bytes += bytes;
         }
         Ok(stats)
+    }
+
+    /// 清理集号漂移留下的孤立进度。
+    ///
+    /// 补集、换压制组、改名之后，旧集号在磁盘上已经不存在，但 `progress` 里还留着，
+    /// 表现为「第 12 集已看」却选不到第 12 集。这里按当前探测到的集号集合删多余的行走：
+    /// 探测失败或目录读不到时跳过该条目，宁可不清也不误删。
+    pub fn cleanup_orphan_progress(&self) -> ApiResult<usize> {
+        let items = self.repo.list_items(Some(ItemKind::Anime))?;
+        let mut removed = 0;
+        for item in items {
+            let probe = self.probe(&item);
+            if probe.file_count == 0 {
+                // 目录不可读 / 空目录：没有可靠依据，跳过。
+                continue;
+            }
+            let episodes: Vec<u32> = probe.files.iter().filter_map(|file| file.episode).collect();
+            if episodes.is_empty() {
+                continue;
+            }
+            removed += self.progress.delete_episodes_not_in(&item.id, &episodes)?;
+        }
+        tracing::info!(removed, "清理孤立进度完成");
+        Ok(removed)
     }
 
     /// 清空元数据缓存目录下的条目子目录。
@@ -3147,6 +3236,17 @@ fn plugin_dto(validated: &ValidatedPlugin, enabled: bool, installed: bool) -> Pl
     }
 }
 
+/// 只查库就能给出的条目字段：列表级展示不再逐条探测目录。
+fn candidate_from(item: LibraryItem) -> ItemCandidateDto {
+    ItemCandidateDto {
+        id: item.id,
+        kind: item.kind,
+        title: item.title,
+        folder_path: item.folder_path,
+        nsfw: item.nsfw,
+    }
+}
+
 fn summary_from(item: &LibraryItem, probe: &MediaProbe) -> ItemSummaryDto {
     ItemSummaryDto {
         id: item.id.clone(),
@@ -3356,6 +3456,70 @@ mod tests {
         services.scan().expect("scan");
         let id = services.list_items(None).expect("list")[0].id.clone();
         (show, id)
+    }
+
+    #[test]
+    fn category_candidates_exclude_direct_members() {
+        let base = temp_root("cat-candidates");
+        let services = services(&base);
+        let anime = base.join("anime");
+        for name in ["[Group] Show A", "[Group] Show B"] {
+            let dir = anime.join(name);
+            fs::create_dir_all(&dir).expect("dir");
+            fs::write(dir.join(format!("{name} - 01.mkv")), b"x").expect("file");
+        }
+        services
+            .save_settings(&SettingsInput {
+                anime_root: Some(anime.to_string_lossy().into()),
+                ..Default::default()
+            })
+            .expect("save");
+        services.scan().expect("scan");
+
+        let all = services.list_category_candidates(None).expect("all");
+        assert_eq!(all.len(), 2);
+        let category = services.create_category("10月新番", None).expect("create")[0]
+            .id
+            .clone();
+        let target = all[0].id.clone();
+        services
+            .assign_items(&category, std::slice::from_ref(&target))
+            .expect("assign");
+
+        // 候选按「当前分类直属成员」排除；根层仍是全部条目。
+        let rest = services
+            .list_category_candidates(Some(&category))
+            .expect("rest");
+        assert_eq!(rest.len(), 1);
+        assert_ne!(rest[0].id, target);
+        assert_eq!(
+            services.list_category_candidates(None).expect("all").len(),
+            2
+        );
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn cleanup_orphan_progress_keeps_existing_episodes() {
+        let base = temp_root("orphan-progress");
+        let services = services(&base);
+        let (_show, id) = anime_item(&services, &base);
+        services.set_progress(&id, 1, 300).expect("ep1");
+        // 第 5 集在磁盘上不存在（模拟补集 / 换组后集号漂移）。
+        services.set_progress(&id, 5, 300).expect("ep5");
+
+        let removed = services.cleanup_orphan_progress().expect("cleanup");
+        assert_eq!(removed, 1);
+        let left: Vec<u32> = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .map(|row| row.episode)
+            .collect();
+        assert_eq!(left, vec![1]);
+
+        fs::remove_dir_all(base).ok();
     }
 
     #[test]
@@ -3893,7 +4057,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pull_imports_watched_episodes_and_flags_conflicts() {
+    async fn pull_imports_watched_episodes_and_ignores_cloud_unmarked() {
         let base = temp_root("sync-pull-progress");
         let client = Arc::new(
             OfflineClient::new(true)
@@ -3913,7 +4077,7 @@ mod tests {
                             watched_seconds: 1,
                             updated_at: None,
                         },
-                        // 云端「未看」而本地看过：记冲突，不导入 0 秒行。
+                        // 云端 `type=0` 只是「没标过」：本地看过不该报冲突，也不导入 0 秒行。
                         CloudEpisodeProgress {
                             subject_id: 400602,
                             episode: 1,
@@ -3932,18 +4096,14 @@ mod tests {
 
         let report = services.pull_all().await.expect("pull");
         assert_eq!(report.imported_progress, 1, "只导入云端看过的集");
-        assert_eq!(report.conflicts, 1, "第 1 集两侧不一致应记冲突");
+        assert_eq!(report.conflicts, 0, "云端没标过不等于明确未看");
 
         let rows = services.list_progress(&id).expect("progress");
         assert!(rows.iter().any(|row| row.episode == 2));
-        let conflict = services
-            .list_conflicts()
-            .expect("conflicts")
-            .into_iter()
-            .find(|row| row.field == "progress:1")
-            .expect("progress conflict");
-        assert_eq!(conflict.local_value.as_deref(), Some("看过"));
-        assert_eq!(conflict.cloud_value.as_deref(), Some("未看"));
+        assert!(
+            services.list_conflicts().expect("conflicts").is_empty(),
+            "本地看过 / 云端没标不应产生冲突"
+        );
 
         fs::remove_dir_all(base).ok();
     }

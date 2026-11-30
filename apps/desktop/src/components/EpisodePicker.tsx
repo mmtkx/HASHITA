@@ -97,12 +97,11 @@ export default function EpisodePicker({ itemId, title, onClose, onPlayed }: Prop
                     title={file.name}
                   >
                     <span className="episode-no">
-                      {file.episode === null ? `第 ${episode} 集（按序号）` : `第 ${episode} 集`}
-                      {file.special && (
-                        <span className="badge badge-special" title="附属内容，集号独立于正片">
-                          特典
-                        </span>
-                      )}
+                      {file.special
+                        ? `特典 ${file.specialIndex ?? episode}`
+                        : file.episode === null
+                          ? `第 ${episode} 集（按序号）`
+                          : `第 ${episode} 集`}
                     </span>
                     <span className="episode-name mono">{file.name}</span>
                     {seen ? <span className="badge badge-status">已看</span> : null}

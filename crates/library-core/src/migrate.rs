@@ -41,6 +41,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0006_category_cover",
         sql: include_str!("../migrations/0006_category_cover.sql"),
     },
+    Migration {
+        version: 7,
+        name: "0007_item_order",
+        sql: include_str!("../migrations/0007_item_order.sql"),
+    },
 ];
 
 /// 读取当前 schema 版本（`PRAGMA user_version`）。

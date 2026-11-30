@@ -18,6 +18,8 @@ export interface MediaFile {
   group?: string | null;
   /** 来自附属目录（SPs / 特典 / NCOP 等）：集号排在正片之后单独编组。 */
   special: boolean;
+  /** 附属内容里的序号（1 起），展示成「特典 N」；进度键仍是 episode。 */
+  specialIndex?: number | null;
 }
 
 export interface ItemSummary {
@@ -667,6 +669,11 @@ export function clearMetadataCache(): Promise<CacheClearResult> {
   return call<CacheClearResult>('clear_metadata_cache');
 }
 
+/** 清理集号漂移留下的孤立进度，返回删除的行数。 */
+export function cleanupOrphanProgress(): Promise<number> {
+  return call<number>('cleanup_orphan_progress');
+}
+
 /**
  * 清空条目记录（可按类型）。
  *
@@ -909,6 +916,15 @@ export function moveCategory(
   return call<Category[]>('move_category', { id, parentId, sortOrder });
 }
 
+/** 拖拽插入：放到目标卡左/右边缘时，插入后与目标同级且紧邻。 */
+export function moveCategoryBeside(
+  id: string,
+  targetId: string,
+  after: boolean,
+): Promise<Category[]> {
+  return call<Category[]>('move_category_beside', { id, targetId, after });
+}
+
 /** 同级排序：delta 为 -1 上移、1 下移；到头时后端什么也不做。 */
 export function swapCategoryOrder(id: string, delta: number): Promise<Category[]> {
   return call<Category[]>('swap_category_order', { id, delta });
@@ -934,8 +950,35 @@ export function setItemCategories(itemId: string, categoryIds: string[]): Promis
   return call<Category[]>('set_item_categories', { itemId, categoryIds });
 }
 
-export function listCategoryItems(categoryId: string): Promise<ItemSummary[]> {
-  return call<ItemSummary[]>('list_category_items', { categoryId });
+/** 分类层里的条目：只查库、不探测目录，所以不带文件数与集数。 */
+export function listCategoryItems(categoryId: string): Promise<ItemCandidate[]> {
+  return call<ItemCandidate[]>('list_category_items', { categoryId });
+}
+
+/**
+ * 待归类抽屉的候选条目：只查库、不探测目录，因此不带文件数与集数。
+ * `categoryId` 为空表示根层（返回全部条目）。
+ */
+export interface ItemCandidate {
+  id: string;
+  kind: ItemKind;
+  title: string;
+  folderPath: string;
+  nsfw: NsfwState;
+}
+
+export function listCategoryCandidates(categoryId: string | null): Promise<ItemCandidate[]> {
+  return call<ItemCandidate[]>('list_category_candidates', { categoryId });
+}
+
+/** 分类内条目排序：把某个条目插到目标条目的前面 / 后面。 */
+export function moveCategoryItem(
+  categoryId: string,
+  itemId: string,
+  targetId: string,
+  after: boolean,
+): Promise<ItemCandidate[]> {
+  return call<ItemCandidate[]>('move_category_item', { categoryId, itemId, targetId, after });
 }
 
 export function itemCategories(itemId: string): Promise<Category[]> {
