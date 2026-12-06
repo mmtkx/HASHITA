@@ -1,6 +1,6 @@
 # 插件开发指南
 
-LAGM 支持两种插件，用来扩展客户端而不改动主程序：
+HASHITA 支持两种插件，用来扩展客户端而不改动主程序：
 
 | 类型 | 入口 | 运行环境 | 用途 |
 | --- | --- | --- | --- |
@@ -25,14 +25,14 @@ plugins/
     src/lib.rs           # 插件源码（示例；编译产物才是入口）
 ```
 
-应用内的插件根目录是 `%APPDATA%\com.lagm.desktop\plugins`（与 `library.db` 同目录）。
+应用内的插件根目录是 `%APPDATA%\com.hashita.desktop\plugins`（与 `library.db` 同目录）。
 仓库里的 `plugins/` 只是示例；把目录复制过去重启即可自动登记，也可在设置页选择任意目录安装。
 
 ## 2. manifest.json 参考
 
 ```json
 {
-  "id": "com.lagm.demo-panel",
+  "id": "com.hashita.demo-panel",
   "name": "示例面板",
   "version": "0.1.0",
   "kind": "ui",
@@ -137,7 +137,7 @@ interface PluginHostApi {
 | `alloc(len: i32) -> i32` | — | 分配 `len` 字节，返回指针；宿主把输入 JSON 写进去 |
 | `invoke(ptr: i32, len: i32) -> i64` | — | 唯一入口；返回 `(out_ptr << 32) | out_len` 指向输出 JSON |
 
-### 5.2 宿主导入（模块名固定为 `lagm`）
+### 5.2 宿主导入（模块名固定为 `hashita`）
 
 | 导入 | 签名 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -168,11 +168,11 @@ return (ptr << 32) | len
 
 ### 5.5 Rust 写法
 
-`plugins/demo-scanner/src/lib.rs` 是完整最小样例：手动 `alloc` / `invoke`，`extern "C"` 声明 `lagm` 的 `log`，
+`plugins/demo-scanner/src/lib.rs` 是完整最小样例：手动 `alloc` / `invoke`，`extern "C"` 声明 `hashita` 的 `log`，
 不依赖任何外部 crate。要点：
 
 ```rust
-#[link(wasm_import_module = "lagm")]
+#[link(wasm_import_module = "hashita")]
 extern "C" {
     fn log(level: i32, ptr: *const u8, len: usize);
 }
@@ -207,7 +207,7 @@ cp target/wasm32-unknown-unknown/release/demo_scanner.wasm main.wasm
 
 ## 7. 安装、启用与运行
 
-1. **安装**：把插件目录放到 `%APPDATA%\com.lagm.desktop\plugins`，或在「设置 → 插件 → 安装插件…」选择目录（不复制文件，只登记）。
+1. **安装**：把插件目录放到 `%APPDATA%\com.hashita.desktop\plugins`，或在「设置 → 插件 → 安装插件…」选择目录（不复制文件，只登记）。
 2. **启用**：插件默认禁用，在插件列表里开启。
 3. **运行**：
    - UI 插件：启用后自动挂载到声明的 `mount` 点（进详情页/设置页即可见）。
@@ -221,7 +221,7 @@ cp target/wasm32-unknown-unknown/release/demo_scanner.wasm main.wasm
 `plugin:event:emitted`，信封 `payload` 形如：
 
 ```json
-{ "id": "com.lagm.demo-scanner", "name": "scan.finished", "payload": { "count": 3 } }
+{ "id": "com.hashita.demo-scanner", "name": "scan.finished", "payload": { "count": 3 } }
 ```
 
 前端在 `App.tsx` 订阅该主题即可消费；`name` 由插件自定义（≤64 字符，字母/数字/`.`/`_`/`-`）。

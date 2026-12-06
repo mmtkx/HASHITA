@@ -760,7 +760,7 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("lagm-anime-{}-{}", name, uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("hashita-anime-{}-{}", name, uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create root");
         dir
     }
@@ -1436,7 +1436,8 @@ mod tests {
     fn scan_missing_root_fails_cleanly() {
         let repo = repo();
         let scanner = AnimeScanner::new().expect("scanner");
-        let missing = std::env::temp_dir().join(format!("lagm-missing-{}", uuid::Uuid::new_v4()));
+        let missing =
+            std::env::temp_dir().join(format!("hashita-missing-{}", uuid::Uuid::new_v4()));
         assert!(scanner.scan(&missing, &repo, &noop()).is_err());
     }
 

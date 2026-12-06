@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn lists_subdirectories_sorted() {
         let base = std::env::temp_dir().join(format!(
-            "lagm-dirs-{}-{}",
+            "hashita-dirs-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn missing_path_reports_error() {
-        let missing = std::env::temp_dir().join("lagm-dirs-missing-does-not-exist");
+        let missing = std::env::temp_dir().join("hashita-dirs-missing-does-not-exist");
         assert!(list_subdirs(Some(&missing.to_string_lossy())).is_err());
     }
 }

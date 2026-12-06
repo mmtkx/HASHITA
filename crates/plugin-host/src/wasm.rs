@@ -1,7 +1,7 @@
 //! 能力插件（WASM）沙箱运行时（M4 阶段 2）。
 //!
 //! 隔离手段：wasmtime 单实例 + 指令预算（fuel）+ 内存上限 + 禁止线程；
-//! 插件只能通过 `lagm` 模块的四个导入与宿主交互，权限在导入实现内部校验，
+//! 插件只能通过 `hashita` 模块的四个导入与宿主交互，权限在导入实现内部校验，
 //! 未声明权限的调用直接 trap，不会穿透到宿主。
 //!
 //! 宿主与插件的数据交换统一走线性内存中的 UTF-8 字符串：
@@ -20,7 +20,7 @@ use wasmtime::{
 use crate::manifest::{Permission, PluginError, PluginKind, ValidatedPlugin};
 
 /// 宿主导入所在的模块名。
-pub const HOST_MODULE: &str = "lagm";
+pub const HOST_MODULE: &str = "hashita";
 /// 插件必须导出的入口函数：`(ptr: i32, len: i32) -> i64`。
 pub const ENTRY_EXPORT: &str = "invoke";
 /// 插件必须导出的内存分配函数：`(len: i32) -> i32`。
@@ -209,99 +209,104 @@ impl CapabilityRuntime {
 
     fn linker(&self) -> Result<Linker<HostState>, PluginError> {
         let mut linker = Linker::new(&self.engine);
-
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "log",
-                |mut caller: Caller<'_, HostState>, level: i32, ptr: i32, len: i32| {
-                    let text = read_guest_string(&mut caller, ptr, len)?;
-                    let state = caller.data_mut();
-                    if state.log_bytes + text.len() > MAX_LOG_BYTES {
-                        return Ok(());
-                    }
-                    state.log_bytes += text.len();
-                    let tag = match level {
-                        0 => "debug",
-                        1 => "info",
-                        2 => "warn",
-                        _ => "error",
-                    };
-                    state.logs.push(format!("[{tag}] {text}"));
-                    Ok(())
-                },
-            )
-            .map_err(runtime_error)?;
-
-        linker
-            .func_wrap(HOST_MODULE, "now_ms", || -> i64 {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|value| value.as_millis() as i64)
-                    .unwrap_or(0)
-            })
-            .map_err(runtime_error)?;
-
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "read_items",
-                |mut caller: Caller<'_, HostState>| -> Result<i64, wasmtime::Error> {
-                    if !caller.data().permissions.contains(&Permission::ReadLibrary) {
-                        return Err(format_err!(
-                            "插件未声明 read:library 权限，已拒绝读取条目库"
-                        ));
-                    }
-                    let payload = caller
-                        .data()
-                        .bridge
-                        .read_items()
-                        .map_err(|err| format_err!("读取条目库失败：{err}"))?;
-                    write_guest_string(&mut caller, &payload)
-                },
-            )
-            .map_err(runtime_error)?;
-
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "emit",
-                |mut caller: Caller<'_, HostState>,
-                 ptr: i32,
-                 len: i32|
-                 -> Result<(), wasmtime::Error> {
-                    if !caller.data().permissions.contains(&Permission::EmitEvents) {
-                        return Err(format_err!("插件未声明 emit:events 权限，已拒绝发送事件"));
-                    }
-                    let text = read_guest_string(&mut caller, ptr, len)?;
-                    let value: serde_json::Value = serde_json::from_str(&text)
-                        .map_err(|err| format_err!("事件参数不是合法 JSON：{err}"))?;
-                    let name = value
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_owned();
-                    if name.is_empty() {
-                        return Err(format_err!("事件参数缺少 name 字段"));
-                    }
-                    let payload = value
-                        .get("payload")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                        .to_string();
-                    caller
-                        .data()
-                        .bridge
-                        .emit(&name, &payload)
-                        .map_err(|err| format_err!("发送事件失败：{err}"))?;
-                    Ok(())
-                },
-            )
-            .map_err(runtime_error)?;
-
+        define_host_imports(&mut linker, HOST_MODULE)?;
         Ok(linker)
     }
+}
+
+/// 把宿主 API 注册到 `module` 模块名下（插件侧按同名 `import` 解析）。
+fn define_host_imports(linker: &mut Linker<HostState>, module: &str) -> Result<(), PluginError> {
+    linker
+        .func_wrap(
+            module,
+            "log",
+            |mut caller: Caller<'_, HostState>, level: i32, ptr: i32, len: i32| {
+                let text = read_guest_string(&mut caller, ptr, len)?;
+                let state = caller.data_mut();
+                if state.log_bytes + text.len() > MAX_LOG_BYTES {
+                    return Ok(());
+                }
+                state.log_bytes += text.len();
+                let tag = match level {
+                    0 => "debug",
+                    1 => "info",
+                    2 => "warn",
+                    _ => "error",
+                };
+                state.logs.push(format!("[{tag}] {text}"));
+                Ok(())
+            },
+        )
+        .map_err(runtime_error)?;
+
+    linker
+        .func_wrap(module, "now_ms", || -> i64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_millis() as i64)
+                .unwrap_or(0)
+        })
+        .map_err(runtime_error)?;
+
+    linker
+        .func_wrap(
+            module,
+            "read_items",
+            |mut caller: Caller<'_, HostState>| -> Result<i64, wasmtime::Error> {
+                if !caller.data().permissions.contains(&Permission::ReadLibrary) {
+                    return Err(format_err!(
+                        "插件未声明 read:library 权限，已拒绝读取条目库"
+                    ));
+                }
+                let payload = caller
+                    .data()
+                    .bridge
+                    .read_items()
+                    .map_err(|err| format_err!("读取条目库失败：{err}"))?;
+                write_guest_string(&mut caller, &payload)
+            },
+        )
+        .map_err(runtime_error)?;
+
+    linker
+        .func_wrap(
+            module,
+            "emit",
+            |mut caller: Caller<'_, HostState>,
+             ptr: i32,
+             len: i32|
+             -> Result<(), wasmtime::Error> {
+                if !caller.data().permissions.contains(&Permission::EmitEvents) {
+                    return Err(format_err!("插件未声明 emit:events 权限，已拒绝发送事件"));
+                }
+                let text = read_guest_string(&mut caller, ptr, len)?;
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|err| format_err!("事件参数不是合法 JSON：{err}"))?;
+                let name = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if name.is_empty() {
+                    return Err(format_err!("事件参数缺少 name 字段"));
+                }
+                let payload = value
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+                    .to_string();
+                caller
+                    .data()
+                    .bridge
+                    .emit(&name, &payload)
+                    .map_err(|err| format_err!("发送事件失败：{err}"))?;
+                Ok(())
+            },
+        )
+        .map_err(runtime_error)?;
+
+    Ok(())
 }
 
 fn runtime_error(err: wasmtime::Error) -> PluginError {
@@ -431,7 +436,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lagm-wasm-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hashita-wasm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -512,7 +517,7 @@ mod tests {
     fn read_items_requires_permission() {
         let wat = r#"
 (module
-  (import "lagm" "read_items" (func $read_items (result i64)))
+  (import "hashita" "read_items" (func $read_items (result i64)))
   (memory (export "memory") 2)
   (global $next (mut i32) (i32.const 1024))
   (func (export "alloc") (param $len i32) (result i32)
@@ -540,7 +545,7 @@ mod tests {
     fn emit_requires_permission_and_is_forwarded() {
         let wat = r#"
 (module
-  (import "lagm" "emit" (func $emit (param i32 i32)))
+  (import "hashita" "emit" (func $emit (param i32 i32)))
   (memory (export "memory") 2)
   (data (i32.const 16) "{\"name\":\"demo\",\"payload\":{\"a\":1}}")
   (global $next (mut i32) (i32.const 1024))
@@ -574,7 +579,7 @@ mod tests {
     fn log_is_collected() {
         let wat = r#"
 (module
-  (import "lagm" "log" (func $log (param i32 i32 i32)))
+  (import "hashita" "log" (func $log (param i32 i32 i32)))
   (memory (export "memory") 2)
   (data (i32.const 16) "hello")
   (global $next (mut i32) (i32.const 1024))

@@ -1,4 +1,4 @@
-# LAGM
+# HASHITA
 
 本地动画 / 游戏库管理客户端（Windows 桌面，Tauri v2 + React + Rust）。
 
@@ -7,19 +7,20 @@
 
 ## 功能
 
-- **扫描**：目录型条目（一部番一个文件夹）与「根目录松散文件」两种组织方式都支持；松散视频按文件名归组；同一目录下的不同季与剧场版拆成独立条目
+- **扫描**：目录型条目（一部番一个文件夹）与「根目录松散文件」两种组织方式都支持；松散视频按文件名归组；同一目录下的不同季与剧场版拆成独立条目；特典 / NCOP 等附属内容独立编号为「特典 N」，不与正片进度互相覆盖
 - **自动匹配**：用内置「罗马音 → 日文原名」对照表把 `Shingeki no Kyojin` 这类文件名映射到 Bangumi 条目；文件夹名对不上时还会退回用里面的文件名再试一次
 - **播放**：支持外部播放器（PotPlayer / VLC / mpv / MPC），未配置时走系统默认关联程序；断点续播
 - **进度**：按集记录观看进度，本地保存并与 Bangumi 双向同步（冲突可批量裁决）
 - **收藏状态**：想看 / 在看 / 看过 / 搁置 / 抛弃，动画与游戏措辞分开（想看 vs 想玩）
-- **自定义分类**：独立分类页，分类即封面卡片可逐层下钻；条目与分类多对多，拖到卡片上即可归类；封面支持名称、本地图片、轮播分类内条目封面
+- **自定义分类**：独立分类页，分类即封面卡片可逐层下钻；条目与分类多对多，拖到卡片上即可归类；分类卡与分类内条目都支持拖拽排序；封面支持名称、本地图片、轮播分类内条目封面
+- **维护**：孤立进度清理（删掉磁盘上已不存在集号的进度记录）、元数据缓存统计与一键清空
 - **插件**：支持 UI 插件与 WASM 能力插件
 - **隐藏相关内容**：右上角圆钮一键显示 / 隐藏成人内容，条目库与分类页共用同一开关；判定依据是 Bangumi 标记与标签，未判定的条目会在设置页列出让你人工裁定
 - **自动更新**：发现新版本可直接下载安装，安装包带签名校验；更新失败可退回到发布页手动下载
 
 ## 安装
 
-到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `LAGM_x.y.z_x64-setup.exe`，双击安装即可。
+到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
 
@@ -67,7 +68,7 @@ $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=cargo --remap-path-prefix
 pnpm tauri build
 ```
 
-产物：`target/release/bundle/nsis/LAGM_x.y.z_x64-setup.exe`。
+产物：`target/release/bundle/nsis/HASHITA_x.y.z_x64-setup.exe`。
 
 构建完清掉 `RUSTFLAGS`（`Remove-Item Env:RUSTFLAGS`）：它参与编译指纹，留着会让后续 `cargo` 全量重建。
 
@@ -75,8 +76,8 @@ pnpm tauri build
 
 | 内容 | 路径 |
 |---|---|
-| 条目库、设置 | `%APPDATA%\com.lagm.desktop\library.db` |
-| 日志 | `%LOCALAPPDATA%\LAGM\logs`（滚动保存） |
+| 条目库、设置 | `%APPDATA%\com.hashita.desktop\library.db` |
+| 日志 | `%LOCALAPPDATA%\HASHITA\logs`（滚动保存） |
 | 封面缓存 | 设置页可配置，默认在用户缓存目录 |
 | Bangumi token | Windows 凭据管理器（不落明文文件） |
 
@@ -102,7 +103,7 @@ pnpm tauri build
 1. **保留许可与版权声明**——这是 MIT 唯一的硬性要求：再分发源码或二进制时，须附带 [LICENSE](LICENSE) 与原版权声明。
 2. **换掉内置的 Bangumi 应用凭据**——`crates/app-services/src/builtin.rs` 里是本项目自己的 OAuth 应用。照原样分发会让所有使用者共用同一份配额，一方被限流会牵连所有人；请在 Bangumi 开发者页面注册自己的应用后替换（回调地址见「开始开发」）。
 3. **衍生数据库仍需 ODbL**——若修改或再分发 `crates/bangumi-sync/data/titles.tsv`，衍生数据同样要以 ODbL v1.0 提供，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-4. **不要借名义背书**——MIT 不授予商标权。修改版请改名或注明「基于 LAGM 修改」，避免让人误以为是原作者发布的官方版本。
+4. **不要借名义背书**——MIT 不授予商标权。修改版请改名或注明「基于 HASHITA 修改」，避免让人误以为是原作者发布的官方版本。
 5. **标明本项目的仓库地址**
 
 只是自己改着用的话，除第 2 条外都不必操心。

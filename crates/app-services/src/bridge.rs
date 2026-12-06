@@ -2,7 +2,7 @@ use library_core::EventBus;
 use tauri::{AppHandle, Emitter};
 
 /// 前端订阅的事件通道名。主题放在信封的 `topic` 字段里，前端按主题分发。
-pub const EVENT_CHANNEL: &str = "lagm://event";
+pub const EVENT_CHANNEL: &str = "hashita://event";
 
 /// 把主干道事件转发为 Tauri event。
 ///

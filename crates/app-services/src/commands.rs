@@ -546,8 +546,8 @@ pub async fn ui_ready() -> ApiResult<()> {
 
 /// 日志目录与文件清单，供设置页展示与排查。
 #[tauri::command]
-pub async fn log_location() -> ApiResult<LogInfoDto> {
-    let dir = crate::logs::default_log_dir();
+pub async fn log_location(services: State<'_, Arc<Services>>) -> ApiResult<LogInfoDto> {
+    let dir = services.log_dir();
     run_blocking(move || Ok(crate::logs::log_info(&dir))).await
 }
 

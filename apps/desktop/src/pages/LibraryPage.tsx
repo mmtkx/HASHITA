@@ -1,11 +1,23 @@
-import { useEffect, useMemo, useState } from 'react';
-
-import NsfwToggle from '../components/NsfwToggle';
+import {
+  FolderCog,
+  LayoutGrid,
+  List,
+  Play,
+  RefreshCw,
+  ScanSearch,
+  Search,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   ApiError,
+  activeSessions as fetchActiveSessions,
   autoMatch,
   getSettings,
+  itemCover,
+  itemCovers,
   listItems,
   listProgress,
   playNextEpisode,
@@ -13,34 +25,34 @@ import {
   runningGames,
   scanLibrary,
   startGame,
-  itemCover,
-  itemCovers,
   subscribeAppEvents,
   trashItems,
+  type ActiveSession,
   type ItemKind,
   type ItemSummary,
 } from '../api';
 import ClearItemsDialog from '../components/ClearItemsDialog';
 import EpisodePicker from '../components/EpisodePicker';
 import IssueBanner from '../components/IssueBanner';
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
+import NsfwToggle from '../components/NsfwToggle';
+import type { LibraryPresetShortcut } from '../components/ui/AppNav';
+import ChibiMascot from '../components/ui/ChibiMascot';
+import ContinueHero from '../components/ui/ContinueHero';
+import MediaCard from '../components/ui/MediaCard';
+import StatusBadge from '../components/ui/StatusBadge';
 
 interface Props {
   version: number;
+  presetShortcut?: (LibraryPresetShortcut & { nonce: number }) | null;
   onOpen: (id: string) => void;
   onConfigure: () => void;
 }
 
 const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
-
-/** 「未分类」在筛选里用 0 表示：Bangumi 的状态码是 1~5，不会冲突。 */
 const UNCLASSIFIED = 0;
 
-/**
- * Bangumi 收藏状态码：1 想看/想玩、2 看过/玩过、3 在看/在玩、4 搁置、5 抛弃。
- *
- * 动画与游戏的措辞不同（看 vs 玩），跟 Bangumi 网页端保持一致；
- * 「全部」分类下按动画措辞显示。
- */
 const STATUS_ANIME: [number, string][] = [
   [1, '想看'],
   [2, '看过'],
@@ -55,7 +67,6 @@ const STATUS_GAME: [number, string][] = [
   [4, '搁置'],
   [5, '抛弃'],
 ];
-/** 不区分类型时（全部条目）：动画用「看」、游戏用「玩」，标签里两者并列。 */
 const STATUS_MIXED: [number, string][] = [
   [1, '想看/想玩'],
   [2, '看过/玩过'],
@@ -86,34 +97,47 @@ function describeMedia(item: ItemSummary): string {
   return episodeHint ? `${fileCount} ${unit} · ${episodeHint}` : `${fileCount} ${unit}`;
 }
 
-export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
+export default function LibraryPage({ version, presetShortcut, onOpen, onConfigure }: Props) {
   const [items, setItems] = useState<ItemSummary[]>([]);
-  const [kind, setKind] = useState<ItemKind | null>(null);
+  const [kind, setKind] = useState<ItemKind | null>(presetShortcut?.kind ?? null);
   const [keyword, setKeyword] = useState('');
-  // 是否隐藏成人内容：来自设置，切换设置后随 version 重新拉取。
   const [hideNsfw, setHideNsfw] = useState(true);
-  const [sort, setSort] = useState<SortKey>('title');
+  const [sort, setSort] = useState<SortKey>('updated');
   const [bound, setBound] = useState<BoundFilter>('all');
-  // 收藏状态筛选：null 表示不限。
-  const [status, setStatus] = useState<number | null>(null);
+  const [status, setStatus] = useState<number | null>(presetShortcut?.status ?? null);
   const [selected, setSelected] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState<'refresh' | 'trash' | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
-  // 表格 / 封面网格两种视图，选择记在本地。
   const [viewMode, setViewMode] = useState<'table' | 'grid'>(() =>
-    localStorage.getItem('lagm.viewMode') === 'grid' ? 'grid' : 'table',
+    localStorage.getItem('hashita.viewMode') === 'table' ? 'table' : 'grid',
   );
   const [covers, setCovers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [matching, setMatching] = useState(false);
   const [clearing, setClearing] = useState(false);
-  // 选集面板：记录当前要展开的条目。
   const [picking, setPicking] = useState<{ id: string; title: string } | null>(null);
   const [runningIds, setRunningIds] = useState<string[]>([]);
+  const [sessions, setSessions] = useState<ActiveSession[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [issues, setIssues] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!presetShortcut) return;
+    setKind(presetShortcut.kind);
+    setStatus(presetShortcut.status);
+  }, [presetShortcut]);
+
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,9 +153,12 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    runningGames()
-      .then((games) => {
-        if (!cancelled) setRunningIds(games.map((game) => game.itemId));
+    Promise.all([runningGames(), fetchActiveSessions()])
+      .then(([games, active]) => {
+        if (!cancelled) {
+          setRunningIds(games.map((game) => game.itemId));
+          setSessions(active);
+        }
       })
       .catch((err: unknown) => console.warn('读取运行状态失败', err));
     return () => {
@@ -140,7 +167,7 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
   }, [version]);
 
   useEffect(() => {
-    localStorage.setItem('lagm.viewMode', viewMode);
+    localStorage.setItem('hashita.viewMode', viewMode);
   }, [viewMode]);
 
   useEffect(() => {
@@ -153,11 +180,9 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
         if (itemId !== '') {
           itemCover(itemId)
             .then((url) => {
-              if (url) setCovers((prev) => ({ ...prev, [itemId]: url }));
+              if (url && !disposed) setCovers((prev) => ({ ...prev, [itemId]: url }));
             })
-            .catch(() => {
-              // 封面是装饰，失败不提示。
-            });
+            .catch(() => undefined);
         }
         return;
       }
@@ -167,12 +192,21 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
         if (Number.isFinite(done) && Number.isFinite(total)) setBatchProgress({ done, total });
         return;
       }
-      if (!envelope.topic.startsWith('launcher:game:')) return;
-      runningGames()
-        .then((games) => {
-          if (!disposed) setRunningIds(games.map((game) => game.itemId));
-        })
-        .catch((err: unknown) => console.warn('刷新运行状态失败', err));
+      if (envelope.topic.startsWith('launcher:game:')) {
+        runningGames()
+          .then((games) => {
+            if (!disposed) setRunningIds(games.map((game) => game.itemId));
+          })
+          .catch((err: unknown) => console.warn('刷新运行状态失败', err));
+        return;
+      }
+      if (envelope.topic.startsWith('player:session:')) {
+        fetchActiveSessions()
+          .then((active) => {
+            if (!disposed) setSessions(active);
+          })
+          .catch(() => undefined);
+      }
     })
       .then((dispose) => {
         if (disposed) dispose();
@@ -193,7 +227,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
       .then((data) => {
         if (cancelled) return;
         setItems(data);
-        // 列表变化后已选中的条目可能已经不存在，顺手清掉。
         setSelected((current) => current.filter((id) => data.some((item) => item.id === id)));
         setError(null);
       })
@@ -212,8 +245,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
   const visible = useMemo(() => {
     const trimmed = keyword.trim().toLowerCase();
     const filtered = items.filter((item) => {
-      // 隐藏开关只作用于成人条目；未判定的一律显示，避免用户以为条目丢了。
-      // 想看被隐藏的条目用右上角的圆钮，不再保留输入 nsfw 的暗门。
       if (hideNsfw && item.nsfw === 'adult') return false;
       if (trimmed) {
         const hit =
@@ -241,7 +272,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
     return sorted;
   }, [items, keyword, bound, sort, status, hideNsfw]);
 
-  /** 各收藏状态的条目数：不受搜索与状态筛选影响，否则数字会随点击跳动。 */
   const statusCounts = useMemo(() => {
     const counts = new Map<number, number>();
     for (const item of items) {
@@ -257,8 +287,11 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
   );
   const unclassified = items.length - classifiedTotal;
 
-  // 封面视图才去取图；idsKey 稳定，避免 items 每次新建数组导致循环请求。
-  const idsKey = visible.map((item) => item.id).join(',');
+  // 封面视图批量取已缓存封面（按可见列表分片控制，不盲目全量请求）。
+  const idsKey = visible
+    .slice(0, 120)
+    .map((item) => item.id)
+    .join(',');
   useEffect(() => {
     if (viewMode !== 'grid' || idsKey === '') return;
     let cancelled = false;
@@ -275,31 +308,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
   const allVisibleSelected =
     visible.length > 0 && visible.every((item) => selected.includes(item.id));
 
-  async function handleScan() {
-    setScanning(true);
-    setError(null);
-    setIssues([]);
-    setNotice(null);
-    try {
-      const summary = await scanLibrary();
-      let message = `扫描完成：新增 ${summary.totalCreated} · 更新 ${summary.totalUpdated} · 未变 ${summary.totalUnchanged}`;
-      setIssues(summary.messages);
-      setItems(await listItems(kind));
-      // 扫描后自动匹配并拉取云端（未授权时静默跳过）。
-      const matched = await tryAutoMatch();
-      if (matched) {
-        message += `；${matched}`;
-        setItems(await listItems(kind));
-      }
-      setNotice(message);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setScanning(false);
-    }
-  }
-
-  /** 返回一句结果描述；未授权或失败返回 null（不打断扫描流程）。 */
   async function tryAutoMatch(): Promise<string | null> {
     try {
       const report = await autoMatch();
@@ -318,6 +326,29 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
       if (err instanceof ApiError && err.code === 'sync_not_authorized') return null;
       console.warn('自动匹配失败', err);
       return null;
+    }
+  }
+
+  async function handleScan() {
+    setScanning(true);
+    setError(null);
+    setIssues([]);
+    setNotice(null);
+    try {
+      const summary = await scanLibrary();
+      let msg = `扫描完成：新增 ${summary.totalCreated} · 更新 ${summary.totalUpdated} · 未变 ${summary.totalUnchanged}`;
+      setIssues(summary.messages);
+      setItems(await listItems(kind));
+      const matched = await tryAutoMatch();
+      if (matched) {
+        msg += `；${matched}`;
+        setItems(await listItems(kind));
+      }
+      setNotice(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
     }
   }
 
@@ -340,7 +371,7 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
       setItems(await listItems(kind));
     } catch (err) {
       if (err instanceof ApiError && err.code === 'sync_not_authorized') {
-        setError('尚未授权 Bangumi，请先到设置页完成授权。');
+        setError('尚未授权 Bangumi，请先到账号页或设置完成授权。');
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -376,15 +407,15 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
     setNotice(null);
     try {
       const report = await refreshMetadataBatch(selected);
-      let message = `刷新完成：成功 ${report.refreshed} 个`;
-      if (report.skipped > 0) message += `，跳过未绑定 ${report.skipped} 个`;
-      if (report.failed > 0) message += `，失败 ${report.failed} 个`;
-      setNotice(message);
+      let msg = `刷新完成：成功 ${report.refreshed} 个`;
+      if (report.skipped > 0) msg += `，跳过未绑定 ${report.skipped} 个`;
+      if (report.failed > 0) msg += `，失败 ${report.failed} 个`;
+      setNotice(msg);
       setIssues(report.messages);
       setItems(await listItems(kind));
     } catch (err) {
       if (err instanceof ApiError && err.code === 'sync_not_authorized') {
-        setError('尚未授权 Bangumi，请先到设置页完成授权。');
+        setError('尚未授权 Bangumi，请先到账号页完成授权。');
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -396,7 +427,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
 
   async function handleBatchTrash() {
     if (selected.length === 0) return;
-    // 破坏性操作：先确认要删多少条，逐条永久删除仍必须去详情页输入标题。
     if (!window.confirm(`将把 ${selected.length} 个条目移入系统回收站（可还原），继续？`)) return;
     setBatchBusy('trash');
     setError(null);
@@ -404,9 +434,9 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
     setNotice(null);
     try {
       const report = await trashItems(selected);
-      let message = `已移入回收站 ${report.deleted} 个`;
-      if (report.failed > 0) message += `，失败 ${report.failed} 个`;
-      setNotice(message);
+      let msg = `已移入回收站 ${report.deleted} 个`;
+      if (report.failed > 0) msg += `，失败 ${report.failed} 个`;
+      setNotice(msg);
       setIssues(report.messages);
       setSelected([]);
       setItems(await listItems(kind));
@@ -417,7 +447,6 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
     }
   }
 
-  /** 开始观看：从「已看的最大集号」之后继续；没有进度就从第一集开始。 */
   async function handleStartWatching(item: ItemSummary) {
     setError(null);
     setNotice(null);
@@ -445,161 +474,256 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
       setNotice(`已启动《${item.title}》（pid ${running.pid}）`);
       setRunningIds((ids) => (ids.includes(item.id) ? ids : [...ids, item.id]));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.code === 'binding_missing') {
+        setNotice(`《${item.title}》尚未绑定可执行文件，请进入详情页选择。`);
+        onOpen(item.id);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  function handleQuickAction(item: ItemSummary) {
+    if (item.kind === 'anime') {
+      setPicking({ id: item.id, title: item.title });
+    } else {
+      void handleLaunchGame(item);
     }
   }
 
   const filteredOut = items.length - visible.length;
+  const activeSessionIds = useMemo(() => new Set(sessions.map((s) => s.itemId)), [sessions]);
 
   return (
-    <div className="page">
-      <header className="page-head">
+    <div className="space-y-4 pb-8">
+      {/* 顶部标题与全局动作栏 */}
+      <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1>条目库</h1>
-          <p className="muted">
-            共 {items.length} 个条目
-            {filteredOut > 0 ? ` · 已筛选 ${visible.length} 个` : ''}
-          </p>
+          <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
+            <span className="h-2 w-2 bg-[var(--accent-primary)]" />
+            ARCHIVE // MEDIA LIBRARY
+          </div>
+          <h1 className="font-display mt-0.5 text-2xl font-black tracking-wide text-[var(--text-primary)]">
+            条目库
+            <span className="font-mono-tech ml-3 text-xs font-bold text-[var(--text-muted)]">
+              TOTAL {items.length}
+              {filteredOut > 0 ? ` / VISIBLE ${visible.length}` : ''}
+            </span>
+          </h1>
         </div>
-        <div className="page-actions">
-          <button type="button" className="btn" onClick={onConfigure}>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onConfigure}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[var(--accent-secondary)]"
+          >
+            <FolderCog className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
             根目录设置
           </button>
           <button
             type="button"
-            className="btn"
             onClick={() => setClearing(true)}
             title="只清除软件里的条目记录，不动磁盘文件"
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] transition hover:border-[var(--danger)] hover:text-[var(--danger)]"
           >
+            <Trash2 className="h-3.5 w-3.5" />
             清空条目
           </button>
           <button
             type="button"
-            className="btn"
             onClick={() => void handleAutoMatch()}
             disabled={matching}
             title="搜索 Bangumi 并自动绑定当前未绑定条目"
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
           >
+            <Sparkles className="h-3.5 w-3.5" />
             {matching ? '匹配中…' : '自动匹配'}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={handleScan}
+            onClick={() => void handleScan()}
             disabled={scanning}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] transition hover:brightness-110 disabled:opacity-50"
           >
+            <ScanSearch className="h-3.5 w-3.5" />
             {scanning ? '扫描中…' : '扫描目录'}
           </button>
           <NsfwToggle hidden={hideNsfw} onChange={setHideNsfw} />
         </div>
       </header>
 
-      <div className="toolbar">
-        <div className="segmented">
+      {/* 分镜式置顶看板（仅在有条目时显示） */}
+      {!loading && items.length > 0 && (
+        <ContinueHero
+          items={visible.length > 0 ? visible : items}
+          covers={covers}
+          runningIds={runningIds}
+          activeSessions={sessions}
+          onOpen={onOpen}
+          onQuickPlay={handleQuickAction}
+        />
+      )}
+
+      {/* 主筛选与视图工具栏 */}
+      <div className="clip-chamfer-md flex flex-wrap items-center justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+        {/* 类型切分 */}
+        <div className="flex items-center gap-1 bg-[var(--bg-deep)] p-1">
           {[
             { key: null, label: '全部' },
             { key: 'anime' as ItemKind, label: '动画' },
             { key: 'game' as ItemKind, label: '游戏' },
-          ].map((option) => (
-            <button
-              key={option.label}
-              type="button"
-              className={kind === option.key ? 'segment is-active' : 'segment'}
-              onClick={() => setKind(option.key)}
-            >
-              {option.label}
-            </button>
-          ))}
+          ].map((option) => {
+            const active = kind === option.key;
+            return (
+              <button
+                key={option.label}
+                type="button"
+                onClick={() => setKind(option.key)}
+                className={`clip-skew-badge px-3.5 py-1 text-xs font-extrabold transition ${
+                  active
+                    ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
         </div>
-        <div className="toolbar-right">
+
+        {/* 绑定、排序、搜索与视图切换 */}
+        <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
           <select
-            className="select"
             value={bound}
             onChange={(event) => setBound(event.target.value as BoundFilter)}
             title="按 Bangumi 绑定状态筛选"
+            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
           >
             <option value="all">全部绑定状态</option>
             <option value="bound">只看已绑定</option>
             <option value="unbound">只看未绑定</option>
           </select>
+
           <select
-            className="select"
             value={sort}
             onChange={(event) => setSort(event.target.value as SortKey)}
             title="排序方式"
+            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
           >
-            <option value="title">按标题</option>
             <option value="updated">按最近更新</option>
+            <option value="title">按标题</option>
             <option value="files">按文件数</option>
           </select>
-          <input
-            className="input search"
-            placeholder="按标题或路径筛选"
-            value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
-          />
-          <div className="segmented" title="切换显示方式">
+
+          <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input
+              className="clip-chamfer-sm w-full border border-[var(--border-subtle)] bg-[var(--bg-deep)] py-1.5 pr-3 pl-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-secondary)] focus:outline-none"
+              placeholder="按标题或路径筛选…"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+            />
+          </div>
+
+          <div className="flex items-center gap-1 bg-[var(--bg-deep)] p-1" title="切换显示方式">
             <button
               type="button"
-              className={viewMode === 'table' ? 'segment is-active' : 'segment'}
-              onClick={() => setViewMode('table')}
+              onClick={() => setViewMode('grid')}
+              className={`clip-chamfer-sm inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold transition ${
+                viewMode === 'grid'
+                  ? 'bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              列表
+              <LayoutGrid className="h-3.5 w-3.5" />
+              封面
             </button>
             <button
               type="button"
-              className={viewMode === 'grid' ? 'segment is-active' : 'segment'}
-              onClick={() => setViewMode('grid')}
+              onClick={() => setViewMode('table')}
+              className={`clip-chamfer-sm inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold transition ${
+                viewMode === 'table'
+                  ? 'bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              封面
+              <List className="h-3.5 w-3.5" />
+              列表
             </button>
           </div>
         </div>
       </div>
 
-      <div className="status-tabs">
+      {/* 收藏状态多边形筛选条 */}
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          className={status === null ? 'status-tab is-active' : 'status-tab'}
           onClick={() => setStatus(null)}
+          className={`clip-skew-badge inline-flex items-center gap-1.5 border px-3 py-1 text-xs font-bold transition ${
+            status === null
+              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
         >
-          全部
-          <span className="status-count">{items.length}</span>
+          <span>全部</span>
+          <span className="font-mono-tech text-[10px] opacity-80">{items.length}</span>
         </button>
-        {statusOptions(kind).map(([value, label]) => (
-          <button
-            key={value}
-            type="button"
-            className={status === value ? 'status-tab is-active' : 'status-tab'}
-            onClick={() => setStatus(status === value ? null : value)}
-          >
-            {label}
-            <span className="status-count">{statusCounts.get(value) ?? 0}</span>
-          </button>
-        ))}
+
+        {statusOptions(kind).map(([value, label]) => {
+          const active = status === value;
+          return (
+            <button
+              key={value}
+              type="button"
+              onClick={() => setStatus(active ? null : value)}
+              className={`clip-skew-badge inline-flex items-center gap-1.5 border px-3 py-1 text-xs font-bold transition ${
+                active
+                  ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--accent-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>{label}</span>
+              <span className="font-mono-tech text-[10px] opacity-80">
+                {statusCounts.get(value) ?? 0}
+              </span>
+            </button>
+          );
+        })}
+
         {unclassified > 0 && (
           <button
             type="button"
-            className={status === UNCLASSIFIED ? 'status-tab is-active' : 'status-tab'}
             onClick={() => setStatus(status === UNCLASSIFIED ? null : UNCLASSIFIED)}
             title="未绑定 Bangumi，或云端没有收藏状态"
+            className={`clip-skew-badge inline-flex items-center gap-1.5 border px-3 py-1 text-xs font-bold transition ${
+              status === UNCLASSIFIED
+                ? 'border-[var(--accent-tertiary)] bg-[var(--accent-tertiary)] text-[var(--text-on-tertiary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
           >
-            未分类
-            <span className="status-count">{unclassified}</span>
+            <span>未分类</span>
+            <span className="font-mono-tech text-[10px] opacity-80">{unclassified}</span>
           </button>
         )}
       </div>
 
+      {/* 批量操作条 */}
       {selected.length > 0 && (
-        <div className="batch-bar">
-          <span>已选 {selected.length} 个</span>
-          <div className="row-actions">
+        <div className="clip-chamfer-sm flex flex-wrap items-center justify-between gap-3 border border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-4 py-2.5 text-xs">
+          <span className="font-bold text-[var(--text-primary)]">
+            已选中{' '}
+            <span className="font-mono-tech text-[var(--accent-primary)]">{selected.length}</span>{' '}
+            个条目
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => void handleBatchRefresh()}
               disabled={batchBusy !== null}
+              className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--bg-surface)] px-3 py-1.5 font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)] disabled:opacity-50"
             >
+              <RefreshCw className="h-3.5 w-3.5" />
               {batchBusy === 'refresh'
                 ? batchProgress
                   ? `刷新中 ${batchProgress.done}/${batchProgress.total}`
@@ -608,17 +732,18 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
             </button>
             <button
               type="button"
-              className="btn btn-tiny btn-danger"
               onClick={() => void handleBatchTrash()}
               disabled={batchBusy !== null}
+              className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--danger)] px-3 py-1.5 font-bold text-[var(--text-on-danger)] hover:brightness-110 disabled:opacity-50"
             >
+              <Trash2 className="h-3.5 w-3.5" />
               {batchBusy === 'trash' ? '删除中…' : '移入回收站'}
             </button>
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => setSelected([])}
               disabled={batchBusy !== null}
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               清除选择
             </button>
@@ -626,194 +751,194 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
         </div>
       )}
 
-      {error && <div className="banner banner-error">{error}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
       <IssueBanner title="自动匹配提示" items={issues} onDismiss={() => setIssues([])} />
-      {notice && <div className="banner banner-ok">{notice}</div>}
 
+      {/* 内容展示区 */}
       {loading ? (
-        <div className="placeholder">正在读取条目…</div>
-      ) : visible.length === 0 ? (
-        <div className="placeholder">
-          <p>还没有条目。</p>
-          <p className="muted">
-            先在设置里配置动画根目录与游戏根目录（二者不能互为父子目录），再点击「扫描目录」。
-          </p>
-          <button type="button" className="btn" onClick={onConfigure}>
-            去配置
-          </button>
-        </div>
-      ) : viewMode === 'grid' ? (
-        <div className="cover-grid">
-          {visible.map((item) => (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          {Array.from({ length: 12 }).map((_, i) => (
             <div
+              key={i}
+              className="clip-chamfer-card h-72 animate-pulse border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            />
+          ))}
+        </div>
+      ) : visible.length === 0 ? (
+        items.length === 0 ? (
+          <ChibiMascot
+            mood="empty"
+            codeTag="HASHITA // NO ARCHIVES"
+            title="媒体库还没有收录任何作品"
+            description="请先在系统设置中指定动画根目录与游戏根目录（二者不可互为父子目录），随后点击上方「扫描目录」或直接将文件夹拖入窗口。"
+            action={
+              <button
+                type="button"
+                onClick={onConfigure}
+                className="clip-chamfer-sm inline-flex items-center gap-2 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
+              >
+                <FolderCog className="h-4 w-4" />
+                前往配置根目录
+              </button>
+            }
+          />
+        ) : (
+          <ChibiMascot
+            mood="search"
+            codeTag="HASHITA // FILTER EMPTY"
+            title="当前筛选条件下没有匹配条目"
+            description="试试清空搜索词、切换「全部」类型或放开成人内容过滤开关。"
+            action={
+              <button
+                type="button"
+                onClick={() => {
+                  setKind(null);
+                  setStatus(null);
+                  setBound('all');
+                  setKeyword('');
+                }}
+                className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)]"
+              >
+                重置全部筛选
+              </button>
+            }
+          />
+        )
+      ) : viewMode === 'grid' ? (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          {visible.map((item) => (
+            <MediaCard
               key={item.id}
-              className={selected.includes(item.id) ? 'cover-card is-selected' : 'cover-card'}
-              onClick={() => onOpen(item.id)}
-            >
-              <div className="cover-frame">
-                {covers[item.id] ? (
-                  <img src={covers[item.id]} alt={`${item.title} 封面`} loading="lazy" />
-                ) : (
-                  <div className="cover-empty">{item.title.slice(0, 2)}</div>
-                )}
-                <label className="cover-check" onClick={(event) => event.stopPropagation()}>
-                  <input
-                    type="checkbox"
-                    checked={selected.includes(item.id)}
-                    onChange={() => toggleOne(item.id)}
-                    aria-label={`选择 ${item.title}`}
-                  />
-                </label>
-                {runningIds.includes(item.id) && (
-                  <span className="badge badge-running cover-flag">运行中</span>
-                )}
-                {/* 悬停显形：直接盖在封面上，避免常驻按钮占位把卡片撑高。 */}
-                <div className="cover-hover" onClick={(event) => event.stopPropagation()}>
-                  {item.kind === 'anime' ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-tiny"
-                        onClick={() => setPicking({ id: item.id, title: item.title })}
-                        title="列出所有集，点一集直接播放"
-                      >
-                        选集
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-tiny btn-primary"
-                        onClick={() => void handleStartWatching(item)}
-                        title="从上次看到的下一集继续"
-                      >
-                        开始观看
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-tiny btn-primary"
-                      onClick={() => void handleLaunchGame(item)}
-                      title="启动游戏"
-                    >
-                      启动
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="cover-title" title={item.title}>
-                {item.title}
-              </div>
-              <div className="cover-meta muted">
-                <span className={`badge badge-${item.kind}`}>{KIND_LABEL[item.kind]}</span>
-                {statusLabel(item.kind, item.collectionStatus) ? (
-                  <span className="badge badge-status">
-                    {statusLabel(item.kind, item.collectionStatus)}
-                  </span>
-                ) : null}
-                <span>{describeMedia(item)}</span>
-              </div>
-            </div>
+              item={item}
+              cover={covers[item.id]}
+              selected={selected.includes(item.id)}
+              running={runningIds.includes(item.id)}
+              playing={activeSessionIds.has(item.id)}
+              statusText={statusLabel(item.kind, item.collectionStatus)}
+              onToggleSelect={toggleOne}
+              onOpen={onOpen}
+              onQuickAction={handleQuickAction}
+            />
           ))}
         </div>
       ) : (
-        <div className="table-wrap">
-          <table className="table">
-            <thead>
-              <tr>
-                <th className="col-check">
-                  <input
-                    type="checkbox"
-                    checked={allVisibleSelected}
-                    onChange={toggleAllVisible}
-                    aria-label="全选当前列表"
-                  />
-                </th>
-                <th>标题</th>
-                <th className="col-kind">类型</th>
-                <th className="col-media">文件</th>
-                <th className="col-bangumi">Bangumi</th>
-                <th className="col-status">状态</th>
-                <th>文件夹</th>
-                <th className="col-actions">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((item) => (
-                <tr key={item.id} onClick={() => onOpen(item.id)} className="row">
-                  <td className="col-check" onClick={(event) => event.stopPropagation()}>
+        <div className="clip-chamfer-md overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[11px] font-extrabold tracking-wider text-[var(--text-muted)] uppercase">
+                  <th className="w-10 px-3 py-3">
                     <input
                       type="checkbox"
-                      checked={selected.includes(item.id)}
-                      onChange={() => toggleOne(item.id)}
-                      aria-label={`选择 ${item.title}`}
+                      checked={allVisibleSelected}
+                      onChange={toggleAllVisible}
+                      aria-label="全选当前列表"
+                      className="accent-[var(--accent-primary)]"
                     />
-                  </td>
-                  <td className="cell-title">
-                    {item.title}
-                    {runningIds.includes(item.id) && (
-                      <span className="badge badge-running">运行中</span>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`badge badge-${item.kind}`}>{KIND_LABEL[item.kind]}</span>
-                  </td>
-                  <td className="muted">{describeMedia(item)}</td>
-                  <td>
-                    {item.bangumiSubjectId === null ? (
-                      <span className="muted">未绑定</span>
-                    ) : (
-                      <span className="badge badge-bound">#{item.bangumiSubjectId}</span>
-                    )}
-                  </td>
-                  <td className="col-status">
-                    {statusLabel(item.kind, item.collectionStatus) ? (
-                      <span className="badge badge-status">
-                        {statusLabel(item.kind, item.collectionStatus)}
-                      </span>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
-                  </td>
-                  <td className="cell-path" title={item.folderPath}>
-                    {item.folderPath}
-                  </td>
-                  <td className="col-actions" onClick={(event) => event.stopPropagation()}>
-                    <div className="row-quick">
-                      {item.kind === 'anime' ? (
-                        <>
-                          <button
-                            type="button"
-                            className="btn btn-tiny"
-                            onClick={() => setPicking({ id: item.id, title: item.title })}
-                            title="列出所有集，点一集直接播放"
-                          >
-                            选集
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-tiny"
-                            onClick={() => void handleStartWatching(item)}
-                            title="从上次看到的下一集继续"
-                          >
-                            观看
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-tiny"
-                          onClick={() => void handleLaunchGame(item)}
-                          title="启动游戏"
-                        >
-                          启动
-                        </button>
-                      )}
-                    </div>
-                  </td>
+                  </th>
+                  <th className="px-3 py-3">标题</th>
+                  <th className="w-20 px-3 py-3">类型</th>
+                  <th className="w-40 px-3 py-3">文件</th>
+                  <th className="w-28 px-3 py-3">Bangumi</th>
+                  <th className="w-24 px-3 py-3">状态</th>
+                  <th className="px-3 py-3">文件夹</th>
+                  <th className="w-36 px-3 py-3 text-right">操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {visible.map((item) => (
+                  <tr
+                    key={item.id}
+                    onClick={() => onOpen(item.id)}
+                    className="cursor-pointer transition hover:bg-[var(--bg-hover)]"
+                  >
+                    <td className="px-3 py-2.5" onClick={(event) => event.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={selected.includes(item.id)}
+                        onChange={() => toggleOne(item.id)}
+                        aria-label={`选择 ${item.title}`}
+                        className="accent-[var(--accent-primary)]"
+                      />
+                    </td>
+                    <td className="px-3 py-2.5 font-bold text-[var(--text-primary)]">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate">{item.title}</span>
+                        {runningIds.includes(item.id) && (
+                          <StatusBadge tone="ok">运行中</StatusBadge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                        {KIND_LABEL[item.kind]}
+                      </StatusBadge>
+                    </td>
+                    <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
+                      {describeMedia(item)}
+                    </td>
+                    <td className="font-mono-tech px-3 py-2.5">
+                      {item.bangumiSubjectId === null ? (
+                        <span className="text-[var(--text-muted)]">未绑定</span>
+                      ) : (
+                        <StatusBadge tone="clash">#{item.bangumiSubjectId}</StatusBadge>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      {statusLabel(item.kind, item.collectionStatus) ? (
+                        <StatusBadge tone="warn">
+                          {statusLabel(item.kind, item.collectionStatus)}
+                        </StatusBadge>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">—</span>
+                      )}
+                    </td>
+                    <td
+                      className="font-mono-tech max-w-[220px] truncate px-3 py-2.5 text-[var(--text-muted)]"
+                      title={item.folderPath}
+                    >
+                      {item.folderPath}
+                    </td>
+                    <td
+                      className="px-3 py-2.5 text-right"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <div className="inline-flex items-center gap-1.5">
+                        {item.kind === 'anime' ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setPicking({ id: item.id, title: item.title })}
+                              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1 font-bold hover:border-[var(--accent-secondary)]"
+                            >
+                              选集
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleStartWatching(item)}
+                              className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-2.5 py-1 font-bold text-[var(--text-on-primary)] hover:brightness-110"
+                            >
+                              <Play className="h-3 w-3 fill-current" />
+                              观看
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleLaunchGame(item)}
+                            className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-secondary)] px-2.5 py-1 font-bold text-[var(--text-on-secondary)] hover:brightness-110"
+                          >
+                            <Play className="h-3 w-3 fill-current" />
+                            启动
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

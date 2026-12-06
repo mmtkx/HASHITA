@@ -221,7 +221,8 @@ mod tests {
     use std::sync::Arc;
 
     fn temp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lagm-game-{}-{}", name, uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("hashita-game-{}-{}", name, uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create root");
         dir
     }

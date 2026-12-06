@@ -16,7 +16,7 @@ use crate::token::TokenSet;
 pub const AUTHORIZE_URL: &str = "https://bgm.tv/oauth/authorize";
 pub const TOKEN_URL: &str = "https://bgm.tv/oauth/access_token";
 pub const USER_AGENT: &str = concat!(
-    "lagm/lagm-desktop/",
+    "hashita/hashita-desktop/",
     env!("CARGO_PKG_VERSION"),
     " (Windows)"
 );
@@ -97,10 +97,10 @@ pub fn extract_code(input: &str) -> Option<String> {
     None
 }
 
-/// 授权排障日志：写 `%TEMP%\lagm-oauth.log`，best-effort，不记录 code 明文。
+/// 授权排障日志：写 `%TEMP%\hashita-oauth.log`，best-effort，不记录 code 明文。
 fn debug_log(message: &str) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("lagm-oauth.log");
+    let path = std::env::temp_dir().join("hashita-oauth.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -163,7 +163,11 @@ fn wait_on_server(
                     query_param(&raw_url, "error").is_some()
                 ));
                 if let Some(error) = query_param(&raw_url, "error") {
-                    respond_html(request, 400, "<h1>授权失败</h1><p>请在 LAGM 中重试。</p>");
+                    respond_html(
+                        request,
+                        400,
+                        "<h1>授权失败</h1><p>请在 HASHITA 中重试。</p>",
+                    );
                     return Err(SyncError::Api(format!("授权被拒绝：{error}")));
                 }
                 let Some(code) = query_param(&raw_url, "code") else {
@@ -178,8 +182,8 @@ fn wait_on_server(
                 respond_html(
                     request,
                     200,
-                    "<!doctype html><meta charset=\"utf-8\"><title>LAGM 授权完成</title>\
-                     <h1>授权完成</h1><p>可以关闭此页面并返回 LAGM。</p>",
+                    "<!doctype html><meta charset=\"utf-8\"><title>HASHITA 授权完成</title>\
+                     <h1>授权完成</h1><p>可以关闭此页面并返回 HASHITA。</p>",
                 );
                 return Ok(code);
             }

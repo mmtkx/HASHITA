@@ -1,3 +1,16 @@
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronRight,
+  FolderPlus,
+  Image as ImageIcon,
+  Layers,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 
@@ -25,6 +38,7 @@ import type { Category, ItemCandidate, ItemKind } from '../api';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
 import NsfwToggle from '../components/NsfwToggle';
+import StatusBadge from '../components/ui/StatusBadge';
 
 const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
 
@@ -33,7 +47,6 @@ type KindFilter = 'all' | ItemKind;
 type DragPayload =
   { kind: 'items'; ids: string[]; scope?: 'drawer' | 'level' } | { kind: 'category'; id: string };
 
-/** 拖动开始时冻结的一张卡片布局，用于计算「光标在哪两张卡之间」。 */
 interface DragSlot {
   id: string;
   left: number;
@@ -44,15 +57,9 @@ interface DragSlot {
   height: number;
 }
 
-/**
- * 光标落在「哪两个槽位之间」：先按行累计整行，再在该行里数越过了几个槽位的中线。
- *
- * 拖动开始时把位置冻结下来（`DragSlot`），因此结果不受占位卡造成的位移影响。
- */
 function slotIndexAt(slots: DragSlot[], x: number, y: number): number | null {
   if (slots.length === 0) return null;
   const last = slots[slots.length - 1];
-  // 明显落在卡片区域下方（条目行、空白）：保持当前槽位，不要一路滑到末尾。
   if (y > last.bottom + 12) return null;
   const rows: DragSlot[][] = [];
   for (const slot of slots) {
@@ -96,14 +103,12 @@ function captureSlots(ids: string[], refs: Map<string, HTMLElement>): DragSlot[]
     .filter((slot): slot is DragSlot => slot !== null);
 }
 
-/// 抽屉一次渲染的上限；超过时提示用搜索收窄。
 const DRAWER_RENDER_LIMIT = 200;
 
 interface Props {
   onOpen: (id: string) => void;
 }
 
-/** 抽屉候选没有探测过的文件信息，用目录名当副标题（同级重名时靠它区分）。 */
 function folderLabel(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : path;
@@ -115,7 +120,6 @@ function sortSiblings(rows: Category[]): Category[] {
   );
 }
 
-// 大图一次性展开成数组会撑爆调用栈，分块拼接。
 function toBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -126,12 +130,13 @@ function toBase64(buffer: ArrayBuffer): string {
   return window.btoa(binary);
 }
 
-/** 分类浏览页：分类节点就是封面卡片，逐层下钻；条目卡拖到卡片上完成归类。 */
+/**
+ * 分类浏览页：
+ * 保留冻结坐标 Pointer 拖拽 + FLIP 让位动画，升级为和风斜切卡片与侧边待归类抽屉。
+ */
 export default function CategoriesPage({ onOpen }: Props) {
   const [categories, setCategories] = useState<Category[]>([]);
-  // 抽屉候选由后端按「当前分类直属成员」排除，只查库不探测目录。
   const [candidates, setCandidates] = useState<ItemCandidate[]>([]);
-  // 从根到当前层的分类 id，最后一个是当前分类（空表示根层）。
   const [path, setPath] = useState<string[]>([]);
   const [levelItems, setLevelItems] = useState<ItemCandidate[]>([]);
   const [covers, setCovers] = useState<Record<string, string>>({});
@@ -141,7 +146,7 @@ export default function CategoriesPage({ onOpen }: Props) {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(() => {
-    const saved = Number(localStorage.getItem('lagm.catDrawerWidth'));
+    const saved = Number(localStorage.getItem('hashita.catDrawerWidth'));
     return Number.isFinite(saved) && saved >= 240 ? saved : 320;
   });
   const [drawerKind, setDrawerKind] = useState<KindFilter>('all');
@@ -156,25 +161,18 @@ export default function CategoriesPage({ onOpen }: Props) {
   const [draftName, setDraftName] = useState('');
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
-  // 占位卡槽位（在「去掉被拖卡片之后」的序列里的下标）。
   const [dropIndex, setDropIndex] = useState<number | null>(null);
-  // 条目排序的占位槽位（当前层条目序列里的下标）。
   const [itemDropIndex, setItemDropIndex] = useState<number | null>(null);
-  // 停在同一张卡片中心时改为「放进这张卡」（成为子分类）。
   const [nestTarget, setNestTarget] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<{
     label: string;
     kind: DragPayload['kind'];
-    /** 拖的是哪个分类（拖条目时为 null），用于在网格里空出它自己的位置。 */
     categoryId: string | null;
-    /** 拖的是哪个本层条目（用于条目排序时空出位置）。 */
     itemId: string | null;
     x: number;
     y: number;
   } | null>(null);
-  // 拖动中的实时提示：与普通提示共用左下角窗口，指针抬起即回收。
   const [dragHint, setDragHint] = useState<string | null>(null);
-  // 卡片元素与上一帧的布局位置，供插入让位时做 FLIP 动画。
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const cardOffsets = useRef(new Map<string, { left: number; top: number }>());
   const suppressClick = useRef(false);
@@ -202,8 +200,6 @@ export default function CategoriesPage({ onOpen }: Props) {
       .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
   }, [reloadCategories, reloadCovers]);
 
-  // 进入某一层时同时拿「本层条目」与「抽屉候选」：候选排除这一层的直属成员。
-  // 两者都是库查询，列表里上千条也不会逐条遍历目录。
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -223,25 +219,15 @@ export default function CategoriesPage({ onOpen }: Props) {
     };
   }, [currentId]);
 
-  // 开关变化后重新取轮播数据：后端是按当前的隐藏设置筛的。
   useEffect(() => {
     reloadCovers().catch((err: unknown) => console.warn('刷新分类封面失败', err));
   }, [hideNsfw, reloadCovers]);
 
-  // 普通提示 5 秒后自动消失；错误留 8 秒，够看清又不长期占着窗口。
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
-  useEffect(() => {
-    if (!error) return;
-    const timer = window.setTimeout(() => setError(null), 8000);
-    return () => window.clearTimeout(timer);
-  }, [error]);
-
-  // 轮播每 4 秒换一张；没有轮播卡时也只是空转一次 setState。
   useEffect(() => {
     const timer = window.setInterval(() => setTick((value) => value + 1), 4000);
     return () => window.clearInterval(timer);
@@ -259,18 +245,14 @@ export default function CategoriesPage({ onOpen }: Props) {
   }, [categories]);
 
   const levelChildren = childrenOf.get(currentId) ?? [];
-
   const draggingCategoryId = dragPreview?.kind === 'category' ? dragPreview.categoryId : null;
 
-  // 被拖的卡片从网格里摘掉，在原位/插入位放一张虚线占位卡：
-  // 卡片总数不变，其他卡片才会平滑地让出一格，而不是把最后一张挤到下一行。
   const gridChildren = useMemo(() => {
     const siblings = draggingCategoryId
       ? levelChildren.filter((row) => row.id !== draggingCategoryId)
       : levelChildren;
     let index: number | null = dropIndex;
     if (index === null && draggingCategoryId) {
-      // 还没算出槽位时，占位留在原处，画面不跳。
       const original = levelChildren.findIndex((row) => row.id === draggingCategoryId);
       if (original >= 0) index = Math.min(original, siblings.length);
     }
@@ -286,8 +268,7 @@ export default function CategoriesPage({ onOpen }: Props) {
     else cardRefs.current.delete(id);
   }, []);
 
-  // FLIP：每次渲染后比较布局位置，位置变了的卡片先从旧位置「瞬移」再动画归位。
-  // 用 offsetLeft/offsetTop 而不是 getBoundingClientRect，避免读到动画中途的变换。
+  // FLIP 动画：使用 offsetLeft/offsetTop 避免读取到动画中途的 transform。
   useLayoutEffect(() => {
     const next = new Map<string, { left: number; top: number }>();
     for (const [id, element] of cardRefs.current) {
@@ -308,7 +289,6 @@ export default function CategoriesPage({ onOpen }: Props) {
     cardOffsets.current = next;
   });
 
-  // 共用消息窗口的内容：拖动提示优先，其次错误，最后普通提示。
   const message: MessageContent | null = dragHint
     ? { kind: 'hint', text: dragHint }
     : error
@@ -317,13 +297,11 @@ export default function CategoriesPage({ onOpen }: Props) {
         ? { kind: 'info', text: notice }
         : null;
 
-  // 层内条目同样受全局开关约束：之前只过滤了抽屉，已归类的成人条目会漏出来。
   const visibleLevelItems = useMemo(
     () => (hideNsfw ? levelItems.filter((item) => item.nsfw !== 'adult') : levelItems),
     [levelItems, hideNsfw],
   );
 
-  // 条目排序同理：被拖的条目从序列里摘掉，按槽位插一张占位卡。
   const itemGridChildren = useMemo(() => {
     const siblings = visibleLevelItems.filter((item) => item.id !== draggingItemId);
     let index: number | null = itemDropIndex;
@@ -336,7 +314,6 @@ export default function CategoriesPage({ onOpen }: Props) {
     return rows;
   }, [visibleLevelItems, draggingItemId, itemDropIndex]);
 
-  // 抽屉里的筛选都是纯前端过滤：候选本身已由后端排除了当前分类的成员。
   const visibleCandidates = useMemo(() => {
     const lowered = drawerKeyword.trim().toLowerCase();
     return candidates.filter((item) => {
@@ -352,14 +329,11 @@ export default function CategoriesPage({ onOpen }: Props) {
     });
   }, [candidates, hideNsfw, drawerKind, drawerKeyword]);
 
-  // 抽屉一次只渲染前 200 行：候选上千条时，卡顿主要来自 DOM 与封面解码，
-  // 不是查询本身。超出部分靠搜索 / 切换类型缩小范围。
   const drawerRows = useMemo(
     () => visibleCandidates.slice(0, DRAWER_RENDER_LIMIT),
     [visibleCandidates],
   );
 
-  // 要取图的条目：层内 + 抽屉候选（抽屉打开时）+ 轮播来源，去重后一次请求。
   const coverIdsKey = useMemo(() => {
     const ids = new Set<string>();
     for (const item of levelItems) ids.add(item.id);
@@ -381,8 +355,8 @@ export default function CategoriesPage({ onOpen }: Props) {
     };
   }, [coverIdsKey]);
 
-  function flash(message: string) {
-    setNotice(message);
+  function flash(msg: string) {
+    setNotice(msg);
     setError(null);
   }
 
@@ -469,7 +443,6 @@ export default function CategoriesPage({ onOpen }: Props) {
     await run(async () => {
       await applyCategories(assignItemsToCategory(categoryId, itemIds));
       if (categoryId === currentId) {
-        // 本层条目与候选同时变化：新成员从抽屉消失、卡片出现。
         setLevelItems(await listCategoryItems(categoryId));
         setCandidates(await listCategoryCandidates(categoryId));
       }
@@ -479,7 +452,6 @@ export default function CategoriesPage({ onOpen }: Props) {
     });
   }
 
-  /// 从当前分类移出单个条目。只删归属，不碰条目记录与磁盘文件。
   async function removeFromCategory(itemId: string) {
     if (!currentId) return;
     await run(async () => {
@@ -498,7 +470,6 @@ export default function CategoriesPage({ onOpen }: Props) {
     });
   }
 
-  /// 分类内条目排序：按当前可见顺序算出落点，交给后端整组重排。
   async function moveItem(itemId: string, index: number) {
     if (!currentId) return;
     const siblings = visibleLevelItems.filter((item) => item.id !== itemId);
@@ -514,14 +485,11 @@ export default function CategoriesPage({ onOpen }: Props) {
     });
   }
 
-  /// 把分类插到同级序列的第 `index` 个槽位（0 = 最前，siblings.length = 最后）。
-  /// 槽位只由「光标落在哪两张卡之间」决定，不区分前后邻居。
   async function insertAt(draggedId: string, index: number) {
     const siblings = levelChildren.filter((row) => row.id !== draggedId);
     if (siblings.length === 0) return;
     const currentIndex = levelChildren.findIndex((row) => row.id === draggedId);
     const slot = Math.max(0, Math.min(index, siblings.length));
-    // 位置没变就不发请求，避免无意义的闪一下。
     if (slot === currentIndex) return;
     const after = slot !== 0;
     const target = after ? siblings[slot - 1] : siblings[0];
@@ -547,7 +515,6 @@ export default function CategoriesPage({ onOpen }: Props) {
 
   async function handleCoverFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
-    // 清空 value，否则同一个文件再选一次不会触发 change。
     event.target.value = '';
     const targetId = pendingCoverId;
     setPendingCoverId(null);
@@ -559,16 +526,12 @@ export default function CategoriesPage({ onOpen }: Props) {
     });
   }
 
-  // 指针拖拽：不用 HTML5 DnD——WebView2 上它会被系统级文件拖放截走，
-  // 表现成「拖条目时弹出导入遮罩」且 drop 收不到。这里用 pointer + 几何判定。
   function beginDrag(event: ReactPointerEvent, payload: DragPayload) {
     if (event.button !== 0) return;
-    // 按钮、输入框上的按下不当作拖拽起点（否则拖选文字会把分类搬走）。
     const origin = event.target;
     if (origin instanceof HTMLElement && origin.closest('input, button, select, textarea')) return;
     const startX = event.clientX;
     const startY = event.clientY;
-    // 先把分类 id 取出来：闭包里 TS 不会跟着 payload.kind 的判定收窄联合类型。
     const draggedId = payload.kind === 'category' ? payload.id : null;
     let active = false;
     let hovered: string | null = null;
@@ -584,15 +547,10 @@ export default function CategoriesPage({ onOpen }: Props) {
     const layerName = current ? `「${current.name}」` : '根层';
 
     const nameOf = (id: string) => categories.find((row) => row.id === id)?.name ?? '分类';
-
-    // 拖的是分类时，同级序列去掉它自己；占位槽位与「放进」都在这个序列里算。
     const siblings = draggedId !== null ? levelChildren.filter((row) => row.id !== draggedId) : [];
 
-    // 拖动开始时把各卡片的位置冻结下来。占位卡会把后面的卡片挤开，
-    // 若边拖边读实时位置，判定结果会反过来影响布局、布局又影响判定，表现为来回跳。
     let slots: DragSlot[] = [];
     let itemSlots: DragSlot[] = [];
-    // 拖的是本层条目时才可能排序；从抽屉拖进来的条目只能归类。
     const levelItemIds =
       payload.kind === 'items' && payload.scope === 'level' && payload.ids.length === 1
         ? visibleLevelItems.filter((item) => item.id !== payload.ids[0]).map((item) => item.id)
@@ -602,8 +560,6 @@ export default function CategoriesPage({ onOpen }: Props) {
         ? payload.ids[0]
         : null;
 
-    // 停在某张卡片的中心区域 = 放进它（成为子分类）。只认中心 40%×40%，
-    // 进出这个区域不改槽位，所以不会把布局抖来抖去。
     const nestAtPoint = (x: number, y: number): string | null => {
       const element = document.elementFromPoint(x, y);
       const card =
@@ -631,13 +587,10 @@ export default function CategoriesPage({ onOpen }: Props) {
       if (!active) {
         active = true;
         suppressClick.current = true;
-        document.body.classList.add('is-cat-dragging');
-        // 把指针捕获到 body：被拖的卡片会从 DOM 里摘掉，若不捕获，
-        // 指针丢失时 WebView2 可能只发 pointercancel 甚至什么都不发，拖拽就卡住了。
         try {
           document.body.setPointerCapture(event.pointerId);
         } catch {
-          // 老内核不支持捕获：仍靠 pointercancel 兜底。
+          // 忽略不支持捕获的环境
         }
         if (draggedId !== null) {
           slots = captureSlots(
@@ -685,8 +638,6 @@ export default function CategoriesPage({ onOpen }: Props) {
         }
         itemDropAt = null;
         setItemDropIndex(null);
-        // 抽屉里的条目：落在这一层的空白处 / 本层条目上 = 加入当前分类。
-        // 必须限定在 `.cat-main` 里：把条目拖回抽屉或标题栏应该是取消，而不是顺手归类。
         const insideMain = element instanceof HTMLElement && element.closest('.cat-main') !== null;
         if (payload.scope !== 'level' && currentId && insideMain) {
           hovered = currentId;
@@ -701,7 +652,6 @@ export default function CategoriesPage({ onOpen }: Props) {
         return;
       }
 
-      // 面包屑：整层移动（放到该层的末尾）。
       const element = document.elementFromPoint(move.clientX, move.clientY);
       const crumb =
         element instanceof HTMLElement ? element.closest<HTMLElement>('.cat-crumb') : null;
@@ -732,9 +682,6 @@ export default function CategoriesPage({ onOpen }: Props) {
       }
     };
 
-    // 结束拖动。`commit = false` 用于 pointercancel 等中断场景：只回收状态，不执行落位。
-    // 没有这个分支时，被拖卡片从 DOM 摘掉会让 WebView2 发 pointercancel（而不是 pointerup），
-    // 监听器留着、拖拽状态也留着，界面会一直停在「正在拖动」，下一次点击才误触发那次落位。
     let finished = false;
     const endDrag = (commit: boolean) => {
       if (finished) return;
@@ -746,9 +693,8 @@ export default function CategoriesPage({ onOpen }: Props) {
       try {
         document.body.releasePointerCapture(event.pointerId);
       } catch {
-        // 未捕获或指针已失效时忽略。
+        // 忽略
       }
-      document.body.classList.remove('is-cat-dragging');
       setDragPreview(null);
       setDropTarget(null);
       setDropIndex(null);
@@ -776,7 +722,6 @@ export default function CategoriesPage({ onOpen }: Props) {
           }
         }
       }
-      // click 在 pointerup 之后立刻触发，稍后再放开拦截。
       window.setTimeout(() => {
         suppressClick.current = false;
       }, 0);
@@ -803,7 +748,7 @@ export default function CategoriesPage({ onOpen }: Props) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setDrawerWidth((value) => {
-        localStorage.setItem('lagm.catDrawerWidth', String(value));
+        localStorage.setItem('hashita.catDrawerWidth', String(value));
         return value;
       });
     };
@@ -813,21 +758,39 @@ export default function CategoriesPage({ onOpen }: Props) {
 
   function categoryCoverContent(category: Category, index: number) {
     if (category.coverKind === 'image' && categoryCovers[category.id]) {
-      return <img src={categoryCovers[category.id]} alt={`${category.name} 封面`} />;
+      return (
+        <img
+          src={categoryCovers[category.id]}
+          alt={`${category.name} 封面`}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+        />
+      );
     }
     if (category.coverKind === 'carousel') {
       const ids = carousel[category.id] ?? [];
       const id = ids.length > 0 ? ids[(tick + index) % ids.length] : null;
       if (id && covers[id]) {
-        return <img src={covers[id]} alt={`${category.name} 封面`} />;
+        return (
+          <img
+            src={covers[id]}
+            alt={`${category.name} 封面`}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+          />
+        );
       }
     }
-    return <div className="cat-cover-name">{category.name}</div>;
+    return (
+      <div className="hashita-stripes flex h-full w-full items-center justify-center p-4 text-center">
+        <span className="font-display text-lg font-black tracking-wide text-[var(--text-primary)]">
+          {category.name}
+        </span>
+      </div>
+    );
   }
 
   return (
     <div
-      className="page categories-page"
+      className="flex h-full flex-col space-y-4 pb-6"
       onClick={() => {
         setAddMenuOpen(false);
         setCoverMenuFor(null);
@@ -837,73 +800,92 @@ export default function CategoriesPage({ onOpen }: Props) {
         ref={fileInputRef}
         type="file"
         accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
-        className="cat-file-input"
+        className="hidden"
         onChange={(event) => void handleCoverFile(event)}
       />
 
-      <header className="page-head">
+      <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1>分类</h1>
-          <p className="muted">
-            分类卡片可逐层下钻；把条目拖到卡片上即可归类。最多 10000 个分类、最多 5 层。
+          <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
+            <span className="h-2 w-2 bg-[var(--accent-primary)]" />
+            TAXONOMY // TREE & DRAG MATRIX
+          </div>
+          <h1 className="font-display mt-0.5 text-2xl font-black tracking-wide text-[var(--text-primary)]">
+            分类树浏览
+          </h1>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            分类卡片可逐层下钻；把条目拖到卡片上即可归类，拖到卡片中心可嵌套子分类（上限 5 层）。
           </p>
         </div>
-        <div className="page-head-actions">
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className="btn"
             onClick={(event) => {
               event.stopPropagation();
               setCreating(true);
             }}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
           >
-            ＋ 新建分类
+            <FolderPlus className="h-3.5 w-3.5" />
+            新建分类
           </button>
           <button
             type="button"
-            className="btn"
             onClick={(event) => {
               event.stopPropagation();
               setDrawerOpen((prev) => !prev);
             }}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)]"
           >
+            {drawerOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            )}
             {drawerOpen ? '收起待归类' : '待归类条目'}
           </button>
           <NsfwToggle hidden={hideNsfw} onChange={setHideNsfw} />
         </div>
       </header>
 
-      <MessageBar message={message} />
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
-      <nav className="cat-crumbs" aria-label="分类路径">
+      {/* 面包屑导航（带 data-drop 拖拽整层移入） */}
+      <nav className="flex flex-wrap items-center gap-1.5 text-xs" aria-label="分类路径">
         <button
           type="button"
-          className={
-            dropTarget === 'root' ? 'cat-crumb cat-crumb-root is-drop' : 'cat-crumb cat-crumb-root'
-          }
           data-drop="root"
           onClick={() => goTo(0)}
+          className={`cat-crumb clip-skew-badge border px-3 py-1 font-bold transition ${
+            dropTarget === 'root'
+              ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+              : path.length === 0
+                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
         >
           全部分类
         </button>
+
         {path.map((id, depth) => {
           const node = categories.find((row) => row.id === id);
           if (!node) return null;
           const isLast = depth === path.length - 1;
           return (
-            <span key={id} className="cat-crumb-group">
-              <span className="cat-crumb-sep">›</span>
+            <span key={id} className="inline-flex items-center gap-1.5">
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               <button
                 type="button"
-                className={
-                  dropTarget === id
-                    ? 'cat-crumb is-current is-drop'
-                    : isLast
-                      ? 'cat-crumb is-current'
-                      : 'cat-crumb'
-                }
                 data-drop={id}
                 onClick={() => goTo(depth + 1)}
+                className={`cat-crumb clip-skew-badge border px-3 py-1 font-bold transition ${
+                  dropTarget === id
+                    ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+                    : isLast
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
               >
                 {node.name}
               </button>
@@ -913,9 +895,12 @@ export default function CategoriesPage({ onOpen }: Props) {
       </nav>
 
       {creating && (
-        <div className="cat-create" onClick={(event) => event.stopPropagation()}>
+        <div
+          className="clip-chamfer-sm flex flex-wrap items-center gap-2 border border-[var(--accent-primary)] bg-[var(--bg-surface)] p-3"
+          onClick={(event) => event.stopPropagation()}
+        >
           <input
-            className="input"
+            className="clip-chamfer-sm min-w-[220px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
             placeholder={current ? `在「${current.name}」下新建子分类` : '分类名称'}
             value={draftName}
             autoFocus
@@ -927,159 +912,195 @@ export default function CategoriesPage({ onOpen }: Props) {
           />
           <button
             type="button"
-            className="btn btn-primary btn-tiny"
             onClick={() => void submitCreate()}
+            className="clip-chamfer-sm bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)]"
           >
             创建
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-tiny"
             onClick={() => setCreating(false)}
+            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold text-[var(--text-muted)]"
           >
             取消
           </button>
         </div>
       )}
 
-      <div className="cat-body">
+      {/* 主体：左侧分类/条目网格 + 右侧可缩放抽屉 */}
+      <div className="flex min-h-0 flex-1 gap-4">
         <div
-          className={
-            dropTarget !== null && dropTarget === currentId ? 'cat-main is-drop-target' : 'cat-main'
-          }
           data-drop={currentId ?? 'root'}
+          className={`cat-main min-h-[320px] min-w-0 flex-1 overflow-y-auto pr-1 transition ${
+            dropTarget !== null && dropTarget === currentId
+              ? 'ring-2 ring-[var(--accent-secondary)] ring-offset-2 ring-offset-[var(--bg-void)]'
+              : ''
+          }`}
         >
-          <div className="cover-grid">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {gridChildren.map((category, index) => {
               if (category === null) {
-                // 插入位置的占位：告诉用户松手后卡片会落到这里，同时把后排卡片顶开。
                 return (
                   <div
                     key="cat-gap"
-                    className={nestTarget ? 'cover-card cat-gap is-muted' : 'cover-card cat-gap'}
                     aria-hidden
-                  >
-                    <div className="cover-frame" />
-                    <div className="cover-title">&nbsp;</div>
-                    <div className="cover-meta muted">&nbsp;</div>
-                  </div>
+                    className={`cat-drop-placeholder ${nestTarget ? 'opacity-35' : 'opacity-90'}`}
+                  />
                 );
               }
-              const classes = ['cover-card', 'cat-card'];
-              if (dropTarget === category.id) classes.push('is-selected');
-              if (nestTarget === category.id) classes.push('is-nest-target');
+              const isDrop = dropTarget === category.id;
+              const isNest = nestTarget === category.id;
               return (
                 <div
                   key={category.id}
                   ref={(element) => setCardRef(category.id, element)}
-                  className={classes.join(' ')}
                   data-drop={category.id}
                   onClick={() => enter(category)}
                   onPointerDown={(event) => beginDrag(event, { kind: 'category', id: category.id })}
+                  className={`cat-card group clip-chamfer-card relative cursor-pointer p-[1.5px] transition-colors ${
+                    isNest
+                      ? 'bg-[var(--accent-tertiary)] shadow-[0_0_24px_var(--warn-soft)]'
+                      : isDrop
+                        ? 'bg-[var(--accent-primary)]'
+                        : 'bg-[var(--border-subtle)] hover:bg-[var(--accent-secondary)]'
+                  }`}
                 >
-                  <div className="cover-frame">
-                    {categoryCoverContent(category, index)}
-                    {category.coverKind === 'carousel' && (
-                      <span className="cat-dots">
-                        {(carousel[category.id] ?? []).map((id, dot, list) => (
-                          <span
-                            key={id}
-                            className={
-                              dot === tick % Math.max(1, list.length) ? 'cat-dot is-on' : 'cat-dot'
-                            }
-                          />
-                        ))}
-                      </span>
+                  <div className="clip-chamfer-card relative flex h-full flex-col bg-[var(--bg-surface)]">
+                    <div className="relative aspect-[4/3] w-full overflow-hidden bg-[var(--bg-deep)]">
+                      {categoryCoverContent(category, index)}
+                      {category.coverKind === 'carousel' && (
+                        <div className="absolute right-2 bottom-2 flex gap-1">
+                          {(carousel[category.id] ?? []).map((id, dot, list) => (
+                            <span
+                              key={id}
+                              className={`h-1.5 w-3 transition ${
+                                dot === tick % Math.max(1, list.length)
+                                  ? 'bg-[var(--accent-primary)]'
+                                  : 'bg-[var(--dot-inactive)]'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      <div
+                        className="absolute top-2 right-2 z-20 flex gap-1 opacity-0 transition group-hover:opacity-100"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setCoverMenuFor(category.id)}
+                          title="设置封面"
+                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-void)_85%,transparent)] px-2 py-1 text-[11px] font-bold hover:border-[var(--accent-secondary)]"
+                        >
+                          <ImageIcon className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreating(false);
+                            setRenaming({ id: category.id, name: category.name });
+                          }}
+                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-void)_85%,transparent)] px-2 py-1 text-[11px] font-bold hover:border-[var(--accent-secondary)]"
+                        >
+                          改名
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(category)}
+                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-void)_85%,transparent)] px-2 py-1 text-[11px] font-bold text-[var(--danger)] hover:border-[var(--danger)]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {coverMenuFor === category.id && (
+                      <div
+                        className="clip-chamfer-sm absolute top-10 right-2 z-30 w-36 border border-[var(--border-clash)] bg-[var(--bg-surface)] p-1 text-xs shadow-2xl"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void chooseCover(category, 'title')}
+                          className="block w-full px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                        >
+                          名称黑底
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => pickCoverFile(category)}
+                          className="block w-full px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                        >
+                          本地图片…
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void chooseCover(category, 'carousel')}
+                          className="block w-full px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                        >
+                          轮播条目封面
+                        </button>
+                      </div>
                     )}
-                    <div className="cover-hover" onClick={(event) => event.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn btn-tiny"
-                        onClick={() => setCoverMenuFor(category.id)}
-                      >
-                        封面
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-tiny"
-                        onClick={() => {
-                          setCreating(false);
-                          setRenaming({ id: category.id, name: category.name });
-                        }}
-                      >
-                        改名
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-tiny"
-                        onClick={() => void handleDelete(category)}
-                      >
-                        删除
-                      </button>
+
+                    <div className="space-y-1.5 border-t border-[var(--border-subtle)] p-3">
+                      {renaming?.id === category.id ? (
+                        <input
+                          className="clip-chamfer-sm w-full border border-[var(--accent-secondary)] bg-[var(--bg-deep)] px-2 py-1 text-xs text-[var(--text-primary)] focus:outline-none"
+                          value={renaming.name}
+                          autoFocus
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) =>
+                            setRenaming({ id: category.id, name: event.target.value })
+                          }
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') void submitRename();
+                            if (event.key === 'Escape') setRenaming(null);
+                          }}
+                          onBlur={() => void submitRename()}
+                        />
+                      ) : (
+                        <div
+                          className="truncate text-sm font-bold text-[var(--text-primary)]"
+                          title={category.name}
+                        >
+                          {category.coverKind === 'title'
+                            ? `共 ${category.itemCount} 条`
+                            : category.name}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge tone="warn">分类</StatusBadge>
+                          <span className="font-mono-tech">{category.itemCount} 条</span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            title="上移"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleSwap(category, -1);
+                            }}
+                            className="p-0.5 hover:text-[var(--accent-secondary)]"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="下移"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleSwap(category, 1);
+                            }}
+                            className="p-0.5 hover:text-[var(--accent-secondary)]"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                  {coverMenuFor === category.id && (
-                    <div className="cat-menu" onClick={(event) => event.stopPropagation()}>
-                      <button type="button" onClick={() => void chooseCover(category, 'title')}>
-                        名称黑底
-                      </button>
-                      <button type="button" onClick={() => pickCoverFile(category)}>
-                        本地图片…
-                      </button>
-                      <button type="button" onClick={() => void chooseCover(category, 'carousel')}>
-                        轮播条目封面
-                      </button>
-                    </div>
-                  )}
-                  {renaming?.id === category.id ? (
-                    <input
-                      className="input cat-rename"
-                      value={renaming.name}
-                      autoFocus
-                      onClick={(event) => event.stopPropagation()}
-                      onChange={(event) =>
-                        setRenaming({ id: category.id, name: event.target.value })
-                      }
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') void submitRename();
-                        if (event.key === 'Escape') setRenaming(null);
-                      }}
-                      onBlur={() => void submitRename()}
-                    />
-                  ) : (
-                    <div className="cover-title" title={category.name}>
-                      {category.coverKind === 'title'
-                        ? `共 ${category.itemCount} 条`
-                        : category.name}
-                    </div>
-                  )}
-                  <div className="cover-meta muted">
-                    <span className="badge badge-folder">分类</span>
-                    <span>{category.itemCount} 条</span>
-                    <span className="cat-node-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="上移"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleSwap(category, -1);
-                        }}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="下移"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleSwap(category, 1);
-                        }}
-                      >
-                        ↓
-                      </button>
-                    </span>
                   </div>
                 </div>
               );
@@ -1087,19 +1108,12 @@ export default function CategoriesPage({ onOpen }: Props) {
 
             {itemGridChildren.map((item) => {
               if (item === null) {
-                return (
-                  <div key="item-gap" className="cover-card cat-gap" aria-hidden>
-                    <div className="cover-frame" />
-                    <div className="cover-title">&nbsp;</div>
-                    <div className="cover-meta muted">&nbsp;</div>
-                  </div>
-                );
+                return <div key="item-gap" aria-hidden className="cat-drop-placeholder" />;
               }
               return (
                 <div
                   key={item.id}
                   ref={(element) => setCardRef(item.id, element)}
-                  className="cover-card"
                   onClick={() => {
                     if (suppressClick.current) return;
                     onOpen(item.id);
@@ -1108,78 +1122,110 @@ export default function CategoriesPage({ onOpen }: Props) {
                     beginDrag(event, { kind: 'items', ids: [item.id], scope: 'level' })
                   }
                   title="拖到分类卡片上可移入该分类；在条目之间拖动可调整顺序"
+                  className="group clip-chamfer-card cursor-pointer bg-[var(--border-subtle)] p-[1.5px] transition-colors hover:bg-[var(--accent-secondary)]"
                 >
-                  <div className="cover-frame">
-                    {covers[item.id] ? (
-                      <img src={covers[item.id]} alt={`${item.title} 封面`} />
-                    ) : (
-                      <div className="cover-empty">{item.title.slice(0, 2)}</div>
-                    )}
-                    <div className="cover-hover" onClick={(event) => event.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn btn-tiny"
-                        title="从当前分类移出；条目与磁盘文件都不会删除"
-                        onClick={() => void removeFromCategory(item.id)}
+                  <div className="clip-chamfer-card flex h-full flex-col bg-[var(--bg-surface)]">
+                    <div className="relative aspect-[4/3] w-full overflow-hidden bg-[var(--bg-deep)]">
+                      {covers[item.id] ? (
+                        <img
+                          src={covers[item.id]}
+                          alt={`${item.title} 封面`}
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="hashita-stripes flex h-full w-full items-center justify-center text-lg font-black text-[var(--text-muted)]">
+                          {item.title.slice(0, 2)}
+                        </div>
+                      )}
+                      <div
+                        className="absolute top-2 right-2 opacity-0 transition group-hover:opacity-100"
+                        onClick={(event) => event.stopPropagation()}
                       >
-                        移出分类
-                      </button>
+                        <button
+                          type="button"
+                          title="从当前分类移出；条目与磁盘文件都不会删除"
+                          onClick={() => void removeFromCategory(item.id)}
+                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-void)_85%,transparent)] px-2 py-1 text-[11px] font-bold hover:border-[var(--danger)] hover:text-[var(--danger-fg)]"
+                        >
+                          移出分类
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                  <div className="cover-title" title={item.title}>
-                    {item.title}
-                  </div>
-                  <div className="cover-meta muted">
-                    <span className={`badge badge-${item.kind}`}>{KIND_LABEL[item.kind]}</span>
-                    <span>{folderLabel(item.folderPath)}</span>
+                    <div className="space-y-1.5 border-t border-[var(--border-subtle)] p-3">
+                      <div
+                        className="truncate text-sm font-bold text-[var(--text-primary)]"
+                        title={item.title}
+                      >
+                        {item.title}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                        <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                          {KIND_LABEL[item.kind]}
+                        </StatusBadge>
+                        <span className="font-mono-tech truncate">
+                          {folderLabel(item.folderPath)}
+                        </span>
+                      </div>
+                    </div>
                   </div>
                 </div>
               );
             })}
 
+            {/* 新增 / 添加入口卡 */}
             <div
-              className="cover-card cat-add"
               onClick={(event) => {
                 event.stopPropagation();
                 setAddMenuOpen((prev) => !prev);
               }}
+              className="group clip-chamfer-card relative cursor-pointer border-2 border-dashed border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 transition hover:border-[var(--accent-primary)]"
             >
-              <div className="cover-frame cat-add-frame">＋</div>
-              <div className="cover-title">新增 / 添加</div>
-              <div className="cover-meta muted">
-                <span>{current ? `在「${current.name}」下` : '根层'}</span>
+              <div className="flex h-full min-h-[150px] flex-col items-center justify-center gap-2 text-center">
+                <div className="clip-chamfer-sm flex h-11 w-11 items-center justify-center bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] group-hover:bg-[var(--accent-primary)] group-hover:text-[var(--text-on-primary)]">
+                  <Plus className="h-5 w-5" />
+                </div>
+                <div className="text-sm font-bold text-[var(--text-primary)]">新增 / 添加</div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {current ? `在「${current.name}」下` : '根层'}
+                </div>
               </div>
+
               {addMenuOpen && (
-                <div className="cat-menu cat-add-menu" onClick={(event) => event.stopPropagation()}>
+                <div
+                  className="clip-chamfer-sm absolute right-2 bottom-2 left-2 z-30 space-y-1 border border-[var(--border-clash)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+                  onClick={(event) => event.stopPropagation()}
+                >
                   <button
                     type="button"
-                    className="cat-menu-item"
                     onClick={() => {
                       setAddMenuOpen(false);
                       setCreating(true);
                     }}
+                    className="flex w-full items-center gap-2 p-2 text-left text-xs hover:bg-[var(--bg-hover)]"
                   >
-                    <span className="cat-menu-icon">＋</span>
-                    <span className="cat-menu-text">
-                      <strong>新建分类</strong>
-                      <span className="muted">
+                    <FolderPlus className="h-4 w-4 text-[var(--accent-primary)]" />
+                    <div>
+                      <div className="font-bold">新建分类</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
                         {current ? `在「${current.name}」下建子分类` : '在根层建一个分类'}
-                      </span>
-                    </span>
+                      </div>
+                    </div>
                   </button>
                   <button
                     type="button"
-                    className="cat-menu-item"
                     onClick={() => {
                       setAddMenuOpen(false);
                       setDrawerOpen(true);
                     }}
+                    className="flex w-full items-center gap-2 p-2 text-left text-xs hover:bg-[var(--bg-hover)]"
                   >
-                    <span className="cat-menu-icon">▤</span>
-                    <span className="cat-menu-text">
-                      <strong>添加条目</strong>
-                      <span className="muted">从待归类列表把条目拖进分类</span>
-                    </span>
+                    <Layers className="h-4 w-4 text-[var(--accent-secondary)]" />
+                    <div>
+                      <div className="font-bold">添加条目</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        从待归类列表把条目拖进分类
+                      </div>
+                    </div>
                   </button>
                 </div>
               )}
@@ -1187,62 +1233,76 @@ export default function CategoriesPage({ onOpen }: Props) {
           </div>
 
           {levelChildren.length === 0 && visibleLevelItems.length === 0 && (
-            <p className="muted cat-empty-hint">
+            <p className="mt-4 text-xs text-[var(--text-muted)]">
               {current
-                ? '这个分类还是空的：点「＋」新建子分类，或把条目拖进来。'
-                : '还没有分类：点「＋」新建第一个分类。'}
+                ? '这个分类还是空的：点「新增 / 添加」新建子分类，或从右侧把条目拖进来。'
+                : '还没有分类：点「新建分类」创建第一个分类。'}
             </p>
           )}
         </div>
 
+        {/* 右侧待归类抽屉 */}
         {drawerOpen && (
           <aside
-            className="cat-drawer"
             style={{ width: `${drawerWidth}px` }}
             onClick={(event) => event.stopPropagation()}
+            className="clip-chamfer-md relative flex shrink-0 flex-col border border-[var(--border-clash)] bg-[var(--bg-surface)] p-3"
           >
-            <div className="cat-resize" onPointerDown={beginDrawerResize} title="拖动调整宽度" />
-            <div className="cat-drawer-head">
-              <strong>待归类条目</strong>
+            <div
+              onPointerDown={beginDrawerResize}
+              title="拖动调整宽度"
+              className="absolute inset-y-0 left-0 w-1.5 cursor-ew-resize hover:bg-[var(--accent-secondary)]"
+            />
+            <div className="mb-2 flex items-center justify-between">
+              <strong className="font-display text-sm font-extrabold text-[var(--text-primary)]">
+                待归类条目
+              </strong>
               <button
                 type="button"
-                className="icon-btn"
                 title="收起"
                 onClick={() => setDrawerOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                ✕
+                <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="segmented">
+
+            <div className="mb-2 flex gap-1 bg-[var(--bg-deep)] p-1">
               {(['all', 'anime', 'game'] as KindFilter[]).map((value) => (
                 <button
                   key={value}
                   type="button"
-                  className={drawerKind === value ? 'segment is-active' : 'segment'}
                   onClick={() => setDrawerKind(value)}
+                  className={`clip-skew-badge flex-1 py-1 text-xs font-bold transition ${
+                    drawerKind === value
+                      ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
                 >
                   {value === 'all' ? '全部' : KIND_LABEL[value]}
                 </button>
               ))}
             </div>
+
             <input
-              className="input"
+              className="clip-chamfer-sm mb-2 w-full border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
               placeholder="搜索标题或路径"
               value={drawerKeyword}
               onChange={(event) => setDrawerKeyword(event.target.value)}
             />
-            <p className="muted cat-drawer-hint">
+
+            <p className="mb-2 text-[11px] text-[var(--text-muted)]">
               {current
                 ? `拖到左侧分类卡片即可加入；或勾选后加入「${current.name}」`
                 : '进入一个分类后，才能把勾选的条目直接加入'}
             </p>
-            <div className="cat-drawer-list">
+
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
               {drawerRows.map((item) => {
                 const picked = drawerSelected.includes(item.id);
                 return (
                   <div
                     key={item.id}
-                    className={picked ? 'cat-drawer-row is-picked' : 'cat-drawer-row'}
                     onPointerDown={(event) =>
                       beginDrag(event, {
                         kind: 'items',
@@ -1257,45 +1317,60 @@ export default function CategoriesPage({ onOpen }: Props) {
                           : [...prev, item.id],
                       );
                     }}
+                    className={`clip-chamfer-sm flex cursor-pointer items-center gap-2.5 border p-2 transition ${
+                      picked
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--accent-secondary)]'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={picked}
                       readOnly
                       aria-label={`选择 ${item.title}`}
+                      className="accent-[var(--accent-primary)]"
                     />
-                    <div className="cat-drawer-thumb">
+                    <div className="clip-chamfer-sm flex h-9 w-7 shrink-0 items-center justify-center overflow-hidden bg-[var(--bg-deep)] text-[10px] font-bold text-[var(--text-muted)]">
                       {covers[item.id] ? (
-                        <img src={covers[item.id]} alt="" />
+                        <img src={covers[item.id]} alt="" className="h-full w-full object-cover" />
                       ) : (
                         <span>{item.title.slice(0, 1)}</span>
                       )}
                     </div>
-                    <div className="cat-drawer-text">
-                      <span className="cat-drawer-title" title={item.title}>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="truncate text-xs font-bold text-[var(--text-primary)]"
+                        title={item.title}
+                      >
                         {item.title}
-                      </span>
-                      <span className="muted">
+                      </div>
+                      <div className="font-mono-tech truncate text-[10px] text-[var(--text-muted)]">
                         {KIND_LABEL[item.kind]} · {folderLabel(item.folderPath)}
-                      </span>
+                      </div>
                     </div>
                   </div>
                 );
               })}
+
               {visibleCandidates.length > drawerRows.length && (
-                <p className="muted cat-drawer-more">
+                <p className="py-2 text-center text-[11px] text-[var(--text-muted)]">
                   还有 {visibleCandidates.length - drawerRows.length} 条未显示，用搜索或类型筛选收窄
                 </p>
               )}
-              {visibleCandidates.length === 0 && <p className="muted">没有待归类的条目。</p>}
+              {visibleCandidates.length === 0 && (
+                <p className="py-6 text-center text-xs text-[var(--text-muted)]">
+                  没有待归类的条目。
+                </p>
+              )}
             </div>
-            <div className="cat-drawer-foot">
-              <span className="muted">已选 {drawerSelected.length} 个</span>
+
+            <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-xs">
+              <span className="text-[var(--text-muted)]">已选 {drawerSelected.length} 个</span>
               <button
                 type="button"
-                className="btn btn-primary btn-tiny"
                 disabled={busy || currentId === null || drawerSelected.length === 0}
                 onClick={() => currentId && void assignTo(currentId, drawerSelected)}
+                className="clip-chamfer-sm bg-[var(--accent-primary)] px-3 py-1.5 font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-40"
               >
                 加入当前分类
               </button>
@@ -1305,10 +1380,7 @@ export default function CategoriesPage({ onOpen }: Props) {
       </div>
 
       {dragPreview && (
-        <div
-          className="cat-drag-ghost"
-          style={{ left: dragPreview.x + 14, top: dragPreview.y + 14 }}
-        >
+        <div className="cat-ghost" style={{ left: dragPreview.x + 14, top: dragPreview.y + 14 }}>
           {dragPreview.label}
         </div>
       )}

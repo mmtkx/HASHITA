@@ -20,3 +20,18 @@
     ${EndIf}
   ${EndIf}
 !macroend
+
+; 便携数据目录：数据在 <安装目录>\data 里，直接卸载会把条目 / 进度 / 分类 / 插件一起删掉。
+;
+; 卸载前问一句，选择保留就用 robocopy 搬到 %LOCALAPPDATA%\HASHITA\data-backup（合并写入，
+; 不覆盖更早的备份文件）。元数据缓存可重新下载，用 /XD 跳过，避免搬几个 GB。
+; 注意：robocopy 退出码 0–7 都是成功，这里不回传失败。
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} ${FileExists} "$INSTDIR\data\library.db"
+    MessageBox MB_YESNO|MB_ICONQUESTION "是否保留数据（条目、进度、分类、插件）？$\r$\n选择「否」会随安装目录一起删除。" IDNO hashita_skip_data_backup
+    DetailPrint "正在把数据备份到 $LOCALAPPDATA\HASHITA\data-backup …"
+    nsExec::Exec 'robocopy "$INSTDIR\data" "$LOCALAPPDATA\HASHITA\data-backup" /E /XD "$INSTDIR\data\metadata" /NFL /NDL /NJH /NJS'
+    Pop $0
+    hashita_skip_data_backup:
+  ${EndIf}
+!macroend

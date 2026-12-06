@@ -9,14 +9,14 @@ use serde::Serialize;
 
 use crate::settings::APP_NAME;
 
-/// 当前日志文件名（滚动后归档为 `lagm-YYYYMMDD-HHMMSS.log`）。
-pub const LOG_FILE_NAME: &str = "lagm.log";
+/// 当前日志文件名（滚动后归档为 `hashita-YYYYMMDD-HHMMSS.log`）。
+pub const LOG_FILE_NAME: &str = "hashita.log";
 /// 单个文件的大小上限，超过即滚动。
 pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// 保留的历史归档数量（不含当前文件）。
 pub const LOG_KEEP_FILES: usize = 10;
 
-/// 默认日志目录：`%LOCALAPPDATA%\LAGM\logs`，与 ADR-009 的缓存目录同一层。
+/// 默认日志目录：`%LOCALAPPDATA%\HASHITA\logs`，与 ADR-009 的缓存目录同一层。
 pub fn default_log_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
         Some(base) => PathBuf::from(base).join(APP_NAME).join("logs"),
@@ -65,7 +65,7 @@ pub fn list_log_files(dir: &Path) -> Vec<LogFileDto> {
                 return None;
             }
             let name = path.file_name()?.to_string_lossy().to_string();
-            if !name.starts_with("lagm") || !name.ends_with(".log") {
+            if !name.starts_with("hashita") || !name.ends_with(".log") {
                 return None;
             }
             let metadata = entry.metadata().ok()?;
@@ -100,18 +100,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_only_lagm_logs_newest_first() {
-        let dir = std::env::temp_dir().join(format!("lagm-logs-{}", std::process::id()));
+    fn lists_only_hashita_logs_newest_first() {
+        let dir = std::env::temp_dir().join(format!("hashita-logs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join(LOG_FILE_NAME), b"current").expect("current");
-        std::fs::write(dir.join("lagm-20261030-120000.log"), b"archive").expect("archive");
+        std::fs::write(dir.join("hashita-20261030-120000.log"), b"archive").expect("archive");
         std::fs::write(dir.join("other.txt"), b"ignored").expect("other");
 
         let info = log_info(&dir);
         assert_eq!(info.files.len(), 2);
         assert_eq!(info.files[0].name, LOG_FILE_NAME);
-        assert_eq!(info.files[1].name, "lagm-20261030-120000.log");
+        assert_eq!(info.files[1].name, "hashita-20261030-120000.log");
         assert!(info.current_file.ends_with(LOG_FILE_NAME));
         assert_eq!(info.max_bytes, LOG_MAX_BYTES);
         assert_eq!(info.keep_files, LOG_KEEP_FILES);
@@ -121,9 +121,9 @@ mod tests {
 
     #[test]
     fn missing_dir_yields_empty_list() {
-        let dir = std::env::temp_dir().join("lagm-logs-does-not-exist");
+        let dir = std::env::temp_dir().join("hashita-logs-does-not-exist");
         let info = log_info(&dir);
         assert!(info.files.is_empty());
-        assert!(info.dir.contains("lagm-logs-does-not-exist"));
+        assert!(info.dir.contains("hashita-logs-does-not-exist"));
     }
 }

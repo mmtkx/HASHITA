@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LAGM",
-  "version": "0.0.5",
-  "identifier": "com.lagm.desktop",
+  "productName": "HASHITA",
+  "version": "0.0.6",
+  "identifier": "com.hashita.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:5173",
@@ -13,11 +13,12 @@
     "windows": [
       {
         "label": "main",
-        "title": "LAGM · 本地动画 / 游戏库",
+        "title": "HASHITA · 新和风媒体库",
         "width": 1280,
         "height": 820,
         "minWidth": 1024,
         "minHeight": 680,
+        "decorations": false,
         "resizable": true,
         "center": true
       }

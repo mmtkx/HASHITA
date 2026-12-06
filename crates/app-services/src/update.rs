@@ -7,11 +7,13 @@
 //! **安装**只能走官方更新器：它要求更新包必须带签名且校验不可关闭。私钥只在打包时
 //! 通过 `TAURI_SIGNING_PRIVATE_KEY` 提供，公钥写在 `tauri.conf.json`，仓库里没有任何密钥。
 
+use std::path::Path;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
+use crate::app_dirs::{copy_tree, AppDirs};
 use crate::dto::UpdateCheckDto;
 use crate::error::{ApiResult, AppError};
 
@@ -82,6 +84,28 @@ pub async fn check(
 }
 
 /// 下载并安装更新。Windows 上安装器启动后本进程会自行退出，由 NSIS 重启新版本。
+/// 升级前把「不可重建」的数据复制到 `%LOCALAPPDATA%\HASHITA\data-backup`。
+///
+/// 便携模式下数据在安装目录里，NSIS 覆盖安装不保证保留未知文件，所以先复制一份：
+/// 只备份数据库、插件、分类封面；元数据缓存可重下，跳过以免备份几个 GB。
+/// 失败只记日志，不阻断更新。
+fn backup_before_update() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let Some(exe_dir) = exe_dir else {
+        return;
+    };
+    let dirs = AppDirs::resolve(&exe_dir);
+    let backup = crate::app_dirs::legacy_cache_root().join("data-backup");
+    match copy_tree(dirs.data_root(), &backup, &["metadata", "logs"]) {
+        Ok(files) => tracing::info!(files, dir = %backup.display(), "更新前已备份数据"),
+        Err(err) => {
+            tracing::warn!(error = %err, dir = %backup.display(), "更新前备份失败（继续更新）")
+        }
+    }
+}
+
 pub async fn install(app: &AppHandle) -> ApiResult<()> {
     let updater = app
         .updater()
@@ -93,6 +117,7 @@ pub async fn install(app: &AppHandle) -> ApiResult<()> {
         .ok_or_else(|| AppError::Update("没有可安装的更新".to_owned()))?;
 
     tracing::info!(version = %update.version, "开始下载更新包");
+    backup_before_update();
     let handle = app.clone();
     let mut downloaded: u64 = 0;
     update
@@ -214,7 +239,7 @@ fn build_client(current_version: &str, proxy: Option<&str>) -> Result<reqwest::C
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         // GitHub API 强制要求 User-Agent。
-        .user_agent(format!("LAGM/{current_version}"));
+        .user_agent(format!("HASHITA/{current_version}"));
     if let Some(proxy) = proxy {
         let proxy = reqwest::Proxy::all(proxy)
             .map_err(|err| AppError::Update(format!("代理地址无效：{proxy}（{err}）")))?;

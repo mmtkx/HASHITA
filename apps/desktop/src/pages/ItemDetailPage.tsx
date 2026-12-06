@@ -1,3 +1,19 @@
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Database,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Gamepad2,
+  Link2,
+  Play,
+  Search,
+  Trash2,
+  Unlink,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
@@ -36,6 +52,11 @@ import {
 } from '../api';
 import DeleteItemDialog from '../components/DeleteItemDialog';
 import ExePicker from '../components/ExePicker';
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
+import ChamferBox from '../components/ui/ChamferBox';
+import StatusBadge from '../components/ui/StatusBadge';
+import TechSwitch from '../components/ui/TechSwitch';
 import { mountUiPlugins, type MountedPlugin } from '../plugins/host';
 
 const SUBJECT_TYPE_LABEL: Record<number, string> = {
@@ -54,7 +75,6 @@ const COLLECTION_LABELS: Record<number, string> = {
   5: '抛弃',
 };
 
-/** 游戏在 Bangumi 上用的是同一套编号，但文案是「想玩 / 玩过 / 在玩」。 */
 const GAME_COLLECTION_LABELS: Record<number, string> = {
   1: '想玩',
   2: '玩过',
@@ -69,13 +89,11 @@ interface Props {
   onChanged: () => void;
 }
 
-/** 事件 payload 的字段名由后端统一转成 camelCase。 */
 function payloadString(payload: Record<string, unknown>, key: string): string | null {
   const value = payload[key];
   return typeof value === 'string' ? value : null;
 }
 
-/** 支持「12:34」与「754」两种输入，返回秒数；非法返回 null。 */
 function parseDuration(input: string): number | null {
   const text = input.trim();
   if (text === '') return null;
@@ -103,12 +121,23 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   const [savingSubject, setSavingSubject] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
+
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  // 连播：详情页记住开关，播完自动接下一集。
-  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('lagm.autoNext') === '1');
+  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('hashita.autoNext') === '1');
   const [activeEpisode, setActiveEpisode] = useState<number | null>(null);
   const [cover, setCover] = useState<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     itemCover(id)
@@ -116,7 +145,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         if (!cancelled) setCover(data);
       })
       .catch((err: unknown) => {
-        // 封面失败不影响页面，静默记录即可。
         console.warn('读取封面失败', err);
         if (!cancelled) setCover(null);
       });
@@ -126,9 +154,9 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   }, [id, detail?.item.bangumiSubjectId]);
 
   useEffect(() => {
-    // 开关只写偏好；真正的「播完接下一集」由 App 层全局订阅驱动。
-    localStorage.setItem('lagm.autoNext', autoNext ? '1' : '0');
+    localStorage.setItem('hashita.autoNext', autoNext ? '1' : '0');
   }, [autoNext]);
+
   const [editing, setEditing] = useState<{ episode: number; value: string } | null>(null);
   const [collectionStatus, setCollectionStatus] = useState('');
   const [rating, setRating] = useState('');
@@ -137,20 +165,19 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   const [pullingCloud, setPullingCloud] = useState(false);
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<SubjectSearchHit[] | null>(null);
-  // 右侧预览：loadingId 记录正在拉取哪一条，避免误显示上一条的内容。
   const [preview, setPreview] = useState<SubjectPreview | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<number | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<number | null>(null);
+
   const pluginContainerRef = useRef<HTMLDivElement | null>(null);
   const [pluginPanelCount, setPluginPanelCount] = useState(0);
-  // 所属分类：allCategories 供下拉选择，mineCategories 是当前条目已属的分类。
+
   const [allCategories, setAllCategories] = useState<Category[]>([]);
   const [mineCategories, setMineCategories] = useState<Category[]>([]);
   const [categoryPick, setCategoryPick] = useState('');
   const [savingCategories, setSavingCategories] = useState(false);
 
-  // 来源统计：同一集可能有多个压制组版本，详情页据此提示区别。
   const groups = useMemo(() => {
     const counts = new Map<string, number>();
     for (const file of detail?.files ?? []) {
@@ -313,7 +340,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         return;
       }
 
-      // 绑定后立刻把账号里已有的收藏与进度补到本地（没有的保持为空）。
       try {
         const pulled = await pullItemNow(id);
         setDetail((current) => (current ? { ...current, item: pulled } : current));
@@ -431,7 +457,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
       await setGameBinding(id, exePath);
       setNotice('已绑定可执行文件。');
       await refreshGame();
-      // plan.md 6.3：首次启动时选完 exe 直接启动。
       await handleStart();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -465,7 +490,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
       await navigator.clipboard.writeText(path);
       setNotice('目录路径已复制');
     } catch {
-      // 某些 WebView 环境不提供 clipboard API，退回到文本框复制。
       const helper = document.createElement('textarea');
       helper.value = path;
       document.body.appendChild(helper);
@@ -483,7 +507,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
     setNotice(null);
     try {
       const session = await playEpisode(id, fileName);
-      // 起点不一定真的生效：播放器不支持跳转时会从头播，这里必须如实说。
       let resumeHint = '';
       if (session.startSeconds > 0) {
         resumeHint = session.resumeApplied
@@ -556,7 +579,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
 
   function handleDeleted() {
     setDeleteOpen(false);
-    // 条目已不存在，先刷新列表再退回，避免详情页停在空数据上。
     onChanged();
     onBack();
   }
@@ -573,14 +595,13 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
       );
       setRating(updated.rating === null ? '' : String(updated.rating));
       if (updated.collectionStatus === null && updated.rating === null) {
-        // 带上当前授权账号：网页上有数据却提示为空时，多半是授权了另一个账号。
         let who = '';
         try {
           const account = await bangumiAccount();
           const name = account.nickname || account.username;
           if (account.authorized && name) who = `（当前账号 ${name}）`;
         } catch {
-          // 账号信息拿不到就只给通用提示。
+          // 忽略
         }
         setNotice(
           `云端没有这条目的收藏记录${who}，本地保持为空。若网页上确实已收藏，请确认这里授权的是同一个账号。`,
@@ -591,7 +612,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
       onChanged();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'sync_not_authorized') {
-        setError('尚未授权 Bangumi，请先到设置页完成授权后再拉取。');
+        setError('尚未授权 Bangumi，请先到账号页完成授权后再拉取。');
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -616,102 +637,160 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
 
   if (loading) {
     return (
-      <div className="page">
-        <div className="placeholder">正在读取条目详情…</div>
-      </div>
+      <div className="py-12 text-center text-sm text-[var(--text-muted)]">正在读取条目详情…</div>
     );
   }
 
   if (!detail) {
     return (
-      <div className="page">
-        <button type="button" className="btn btn-ghost" onClick={onBack}>
-          ← 返回条目库
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          返回
         </button>
-        <div className="banner banner-error">{error ?? '条目不存在'}</div>
+        <div className="clip-chamfer-sm border border-[var(--danger)] bg-[var(--danger-soft)] px-4 py-3 text-xs text-[var(--text-primary)]">
+          {error ?? '条目不存在'}
+        </div>
       </div>
     );
   }
 
   const { item, files } = detail;
   const isGame = item.kind === 'game';
-  // 游戏与动画共用 Bangumi 的 1-5 编号，只是文案不同。
   const collectionLabels = isGame ? GAME_COLLECTION_LABELS : COLLECTION_LABELS;
   const progressByEpisode = new Map(progress.map((row) => [row.episode, row]));
   const activeSession = sessions[0];
 
   return (
-    <div className="page">
-      <header className="page-head detail-head">
-        {cover && (
-          <img className="detail-cover" src={cover} alt={`${item.title} 封面`} loading="lazy" />
-        )}
-        <div className="detail-head-main">
-          <button type="button" className="btn btn-ghost back" onClick={onBack}>
-            ← 返回条目库
-          </button>
-          <h1>{item.title}</h1>
-          <p className="muted">
-            <span className={`badge badge-${item.kind}`}>{isGame ? '游戏' : '动画'}</span>
-            {isGame && game?.runningPid != null && (
-              <span className="badge badge-running">运行中 · pid {game.runningPid}</span>
-            )}
-            {!isGame && activeSession && activeEpisode !== null && (
-              <span className="badge badge-running">第 {activeEpisode} 集播放中</span>
-            )}
-            <span className="path-text" title={item.folderPath}>
+    <div className="space-y-4 pb-10">
+      {/* 详情页顶部斜切英雄头栏 */}
+      <ChamferBox cut="hero" tone="clash" cornerTicks innerClassName="p-5">
+        <div className="flex flex-col gap-5 md:flex-row">
+          {cover ? (
+            <img
+              src={cover}
+              alt={`${item.title} 封面`}
+              loading="lazy"
+              className="clip-chamfer-md h-52 w-36 shrink-0 border border-[var(--border-clash)] object-cover shadow-lg"
+            />
+          ) : (
+            <div className="clip-chamfer-md hashita-stripes flex h-52 w-36 shrink-0 items-center justify-center border border-[var(--border-subtle)] bg-[var(--bg-void)] text-[var(--accent-primary)]">
+              {isGame ? <Gamepad2 className="h-10 w-10" /> : <Film className="h-10 w-10" />}
+            </div>
+          )}
+
+          <div className="min-w-0 flex-1 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onBack}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回
+              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge tone={isGame ? 'clash' : 'primary'}>
+                  {isGame ? '游戏 // GAL' : '动画 // ANIME'}
+                </StatusBadge>
+                {item.bangumiSubjectId !== null && (
+                  <StatusBadge tone="clash">BGM #{item.bangumiSubjectId}</StatusBadge>
+                )}
+                {isGame && game?.runningPid != null && (
+                  <StatusBadge tone="ok">运行中 · pid {game.runningPid}</StatusBadge>
+                )}
+                {!isGame && activeSession && activeEpisode !== null && (
+                  <StatusBadge tone="ok">第 {activeEpisode} 集播放中</StatusBadge>
+                )}
+              </div>
+            </div>
+
+            <h1 className="font-display text-2xl font-black tracking-wide text-[var(--text-primary)]">
+              {item.title}
+            </h1>
+
+            <div
+              className="font-mono-tech truncate text-xs text-[var(--text-muted)]"
+              title={item.folderPath}
+            >
               {item.folderPath}
-            </span>
-          </p>
-          <div className="row-actions">
-            <button type="button" className="btn btn-tiny" onClick={() => void handleOpenFolder()}>
-              打开目录
-            </button>
-            <button type="button" className="btn btn-tiny" onClick={() => void handleCopyPath()}>
-              复制路径
-            </button>
-            {!isGame && detail.files.some((file) => file.episode !== null) && (
-              <label className="checkbox-inline" title="播完自动播放下一集">
-                <input
-                  type="checkbox"
-                  checked={autoNext}
-                  onChange={(event) => setAutoNext(event.target.checked)}
-                />
-                连播
-              </label>
-            )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleOpenFolder()}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
+                打开目录
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyPath()}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+              >
+                <Copy className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
+                复制路径
+              </button>
+
+              {!isGame && detail.files.some((file) => file.episode !== null) && (
+                <div
+                  className="clip-chamfer-sm flex items-center gap-2 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1"
+                  title="播完自动播放下一集"
+                >
+                  <span className="text-xs font-bold text-[var(--text-primary)]">自动连播</span>
+                  <TechSwitch checked={autoNext} onCheckedChange={setAutoNext} label="自动连播" />
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      </header>
+      </ChamferBox>
 
-      {error && <div className="banner banner-error">{error}</div>}
-      {notice && <div className="banner banner-ok">{notice}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
-      <section className="card">
-        <h2>所属分类</h2>
-        <p className="muted">分类是本地组织方式，不影响条目本身，也不会同步到 Bangumi。</p>
-        <div className="chip-row">
-          {mineCategories.length === 0 && <span className="muted">还没有加入任何分类</span>}
+      {/* 所属分类 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <div>
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            所属分类
+          </h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            分类是本地组织方式，不影响条目本身，也不会同步到 Bangumi。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {mineCategories.length === 0 && (
+            <span className="text-xs text-[var(--text-muted)]">还没有加入任何分类</span>
+          )}
           {mineCategories.map((category) => (
-            <span key={category.id} className="chip chip-inline">
+            <span
+              key={category.id}
+              className="clip-skew-badge inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3 py-1 text-xs font-bold text-[var(--text-primary)]"
+            >
               {category.name}
               <button
                 type="button"
-                className="chip-remove"
                 title="从该分类移出"
                 disabled={savingCategories}
                 onClick={() => void removeCategory(category.id)}
+                className="text-[var(--text-muted)] hover:text-[var(--danger)] disabled:opacity-40"
               >
-                ✕
+                <X className="h-3.5 w-3.5" />
               </button>
             </span>
           ))}
         </div>
-        <div className="inline-form">
+        <div className="flex flex-wrap items-center gap-2">
           <select
-            className="input"
             value={categoryPick}
             onChange={(event) => setCategoryPick(event.target.value)}
+            className="clip-chamfer-sm min-w-[200px] border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
           >
             <option value="">选择分类…</option>
             {allCategories
@@ -725,100 +804,115 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
           </select>
           <button
             type="button"
-            className="btn"
             disabled={savingCategories || categoryPick === ''}
             onClick={() => void addCategory(categoryPick)}
+            className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-40"
           >
             加入分类
           </button>
         </div>
-      </section>
+      </ChamferBox>
 
-      {isGame && (
-        <section className="card">
-          <h2>启动</h2>
+      {/* 游戏启动 or 动画播放提示 */}
+      {isGame ? (
+        <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            游戏启动与可执行绑定
+          </h2>
           {game?.binding ? (
-            <dl className="meta-list">
-              <div>
-                <dt>可执行文件</dt>
-                <dd className="mono">
+            <dl className="grid gap-2 text-xs sm:grid-cols-3">
+              <div className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+                <dt className="text-[var(--text-muted)]">可执行文件</dt>
+                <dd className="font-mono-tech mt-1 break-all text-[var(--text-primary)]">
                   {game.binding.resolvedExePath}
                   {!game.binding.exeExists && (
-                    <span className="warn-text">（文件不存在，请重新绑定）</span>
+                    <span className="ml-1 font-bold text-[var(--danger)]">
+                      （文件不存在，请重新绑定）
+                    </span>
                   )}
                 </dd>
               </div>
-              <div>
-                <dt>绑定记录</dt>
-                <dd className="mono">{game.binding.exePath}</dd>
+              <div className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+                <dt className="text-[var(--text-muted)]">绑定记录</dt>
+                <dd className="font-mono-tech mt-1 break-all text-[var(--text-primary)]">
+                  {game.binding.exePath}
+                </dd>
               </div>
-              <div>
-                <dt>上次启动</dt>
-                <dd>{game.binding.lastLaunchedAt ?? '未启动过'}</dd>
+              <div className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+                <dt className="text-[var(--text-muted)]">上次启动</dt>
+                <dd className="font-mono-tech mt-1 text-[var(--text-primary)]">
+                  {game.binding.lastLaunchedAt ?? '未启动过'}
+                </dd>
               </div>
             </dl>
           ) : (
-            <p className="muted">还没有绑定可执行文件，首次启动会引导你选择。</p>
+            <p className="text-xs text-[var(--text-muted)]">
+              还没有绑定可执行文件，首次启动会引导你选择。
+            </p>
           )}
-          <div className="inline-form">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="btn btn-primary"
               onClick={() => void handleStart()}
               disabled={busy || game?.runningPid != null}
+              className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-45"
             >
+              <Play className="h-3.5 w-3.5 fill-current" />
               {game?.runningPid != null ? '运行中' : busy ? '处理中…' : '启动游戏'}
             </button>
             <button
               type="button"
-              className="btn"
               onClick={() => setPickerOpen(true)}
               disabled={busy}
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
             >
               {game?.binding ? '更改可执行文件' : '选择可执行文件'}
             </button>
           </div>
-          <p className="muted">
+          <p className="text-xs text-[var(--text-muted)]">
             运行状态由进程树轮询判定（每 2 秒）。退出游戏窗口后，状态会自动变为未运行。
           </p>
-        </section>
-      )}
-
-      {!isGame && (
-        <section className="card">
-          <h2>播放</h2>
-          <p className="muted">
+        </ChamferBox>
+      ) : (
+        <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-2.5">
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            播放进度与压制组来源
+          </h2>
+          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
             进度优先读取播放器上报的真实位置（目前支持
-            PotPlayer，拖动进度条也会同步）；其他播放器退化为按 进程时长估算，可用「校正」修正。
+            PotPlayer，拖动进度条也会同步）；其他播放器退化为按进程时长估算，可用「校正」修正。
             {activeSession && (
-              <span className="warn-text">
+              <span className="ml-2 font-bold text-[var(--accent-secondary)]">
                 正在播放第 {activeSession.episode} 集 · 已{' '}
                 {formatDuration(activeSession.positionSeconds)}
               </span>
             )}
           </p>
           {groups.length > 1 && (
-            <div className="chip-row">
-              <span className="muted">来源：</span>
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+              <span className="text-[var(--text-muted)]">来源目录：</span>
               {groups.map(([group, count]) => (
-                <span key={group} className="chip" title={group}>
+                <StatusBadge key={group} tone="neutral">
                   {group} · {count}
-                </span>
+                </StatusBadge>
               ))}
             </div>
           )}
-        </section>
+        </ChamferBox>
       )}
 
-      <section className="card">
-        <h2>Bangumi 绑定</h2>
-        <p className="muted">
+      {/* Bangumi 绑定与搜索预览 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+          Bangumi 绑定
+        </h2>
+        <p className="text-xs text-[var(--text-muted)]">
           保存条目 ID；收藏、评分与播放进度会进入本地同步队列，联网推送需完成 OAuth
           授权后在「同步」页手动触发。
         </p>
-        <div className="inline-form">
+        <div className="flex flex-wrap items-center gap-2">
           <input
-            className="input"
+            className="clip-chamfer-sm w-56 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
             inputMode="numeric"
             placeholder="Bangumi subject id，例如 400602"
             value={subjectInput}
@@ -826,40 +920,40 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
           />
           <button
             type="button"
-            className="btn btn-primary"
             onClick={handleBind}
             disabled={savingSubject}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
           >
+            <Link2 className="h-3.5 w-3.5" />
             {savingSubject ? '保存中…' : '绑定'}
           </button>
           <button
             type="button"
-            className="btn"
             onClick={() => void submitSubject(null)}
             disabled={savingSubject || item.bangumiSubjectId === null}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--danger)] hover:text-[var(--danger)] disabled:opacity-40"
           >
+            <Unlink className="h-3.5 w-3.5" />
             解除绑定
           </button>
-        </div>
-        <div className="row-actions">
           <button
             type="button"
-            className="btn"
             onClick={() => void handleSearchBangumi()}
             disabled={searching}
-            title="按条目标题搜索 Bangumi，手动选择正确条目"
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
           >
+            <Search className="h-3.5 w-3.5" />
             {searching ? '搜索中…' : '搜索 Bangumi'}
           </button>
           {candidates && (
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => {
                 setCandidates(null);
                 setPreview(null);
                 setPreviewError(null);
               }}
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               收起结果
             </button>
@@ -867,31 +961,41 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         </div>
 
         {candidates && candidates.length > 0 && (
-          <div className="bangumi-picker">
-            <div className="candidate-list">
+          <div className="grid gap-4 pt-2 lg:grid-cols-2">
+            <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
               {candidates.map((hit) => (
                 <div
                   key={hit.id}
-                  className={preview?.id === hit.id ? 'candidate is-active' : 'candidate'}
                   onClick={() => void handlePreview(hit.id)}
+                  className={`clip-chamfer-sm flex cursor-pointer items-center justify-between gap-3 border p-3 transition ${
+                    preview?.id === hit.id
+                      ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary-soft)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--accent-primary)]'
+                  }`}
                 >
-                  <div className="candidate-title">
-                    <strong>{hit.nameCn ?? hit.name}</strong>
-                    {hit.nameCn && hit.name !== hit.nameCn && (
-                      <span className="muted"> · {hit.name}</span>
-                    )}
-                    <span className="badge badge-bound">#{hit.id}</span>
-                    {hit.score !== null && <span className="muted"> · {hit.score.toFixed(1)}</span>}
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                      {hit.nameCn ?? hit.name}
+                    </div>
+                    <div className="font-mono-tech flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                      {hit.nameCn && hit.name !== hit.nameCn && (
+                        <span className="truncate">{hit.name}</span>
+                      )}
+                      <span>#{hit.id}</span>
+                      {hit.score !== null && <span>★ {hit.score.toFixed(1)}</span>}
+                    </div>
                   </div>
-                  <div className="row-actions">
-                    {previewLoadingId === hit.id && <span className="muted">读取中…</span>}
+                  <div className="flex shrink-0 items-center gap-2">
+                    {previewLoadingId === hit.id && (
+                      <span className="text-[11px] text-[var(--text-muted)]">读取中…</span>
+                    )}
                     <button
                       type="button"
-                      className="btn btn-tiny"
                       onClick={(event) => {
                         event.stopPropagation();
                         void handleBindCandidate(hit.id);
                       }}
+                      className="clip-chamfer-sm bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-on-primary)] hover:brightness-110"
                     >
                       绑定
                     </button>
@@ -900,45 +1004,60 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
               ))}
             </div>
 
-            <aside className="subject-preview">
+            <aside className="clip-chamfer-md border border-[var(--border-clash)] bg-[var(--bg-panel)] p-4">
               {previewLoadingId !== null ? (
-                <div className="placeholder small">正在读取条目概览…</div>
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  正在读取条目概览…
+                </div>
               ) : previewError ? (
-                <div className="preview-error">
-                  <p className="muted">{previewError}</p>
+                <div className="space-y-3">
+                  <p className="text-xs text-[var(--danger)]">{previewError}</p>
                   {previewTarget !== null && (
                     <button
                       type="button"
-                      className="btn btn-tiny"
                       onClick={() =>
                         void handleOpenSubjectPage(`https://bgm.tv/subject/${previewTarget}`)
                       }
+                      className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
                     >
+                      <ExternalLink className="h-3.5 w-3.5" />
                       在浏览器打开
                     </button>
                   )}
                 </div>
               ) : !preview ? (
-                <div className="placeholder small">点左侧任意结果查看概览</div>
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  点左侧任意结果查看概览
+                </div>
               ) : (
-                <>
-                  <div className="preview-head">
+                <div className="space-y-3">
+                  <div className="flex gap-3">
                     {preview.cover ? (
-                      <img className="preview-cover" src={preview.cover} alt={preview.name} />
+                      <img
+                        src={preview.cover}
+                        alt={preview.name}
+                        className="clip-chamfer-sm h-28 w-20 shrink-0 object-cover"
+                      />
                     ) : (
-                      <div className="preview-cover preview-cover-empty">无封面</div>
+                      <div className="clip-chamfer-sm flex h-28 w-20 shrink-0 items-center justify-center bg-[var(--bg-deep)] text-[10px] text-[var(--text-muted)]">
+                        无封面
+                      </div>
                     )}
-                    <div className="preview-meta">
-                      <strong>{preview.nameCn || preview.name}</strong>
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-sm font-extrabold text-[var(--text-primary)]">
+                        {preview.nameCn || preview.name}
+                      </div>
                       {preview.nameCn !== '' && preview.name !== preview.nameCn && (
-                        <span className="muted">{preview.name}</span>
+                        <div className="truncate text-xs text-[var(--text-muted)]">
+                          {preview.name}
+                        </div>
                       )}
-                      <div className="preview-facts muted">
+                      <div className="font-mono-tech text-[11px] text-[var(--text-muted)]">
                         {SUBJECT_TYPE_LABEL[preview.subjectType] ?? '其他'}
                         {preview.eps !== null ? ` · ${preview.eps} 话` : ''}
                         {preview.date ? ` · ${preview.date}` : ''}
                       </div>
-                      <div className="preview-rating">
+                      <div className="font-mono-tech text-xs font-bold text-[var(--accent-tertiary)]">
                         {preview.score !== null ? `★ ${preview.score.toFixed(1)}` : '暂无评分'}
                         {preview.rank !== null ? ` · Rank #${preview.rank}` : ''}
                         {preview.ratingTotal > 0 ? ` · ${preview.ratingTotal} 人` : ''}
@@ -947,74 +1066,87 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                   </div>
 
                   {preview.tags.length > 0 && (
-                    <div className="preview-tags">
+                    <div className="flex flex-wrap gap-1.5">
                       {preview.tags.map((tag) => (
-                        <span key={tag.name} className="tag-chip">
+                        <span
+                          key={tag.name}
+                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]"
+                        >
                           {tag.name}
                         </span>
                       ))}
                     </div>
                   )}
 
-                  {preview.summary !== '' && <p className="preview-summary">{preview.summary}</p>}
+                  {preview.summary !== '' && (
+                    <p className="line-clamp-4 text-xs leading-relaxed text-[var(--text-muted)]">
+                      {preview.summary}
+                    </p>
+                  )}
 
                   {preview.related.length > 0 && (
-                    <div className="preview-related">
-                      <h4>关联条目</h4>
-                      {preview.related.slice(0, 10).map((row) => (
-                        <button
-                          key={row.id}
-                          type="button"
-                          className="related-row"
-                          onClick={() => void handlePreview(row.id)}
-                        >
-                          <span className="muted">{row.relation || '关联'}</span>
-                          <span>{row.nameCn || row.name}</span>
-                        </button>
-                      ))}
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-bold text-[var(--text-muted)]">关联条目</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {preview.related.slice(0, 10).map((row) => (
+                          <button
+                            key={row.id}
+                            type="button"
+                            onClick={() => void handlePreview(row.id)}
+                            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] hover:border-[var(--accent-secondary)]"
+                          >
+                            <span className="mr-1 text-[var(--accent-secondary)]">
+                              {row.relation || '关联'}
+                            </span>
+                            <span>{row.nameCn || row.name}</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
 
-                  <div className="row-actions">
+                  <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="button"
-                      className="btn btn-tiny"
                       onClick={() => void handleOpenSubjectPage(preview.url)}
+                      className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
                     >
+                      <ExternalLink className="h-3.5 w-3.5" />
                       在浏览器打开
                     </button>
                     <button
                       type="button"
-                      className="btn btn-tiny btn-primary"
                       onClick={() => void handleBindCandidate(preview.id)}
+                      className="clip-chamfer-sm bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
                     >
                       绑定此条目
                     </button>
                   </div>
-                </>
+                </div>
               )}
             </aside>
           </div>
         )}
+      </ChamferBox>
 
-        <p className="muted">
-          当前：{item.bangumiSubjectId === null ? '未绑定' : `#${item.bangumiSubjectId}`}
-        </p>
-      </section>
-
-      <section className="card">
-        <h2>收藏与评分</h2>
+      {/* 收藏与评分 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+          收藏与评分
+        </h2>
         {item.bangumiSubjectId === null ? (
-          <p className="muted">先绑定 Bangumi 条目 ID，才能记录收藏状态与评分。</p>
+          <p className="text-xs text-[var(--text-muted)]">
+            先绑定 Bangumi 条目 ID，才能记录收藏状态与评分。
+          </p>
         ) : (
           <>
-            <div className="inline-form">
-              <label className="field-inline">
-                <span className="field-label">收藏状态</span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex items-center gap-2 text-xs">
+                <span className="font-bold text-[var(--text-muted)]">收藏状态</span>
                 <select
-                  className="input select"
                   value={collectionStatus}
                   onChange={(event) => setCollectionStatus(event.target.value)}
+                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                 >
                   <option value="">未设置</option>
                   {[1, 2, 3, 4, 5].map((value) => (
@@ -1024,12 +1156,13 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                   ))}
                 </select>
               </label>
-              <label className="field-inline">
-                <span className="field-label">评分</span>
+
+              <label className="flex items-center gap-2 text-xs">
+                <span className="font-bold text-[var(--text-muted)]">评分</span>
                 <select
-                  className="input select"
                   value={rating}
                   onChange={(event) => setRating(event.target.value)}
+                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                 >
                   <option value="">未评分</option>
                   {Array.from({ length: 11 }, (_, index) => index).map((value) => (
@@ -1039,33 +1172,38 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                   ))}
                 </select>
               </label>
+
               <button
                 type="button"
-                className="btn btn-primary"
                 onClick={() => void handleSaveCollection()}
                 disabled={savingCollection}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
               >
+                <Check className="h-3.5 w-3.5" />
                 {savingCollection ? '保存中…' : '保存'}
               </button>
+
               <button
                 type="button"
-                className="btn"
                 onClick={() => void handlePullCloud()}
                 disabled={pullingCloud}
-                title="从当前登录的 Bangumi 账号拉取这条目的收藏状态与评分"
+                className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
               >
                 {pullingCloud ? '拉取中…' : '从 Bangumi 拉取'}
               </button>
+
               <button
                 type="button"
-                className="btn"
                 onClick={() => void handleCacheMetadata()}
                 disabled={cachingMeta}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)] disabled:opacity-50"
               >
+                <Database className="h-3.5 w-3.5" />
                 {cachingMeta ? '缓存中…' : '缓存元数据'}
               </button>
             </div>
-            <p className="muted">
+
+            <p className="text-xs text-[var(--text-muted)]">
               当前：
               {item.collectionStatus === null
                 ? '未设置收藏'
@@ -1076,52 +1214,76 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
             </p>
           </>
         )}
-      </section>
+      </ChamferBox>
 
-      <section className="card">
-        <h2>文件（{files.length}）</h2>
+      {/* 文件与剧集表 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+          文件清单（{files.length}）
+        </h2>
         {files.length === 0 ? (
-          <p className="muted">目录内没有可识别的文件，可能已被移动或删除。</p>
+          <p className="text-xs text-[var(--text-muted)]">
+            目录内没有可识别的文件，可能已被移动或删除。
+          </p>
         ) : (
-          <div className="table-wrap">
-            <table className="table">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr>
-                  <th>名称</th>
-                  {!isGame && <th className="col-source">来源</th>}
-                  <th className="col-size">大小</th>
-                  <th className="col-episode">{isGame ? '可执行' : '集号'}</th>
-                  {!isGame && <th className="col-progress">进度</th>}
-                  {!isGame && <th className="col-actions">操作</th>}
+                <tr className="border-b border-[var(--border-subtle)] text-[11px] font-bold text-[var(--text-muted)] uppercase">
+                  <th className="px-3 py-2">名称</th>
+                  {!isGame && <th className="px-3 py-2">来源</th>}
+                  <th className="w-24 px-3 py-2">大小</th>
+                  <th className="w-32 px-3 py-2">{isGame ? '可执行' : '集号'}</th>
+                  {!isGame && <th className="w-28 px-3 py-2">进度</th>}
+                  {!isGame && <th className="w-56 px-3 py-2 text-right">操作</th>}
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {files.map((file, index) => {
                   const episode = file.episode ?? index + 1;
                   const row = progressByEpisode.get(episode);
                   const isEditing = editing?.episode === episode;
+                  const isPlayingThis =
+                    activeSession?.episode === episode || activeEpisode === episode;
                   return (
-                    <tr key={file.name}>
-                      <td className="cell-title" title={file.name}>
+                    <tr
+                      key={file.name}
+                      className={
+                        isPlayingThis
+                          ? 'bg-[var(--accent-primary-soft)]'
+                          : 'hover:bg-[var(--bg-hover)]'
+                      }
+                    >
+                      <td
+                        className="max-w-[320px] truncate px-3 py-2.5 font-semibold text-[var(--text-primary)]"
+                        title={file.name}
+                      >
                         {file.name.split('/').pop() ?? file.name}
                       </td>
                       {!isGame && (
-                        <td className="muted cell-group" title={file.group ?? '主目录'}>
+                        <td
+                          className="max-w-[140px] truncate px-3 py-2.5 text-[var(--text-muted)]"
+                          title={file.group ?? '主目录'}
+                        >
                           {file.group ?? '主目录'}
                         </td>
                       )}
-                      <td className="muted">{formatBytes(file.sizeBytes)}</td>
-                      <td className="muted">
-                        {isGame
-                          ? '可启动'
-                          : file.special
-                            ? `特典 ${file.specialIndex ?? episode}`
-                            : file.episode === null
-                              ? `第 ${episode} 集（按序号）`
-                              : `第 ${episode} 集`}
+                      <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
+                        {formatBytes(file.sizeBytes)}
+                      </td>
+                      <td className="font-mono-tech px-3 py-2.5">
+                        {isGame ? (
+                          <StatusBadge tone="clash">可启动</StatusBadge>
+                        ) : file.special ? (
+                          <StatusBadge tone="warn">特典 {file.specialIndex ?? episode}</StatusBadge>
+                        ) : file.episode === null ? (
+                          `第 ${episode} 集（按序号）`
+                        ) : (
+                          `第 ${episode} 集`
+                        )}
                       </td>
                       {!isGame && (
-                        <td className="muted">
+                        <td className="font-mono-tech px-3 py-2.5 text-[var(--accent-secondary)]">
                           {row
                             ? row.source === 'cloud' && row.watchedSeconds <= 1
                               ? '看过（云端）'
@@ -1130,12 +1292,12 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                         </td>
                       )}
                       {!isGame && (
-                        <td className="col-actions">
-                          <div className="row-actions">
+                        <td className="px-3 py-2.5 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
                             {isEditing ? (
                               <>
                                 <input
-                                  className="input tiny"
+                                  className="clip-chamfer-sm w-24 border border-[var(--accent-secondary)] bg-[var(--bg-deep)] px-2 py-1 text-xs text-[var(--text-primary)] focus:outline-none"
                                   placeholder="12:34 或 754"
                                   value={editing.value}
                                   onChange={(event) =>
@@ -1150,15 +1312,15 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                                 />
                                 <button
                                   type="button"
-                                  className="btn btn-primary btn-tiny"
                                   onClick={() => void handleSaveProgress(episode, editing.value)}
+                                  className="clip-chamfer-sm bg-[var(--accent-primary)] px-2.5 py-1 font-bold text-[var(--text-on-primary)]"
                                 >
                                   保存
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn btn-tiny"
                                   onClick={() => setEditing(null)}
+                                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1"
                                 >
                                   取消
                                 </button>
@@ -1167,7 +1329,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                               <>
                                 <button
                                   type="button"
-                                  className="btn btn-tiny"
                                   onClick={() => void handlePlay(file.name)}
                                   disabled={busy}
                                   title={
@@ -1175,26 +1336,28 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                                       ? `从 ${formatDuration(row.watchedSeconds)} 继续播放`
                                       : '从头播放'
                                   }
+                                  className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-2.5 py-1 font-bold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-45"
                                 >
+                                  <Play className="h-3 w-3 fill-current" />
                                   {row && row.watchedSeconds > 0 ? '继续' : '播放'}
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn btn-tiny"
                                   onClick={() =>
                                     setEditing({
                                       episode,
                                       value: row ? String(row.watchedSeconds) : '',
                                     })
                                   }
+                                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1 font-bold hover:border-[var(--accent-secondary)]"
                                 >
                                   校正
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn btn-tiny"
                                   onClick={() => void handleRevealFile(file.name)}
                                   title="在资源管理器中定位该文件"
+                                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1 font-bold hover:border-[var(--accent-secondary)]"
                                 >
                                   定位
                                 </button>
@@ -1210,45 +1373,61 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
             </table>
           </div>
         )}
-      </section>
+      </ChamferBox>
 
-      <section className="card" hidden={pluginPanelCount === 0}>
-        <h2>插件面板</h2>
-        <div ref={pluginContainerRef} />
-      </section>
+      {/* 插件挂载容器（无插件时隐藏，必须保持 ref 可挂载） */}
+      <ChamferBox
+        cut="md"
+        tone="clash"
+        className={pluginPanelCount === 0 ? 'hidden' : ''}
+        innerClassName="p-5 space-y-3"
+      >
+        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+          扩展插件面板
+        </h2>
+        <div ref={pluginContainerRef} className="space-y-3" />
+      </ChamferBox>
 
-      <section className="card">
-        <h2>记录</h2>
-        <dl className="meta-list">
-          <div>
-            <dt>条目 ID</dt>
-            <dd className="mono">{item.id}</dd>
-          </div>
-          <div>
-            <dt>创建时间</dt>
-            <dd>{item.createdAt}</dd>
-          </div>
-          <div>
-            <dt>更新时间</dt>
-            <dd>{item.updatedAt}</dd>
-          </div>
-        </dl>
-      </section>
+      {/* 记录与危险操作 */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            条目元数据
+          </h2>
+          <dl className="space-y-2 text-xs">
+            <div className="flex justify-between gap-4 border-b border-[var(--border-subtle)] pb-1.5">
+              <dt className="text-[var(--text-muted)]">条目 ID</dt>
+              <dd className="font-mono-tech select-all text-[var(--text-primary)]">{item.id}</dd>
+            </div>
+            <div className="flex justify-between gap-4 border-b border-[var(--border-subtle)] pb-1.5">
+              <dt className="text-[var(--text-muted)]">创建时间</dt>
+              <dd className="font-mono-tech text-[var(--text-primary)]">{item.createdAt}</dd>
+            </div>
+            <div className="flex justify-between gap-4">
+              <dt className="text-[var(--text-muted)]">更新时间</dt>
+              <dd className="font-mono-tech text-[var(--text-primary)]">{item.updatedAt}</dd>
+            </div>
+          </dl>
+        </ChamferBox>
 
-      <section className="card">
-        <h2>危险操作</h2>
-        <p className="muted">
-          删除会移除整个条目目录（含所有视频文件）并清除本地记录；默认移入系统回收站，永久删除不可恢复。
-        </p>
-        <button
-          type="button"
-          className="btn btn-danger"
-          onClick={() => setDeleteOpen(true)}
-          disabled={busy}
-        >
-          删除资源…
-        </button>
-      </section>
+        <ChamferBox cut="md" tone="danger" innerClassName="p-5 space-y-3">
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            危险操作
+          </h2>
+          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+            删除会移除整个条目目录（含所有视频/游戏文件）并清除本地记录；默认移入系统回收站，永久删除不可恢复。
+          </p>
+          <button
+            type="button"
+            onClick={() => setDeleteOpen(true)}
+            disabled={busy}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--danger)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-danger)] hover:brightness-110 disabled:opacity-45"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除资源…
+          </button>
+        </ChamferBox>
+      </div>
 
       {pickerOpen && (
         <ExePicker

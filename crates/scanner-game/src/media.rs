@@ -145,8 +145,11 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lagm-game-media-{}-{}", name, uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "hashita-game-media-{}-{}",
+            name,
+            uuid::Uuid::new_v4()
+        ));
         fs::create_dir_all(&dir).expect("create");
         dir
     }

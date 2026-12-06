@@ -3,6 +3,7 @@
 //! 依赖方向（plan.md 3.2）：app-services → 功能 crate → library-core。
 //! 功能 crate 之间不直接依赖，只经 library-core 的 trait 与事件总线协作。
 
+pub mod app_dirs;
 pub mod bridge;
 pub mod builtin;
 pub mod commands;
