@@ -20,7 +20,7 @@
 
 ## 安装
 
-到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
+到 [Releases](https://github.com/mmtkx/HASHITA/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
 
@@ -74,12 +74,21 @@ pnpm tauri build
 
 ## 数据存放位置
 
-| 内容 | 路径 |
+发布版把应用数据放在**安装目录的 `data\`** 下，整个安装目录拷走即可迁移到另一台机器：
+
+| 内容 | 路径（默认） |
 |---|---|
-| 条目库、设置 | `%APPDATA%\com.hashita.desktop\library.db` |
-| 日志 | `%LOCALAPPDATA%\HASHITA\logs`（滚动保存） |
-| 封面缓存 | 设置页可配置，默认在用户缓存目录 |
+| 条目库、设置 | `<安装目录>\data\library.db` |
+| 插件 | `<安装目录>\data\plugins` |
+| 分类封面副本 | `<安装目录>\data\category-covers` |
+| 日志 | `<安装目录>\data\logs`（滚动保存） |
+| 元数据缓存 | `<安装目录>\data\metadata`（设置页可改） |
 | Bangumi token | Windows 凭据管理器（不落明文文件） |
+
+- 安装目录不可写时（例如装到 `Program Files` 又无管理员权限）自动回退：数据回
+  `%APPDATA%\com.hashita.desktop`、缓存回 `%LOCALAPPDATA%\HASHITA`。
+- 资源根目录（动画 / 游戏）由你自己指定，不会跟着软件移动。
+- 卸载时会询问是否保留数据；选择保留则把 `data\` 备份到 `%LOCALAPPDATA%\HASHITA\data-backup`。
 
 软件只读媒体文件；「删除资源」是需要二次确认的显式操作，默认移入回收站。
 

@@ -17,13 +17,13 @@ use crate::app_dirs::{copy_tree, AppDirs};
 use crate::dto::UpdateCheckDto;
 use crate::error::{ApiResult, AppError};
 
-const RELEASES_API: &str = "https://api.github.com/repos/mmtkx/bangumi_gal/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/mmtkx/HASHITA/releases/latest";
 
 /// 访问这个地址会被重定向到 `<repo>/releases/tag/<tag>`。
-const RELEASES_LATEST_PAGE: &str = "https://github.com/mmtkx/bangumi_gal/releases/latest";
+const RELEASES_LATEST_PAGE: &str = "https://github.com/mmtkx/HASHITA/releases/latest";
 
 /// 发布页地址：更新器不可用时给前端的兜底链接。
-const RELEASES_PAGE: &str = "https://github.com/mmtkx/bangumi_gal/releases/latest";
+const RELEASES_PAGE: &str = "https://github.com/mmtkx/HASHITA/releases/latest";
 
 /// 下载进度事件名（前端直接 `listen` 这个通道，不走主事件总线）。
 const PROGRESS_EVENT: &str = "update:progress";
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn extracts_tag_from_redirect_url() {
         assert_eq!(
-            tag_from_release_url("https://github.com/mmtkx/bangumi_gal/releases/tag/v0.0.1"),
+            tag_from_release_url("https://github.com/mmtkx/HASHITA/releases/tag/v0.0.1"),
             Some("v0.0.1".to_owned())
         );
         assert_eq!(
@@ -322,7 +322,7 @@ mod tests {
         );
         // 没有发布过版本时 GitHub 会重定向到 /releases，这里必须返回 None 而不是乱取字符串。
         assert_eq!(
-            tag_from_release_url("https://github.com/mmtkx/bangumi_gal/releases"),
+            tag_from_release_url("https://github.com/mmtkx/HASHITA/releases"),
             None
         );
     }
