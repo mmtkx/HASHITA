@@ -1,12 +1,22 @@
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import {
+  ArrowLeft,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Play,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
 import {
   appFolders,
   appVersion,
   checkUpdate,
-  clearMetadataCache,
   cleanupOrphanProgress,
+  clearMetadataCache,
   formatBytes,
   getSettings,
   installUpdate,
@@ -39,10 +49,14 @@ import {
 import ExePicker from '../components/ExePicker';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
+import ChamferBox from '../components/ui/ChamferBox';
+import StatusBadge from '../components/ui/StatusBadge';
+import TechSwitch from '../components/ui/TechSwitch';
+import ThemeStudio from '../components/ui/ThemeStudio';
+import type { CustomClashTokens, SurfaceMode } from '../theme/themes';
 
 type PickerTarget = 'anime' | 'game' | 'cache' | 'player' | 'plugin' | 'plugins';
 
-/// 左侧两级菜单：分组标题 + 子项（子项对应右侧一个卡片区块）。
 const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[] }[] = [
   {
     group: '资源与缓存',
@@ -57,6 +71,7 @@ const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[
   {
     group: '界面与内容',
     items: [
+      { key: 'theme', label: '和色主题' },
       { key: 'nsfw', label: '成人内容' },
       { key: 'window', label: '窗口与托盘' },
     ],
@@ -73,6 +88,13 @@ const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[
 ];
 
 interface Props {
+  activeThemeId: string;
+  surfaceMode: SurfaceMode;
+  customTokens: CustomClashTokens | null;
+  requestedSection?: { key: string; nonce: number } | null;
+  onSelectTheme: (themeId: string) => void;
+  onChangeSurfaceMode: (mode: SurfaceMode) => void;
+  onChangeCustomTokens: (tokens: CustomClashTokens | null) => void;
   onSaved: () => void;
 }
 
@@ -85,16 +107,23 @@ const PICKER_TITLE: Record<PickerTarget, string> = {
   plugins: '选择插件根目录',
 };
 
-/** 常见播放器的断点续播参数；{file} 与 {seconds} 由后端替换。 */
 const ARGS_PRESETS: { label: string; value: string }[] = [
-  // PotPlayer 的 /new 必须放在文件前面，否则 /seek 会被忽略（实测）。
   { label: 'PotPlayer', value: '/new "{file}" /seek={seconds}' },
   { label: 'mpv', value: '--start={seconds} "{file}"' },
   { label: 'VLC', value: '--start-time={seconds} "{file}"' },
   { label: '从头播放', value: '"{file}"' },
 ];
 
-export default function SettingsPage({ onSaved }: Props) {
+export default function SettingsPage({
+  activeThemeId,
+  surfaceMode,
+  customTokens,
+  requestedSection,
+  onSelectTheme,
+  onChangeSurfaceMode,
+  onChangeCustomTokens,
+  onSaved,
+}: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [animeRoot, setAnimeRoot] = useState('');
   const [gameRoot, setGameRoot] = useState('');
@@ -104,7 +133,6 @@ export default function SettingsPage({ onSaved }: Props) {
   const [playerArgs, setPlayerArgs] = useState('');
   const [closeToTray, setCloseToTray] = useState(true);
   const [hideNsfw, setHideNsfw] = useState(true);
-  // 待人工裁定的条目（只有未判定的会出现在这里）。
   const [nsfwPending, setNsfwPending] = useState<ItemSummary[]>([]);
   const [nsfwPicked, setNsfwPicked] = useState<string[]>([]);
   const [nsfwBusy, setNsfwBusy] = useState(false);
@@ -121,9 +149,13 @@ export default function SettingsPage({ onSaved }: Props) {
   const [invokeResult, setInvokeResult] = useState<PluginInvocation | null>(null);
   const [invokeError, setInvokeError] = useState<string | null>(null);
   const [invoking, setInvoking] = useState(false);
-  // 左侧两级菜单的当前项；默认落在「资源根目录」。
-  const [activeSection, setActiveSection] = useState('roots');
-  // 文件夹一览（软件目录 + 资源根目录），保存设置后要重新取。
+  const [activeSection, setActiveSection] = useState(() => requestedSection?.key ?? 'roots');
+
+  useEffect(() => {
+    if (requestedSection?.key) {
+      setActiveSection(requestedSection.key);
+    }
+  }, [requestedSection]);
   const [folders, setFolders] = useState<AppFolder[]>([]);
   const [foldersError, setFoldersError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -131,7 +163,6 @@ export default function SettingsPage({ onSaved }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // 与分类页共用同一个消息窗口；出现 / 消失不再挤动设置项。
   const message: MessageContent | null = error
     ? { kind: 'error', text: error }
     : notice
@@ -141,12 +172,11 @@ export default function SettingsPage({ onSaved }: Props) {
     setError(null);
     setNotice(null);
   }, []);
-  // 检查更新：结果只用于展示，不涉及下载与安装。
+
   const [version, setVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateCheck | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  // 下载安装：装完后进程由安装器接管并重启，所以只保留进度与错误两个状态。
   const [installing, setInstalling] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
 
@@ -257,7 +287,6 @@ export default function SettingsPage({ onSaved }: Props) {
       setPlayerArgs(saved.playerArgs);
       setCloseToTray(saved.closeToTray);
       setHideNsfw(saved.hideNsfw);
-      // 根目录变化会触发后台「扫描 + 自动匹配」，提示里说清楚，免得用户以为要手动点扫描。
       const rootsChanged =
         (settings?.animeRoot ?? null) !== saved.animeRoot ||
         (settings?.gameRoot ?? null) !== saved.gameRoot;
@@ -336,12 +365,19 @@ export default function SettingsPage({ onSaved }: Props) {
     }
   }
 
+  async function refreshNsfwPending() {
+    try {
+      setNsfwPending(await nsfwCandidates());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   useEffect(() => {
     void refreshNsfwPending();
   }, []);
 
   useEffect(() => {
-    // 版本号单独取，没必要为了显示「当前版本」去打一次 GitHub。
     appVersion()
       .then(setVersion)
       .catch(() => undefined);
@@ -367,21 +403,12 @@ export default function SettingsPage({ onSaved }: Props) {
     setUpdateError(null);
     try {
       await installUpdate();
-      // 走到这里说明安装器没有接管进程（非 Windows），提示用户手动重启。
       setUpdateError(null);
       setNotice('更新已安装，请手动重启应用生效。');
       setInstalling(false);
     } catch (err) {
       setUpdateError(err instanceof Error ? err.message : String(err));
       setInstalling(false);
-    }
-  }
-
-  async function refreshNsfwPending() {
-    try {
-      setNsfwPending(await nsfwCandidates());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -401,7 +428,6 @@ export default function SettingsPage({ onSaved }: Props) {
     }
   }
 
-  /** 把勾选的标为成人（隐藏）；`markRestSafe` 为 true 时把没勾选的一并标为正常。 */
   async function applyNsfwSelection(markRestSafe: boolean) {
     setNsfwBusy(true);
     setNsfwNotice(null);
@@ -512,7 +538,6 @@ export default function SettingsPage({ onSaved }: Props) {
     }
   }
 
-  /// 目录一律走系统选择对话框：Web 的 input[type=file] 拿不到真实路径。
   async function pickDirectory(target: Exclude<PickerTarget, 'player'>) {
     const initial =
       target === 'anime'
@@ -550,25 +575,41 @@ export default function SettingsPage({ onSaved }: Props) {
   }
 
   if (loading) {
-    return (
-      <div className="page">
-        <div className="placeholder">正在读取设置…</div>
-      </div>
-    );
+    return <div className="py-12 text-center text-sm text-[var(--text-muted)]">正在读取设置…</div>;
   }
 
   return (
-    <div className="page settings-page">
-      <header className="page-head settings-head">
+    <div className="space-y-4 pb-8">
+      <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1>设置</h1>
-          <p className="muted">配置两个资源根目录与元数据缓存位置，配置项保存在本地 SQLite。</p>
+          <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
+            <span className="h-2 w-2 bg-[var(--accent-primary)]" />
+            SYSTEM // PREFERENCES & PLUGINS
+          </div>
+          <h1 className="font-display mt-0.5 text-2xl font-black tracking-wide text-[var(--text-primary)]">
+            系统设置
+          </h1>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            配置资源根目录、播放器、插件与维护选项，配置项保存在本地 SQLite。
+          </p>
         </div>
-        <div className="page-actions">
-          <button type="button" className="btn" onClick={onSaved}>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onSaved}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
             返回条目库
           </button>
-          <button type="button" className="btn btn-primary" onClick={handleSave} disabled={saving}>
+          <button
+            type="button"
+            onClick={() => void handleSave()}
+            disabled={saving}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
             {saving ? '保存中…' : '保存设置'}
           </button>
         </div>
@@ -576,333 +617,479 @@ export default function SettingsPage({ onSaved }: Props) {
 
       <MessageBar message={message} onDismiss={dismissMessage} />
 
-      <div className="settings-body">
-        <nav className="settings-nav" aria-label="设置分类">
+      <div className="flex flex-col gap-5 lg:flex-row">
+        {/* 左侧两级分类导航 */}
+        <nav className="w-full shrink-0 space-y-4 lg:w-52" aria-label="设置分类">
           {SETTINGS_SECTIONS.map((section) => (
-            <div key={section.group} className="settings-nav-group">
-              <span className="settings-nav-title">{section.group}</span>
-              {section.items.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={
-                    activeSection === item.key ? 'settings-nav-item is-active' : 'settings-nav-item'
-                  }
-                  onClick={() => setActiveSection(item.key)}
-                >
-                  {item.label}
-                </button>
-              ))}
+            <div key={section.group} className="space-y-1">
+              <div className="font-mono-tech px-2 text-[10px] font-bold tracking-[0.18em] text-[var(--text-muted)] uppercase">
+                {section.group}
+              </div>
+              {section.items.map((item) => {
+                const active = activeSection === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setActiveSection(item.key)}
+                    className={`clip-chamfer-sm relative flex w-full items-center px-3 py-2 text-left text-xs font-bold transition ${
+                      active
+                        ? 'bg-[var(--accent-secondary-soft)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {active && (
+                      <span
+                        aria-hidden
+                        className="absolute top-1.5 bottom-1.5 left-0 w-1 bg-[var(--accent-secondary)]"
+                      />
+                    )}
+                    <span className="pl-1.5">{item.label}</span>
+                  </button>
+                );
+              })}
             </div>
           ))}
         </nav>
 
-        <div className="settings-content" data-section={activeSection}>
-          <section className="card" data-sec="roots">
-            <h2>资源根目录</h2>
-            <p className="muted">
-              动画根目录与游戏根目录不能相同，也不能互为父子目录（保存时会校验）。
-            </p>
-
-            <label className="field">
-              <span className="field-label">动画根目录</span>
-              <div className="inline-form">
-                <input
-                  className="input"
-                  placeholder="例如 D:\\Anime"
-                  value={animeRoot}
-                  onChange={(event) => setAnimeRoot(event.target.value)}
-                />
-                <button type="button" className="btn" onClick={() => void pickDirectory('anime')}>
-                  浏览…
-                </button>
+        {/* 右侧区块内容 */}
+        <div className="min-w-0 flex-1 space-y-4">
+          {activeSection === 'roots' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <div>
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  资源根目录
+                </h2>
+                <p className="text-xs text-[var(--text-muted)]">
+                  动画根目录与游戏根目录不能相同，也不能互为父子目录（保存时会校验）。
+                </p>
               </div>
-            </label>
-
-            <label className="field">
-              <span className="field-label">游戏根目录</span>
-              <div className="inline-form">
-                <input
-                  className="input"
-                  placeholder="例如 D:\\Games"
-                  value={gameRoot}
-                  onChange={(event) => setGameRoot(event.target.value)}
-                />
-                <button type="button" className="btn" onClick={() => void pickDirectory('game')}>
-                  浏览…
-                </button>
-              </div>
-            </label>
-          </section>
-
-          <section className="card" data-sec="cache-dir">
-            <h2>元数据缓存目录</h2>
-            <p className="muted">
-              留空使用默认位置：
-              <span className="mono">{settings?.defaultMetadataCacheDir}</span>
-            </p>
-            <label className="field">
-              <span className="field-label">缓存目录</span>
-              <div className="inline-form">
-                <input
-                  className="input"
-                  placeholder={settings?.defaultMetadataCacheDir ?? ''}
-                  value={cacheDir}
-                  onChange={(event) => setCacheDir(event.target.value)}
-                />
-                <button type="button" className="btn" onClick={() => void pickDirectory('cache')}>
-                  浏览…
-                </button>
-                <button type="button" className="btn" onClick={() => setCacheDir('')}>
-                  恢复默认
-                </button>
-              </div>
-            </label>
-            <p className="muted">
-              当前生效：
-              <span className="mono">{settings?.metadataCacheDir ?? ''}</span>
-              {settings?.metadataCacheDirIsDefault ? '（默认）' : '（自定义）'}
-            </p>
-          </section>
-
-          <section className="card" data-sec="folders">
-            <div className="card-head">
-              <h2>文件夹一览</h2>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-tiny"
-                  onClick={() => void refreshFolders()}
-                >
-                  刷新
-                </button>
-              </div>
-            </div>
-            <p className="muted">
-              软件自身用到的目录与资源根目录分开展示；目录不存在时会标灰，点「打开」在资源管理器里定位。
-            </p>
-            {foldersError && <div className="banner banner-error">{foldersError}</div>}
-            {(['app', 'resource'] as const).map((kind) => {
-              const rows = folders.filter((folder) => folder.kind === kind);
-              return (
-                <div key={kind} className="folder-group">
-                  <h3>{kind === 'app' ? '软件文件夹' : '资源文件夹'}</h3>
-                  {rows.length === 0 ? (
-                    <p className="muted">尚未配置。</p>
-                  ) : (
-                    <ul className="folder-list">
-                      {rows.map((folder) => (
-                        <li key={folder.key} className="folder-row">
-                          <span className="folder-label">{folder.label}</span>
-                          <span
-                            className={
-                              folder.exists ? 'folder-path mono' : 'folder-path mono is-missing'
-                            }
-                            title={folder.path}
-                          >
-                            {folder.path}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-tiny"
-                            disabled={!folder.exists}
-                            title={folder.exists ? '在资源管理器中打开' : '目录不存在'}
-                            onClick={() => void handleOpenFolder(folder.path)}
-                          >
-                            打开
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">动画根目录</span>
+                <div className="flex gap-2">
+                  <input
+                    className="clip-chamfer-sm min-w-0 flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    placeholder="例如 D:\Anime"
+                    value={animeRoot}
+                    onChange={(event) => setAnimeRoot(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickDirectory('anime')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                  >
+                    浏览…
+                  </button>
                 </div>
-              );
-            })}
-          </section>
+              </label>
 
-          <section className="card" data-sec="player">
-            <h2>播放器</h2>
-            <p className="muted">
-              留空即使用系统默认播放器：按 .mkv 等扩展名查注册表里的默认打开方式，直接启动关联程序。
-              若该程序是 PotPlayer / VLC / mpv / MPC-HC(BE)，会自动带上断点续播参数；
-              其他程序无法跳转，播放会从头开始（界面上会提示）。
-            </p>
-            <label className="field">
-              <span className="field-label">播放器路径</span>
-              <div className="inline-form">
-                <input
-                  className="input"
-                  placeholder="例如 C:\\Program Files\\mpv\\mpv.exe"
-                  value={playerPath}
-                  onChange={(event) => setPlayerPath(event.target.value)}
-                />
-                <button type="button" className="btn" onClick={() => setPicker('player')}>
-                  浏览…
-                </button>
-                <button type="button" className="btn" onClick={() => setPlayerPath('')}>
-                  清除
-                </button>
-              </div>
-            </label>
-            <p className="muted">
-              {settings?.playerPath
-                ? `当前：${settings.playerPath}`
-                : '当前：未配置（播放会提示先去设置）'}
-            </p>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">游戏根目录</span>
+                <div className="flex gap-2">
+                  <input
+                    className="clip-chamfer-sm min-w-0 flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    placeholder="例如 D:\Games"
+                    value={gameRoot}
+                    onChange={(event) => setGameRoot(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickDirectory('game')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                  >
+                    浏览…
+                  </button>
+                </div>
+              </label>
+            </ChamferBox>
+          )}
 
-            <label className="field">
-              <span className="field-label">启动参数模板（断点续播）</span>
-              <input
-                className="input"
-                placeholder='例如 "{file}" /seek={seconds} /new'
-                value={playerArgs}
-                onChange={(event) => setPlayerArgs(event.target.value)}
-              />
-            </label>
-            <div className="chip-row">
-              {ARGS_PRESETS.map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className={playerArgs === preset.value ? 'chip chip-active' : 'chip'}
-                  onClick={() => setPlayerArgs(preset.value)}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <p className="muted">
-              <span className="mono">{'{file}'}</span> 换成视频路径，
-              <span className="mono">{'{seconds}'}</span> 换成已看秒数。模板里没有{' '}
-              <span className="mono">{'{seconds}'}</span> 时播放器会从头开始。PotPlayer 必须写成{' '}
-              <span className="mono">
-                /new &quot;{'{file}'}&quot; /seek={'{seconds}'}
-              </span>
-              ：<span className="mono">/new</span> 放在文件后面会让{' '}
-              <span className="mono">/seek</span> 失效。
-            </p>
-            <p className="muted">
-              进度同步：PotPlayer
-              可直接读到真实播放位置（拖动进度条也会同步）；其他播放器只能按进程时长估算。
-            </p>
-          </section>
+          {activeSection === 'cache-dir' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                元数据缓存目录
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                留空使用默认位置：
+                <span className="font-mono-tech text-[var(--accent-secondary)]">
+                  {settings?.defaultMetadataCacheDir}
+                </span>
+              </p>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">缓存目录</span>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    className="clip-chamfer-sm min-w-[200px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    placeholder={settings?.defaultMetadataCacheDir ?? ''}
+                    value={cacheDir}
+                    onChange={(event) => setCacheDir(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickDirectory('cache')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                  >
+                    浏览…
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCacheDir('')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    恢复默认
+                  </button>
+                </div>
+              </label>
+              <p className="text-xs text-[var(--text-muted)]">
+                当前生效：<span className="font-mono-tech">{settings?.metadataCacheDir ?? ''}</span>
+                {settings?.metadataCacheDirIsDefault ? '（默认）' : '（自定义）'}
+              </p>
+            </ChamferBox>
+          )}
 
-          <section className="card" data-sec="plugins">
-            <div className="card-head">
-              <h2>插件（{plugins?.plugins.length ?? 0}）</h2>
-              <div className="row-actions">
+          {activeSection === 'folders' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  文件夹一览
+                </h2>
                 <button
                   type="button"
-                  className="btn btn-tiny"
-                  onClick={() => void refreshPlugins()}
+                  onClick={() => void refreshFolders()}
+                  className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold hover:border-[var(--accent-secondary)]"
                 >
+                  <RefreshCw className="h-3.5 w-3.5" />
                   刷新
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-tiny"
-                  onClick={() => void pickDirectory('plugin')}
-                  disabled={pluginBusy !== null}
-                >
-                  安装插件…
-                </button>
               </div>
-            </div>
-            <label className="field">
-              <span className="field-label">插件根目录（留空使用默认）</span>
-              <div className="inline-form">
+              <p className="text-xs text-[var(--text-muted)]">
+                软件自身用到的目录与资源根目录分开展示；目录不存在时会标灰，点「打开」在资源管理器里定位。
+              </p>
+              {foldersError && (
+                <div className="clip-chamfer-sm border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-xs">
+                  {foldersError}
+                </div>
+              )}
+              {(['app', 'resource'] as const).map((kind) => {
+                const rows = folders.filter((folder) => folder.kind === kind);
+                return (
+                  <div key={kind} className="space-y-2">
+                    <h3 className="text-xs font-extrabold tracking-wider text-[var(--accent-secondary)] uppercase">
+                      {kind === 'app' ? '软件文件夹' : '资源文件夹'}
+                    </h3>
+                    {rows.length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)]">尚未配置。</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {rows.map((folder) => (
+                          <li
+                            key={folder.key}
+                            className="clip-chamfer-sm flex items-center gap-3 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs"
+                          >
+                            <span className="w-28 shrink-0 font-bold text-[var(--text-primary)]">
+                              {folder.label}
+                            </span>
+                            <span
+                              className={`font-mono-tech min-w-0 flex-1 truncate ${
+                                folder.exists ? 'text-[var(--text-muted)]' : 'opacity-45'
+                              }`}
+                              title={folder.path}
+                            >
+                              {folder.path}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={!folder.exists}
+                              onClick={() => void handleOpenFolder(folder.path)}
+                              className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-bold hover:border-[var(--accent-secondary)] disabled:opacity-40"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              打开
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+            </ChamferBox>
+          )}
+
+          {activeSection === 'player' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                外部播放器配置
+              </h2>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                留空即使用系统默认播放器：按 .mkv
+                等扩展名查注册表里的默认打开方式，直接启动关联程序。 若该程序是 PotPlayer / VLC /
+                mpv / MPC-HC(BE)，会自动带上断点续播参数；其他程序无法跳转，播放会从头开始。
+              </p>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">播放器路径</span>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    className="clip-chamfer-sm min-w-[220px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    placeholder="例如 C:\Program Files\mpv\mpv.exe"
+                    value={playerPath}
+                    onChange={(event) => setPlayerPath(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPicker('player')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                  >
+                    浏览…
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlayerPath('')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    清除
+                  </button>
+                </div>
+              </label>
+              <p className="font-mono-tech text-xs text-[var(--text-muted)]">
+                {settings?.playerPath ? `当前：${settings.playerPath}` : '当前：未配置'}
+              </p>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">
+                  启动参数模板（断点续播）
+                </span>
                 <input
-                  className="input"
-                  placeholder={settings?.defaultPluginsDir ?? ''}
-                  value={pluginsDir}
-                  onChange={(event) => setPluginsDir(event.target.value)}
+                  className="font-mono-tech clip-chamfer-sm w-full border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                  placeholder='例如 "{file}" /seek={seconds} /new'
+                  value={playerArgs}
+                  onChange={(event) => setPlayerArgs(event.target.value)}
                 />
-                <button type="button" className="btn" onClick={() => void pickDirectory('plugins')}>
-                  浏览…
-                </button>
-                <button type="button" className="btn" onClick={() => setPluginsDir('')}>
-                  恢复默认
-                </button>
+              </label>
+
+              <div className="flex flex-wrap gap-2">
+                {ARGS_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setPlayerArgs(preset.value)}
+                    className={`clip-skew-badge border px-3 py-1 text-xs font-bold transition ${
+                      playerArgs === preset.value
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
-            </label>
-            <p className="muted">修改插件根目录后需点右上角「保存设置」生效。</p>
-            <p className="muted">
-              当前生效：<span className="mono">{plugins?.root ?? ''}</span>
-            </p>
-            <p className="muted">
-              把插件文件夹放进去并重启，或点「安装插件…」选择目录。UI
-              插件挂到详情页/设置页；能力插件（WASM）
-              启用后可点「运行…」在沙箱里执行，超出指令预算或越权访问会直接被拒绝。
-            </p>
-            {!plugins || plugins.plugins.length === 0 ? (
-              <div className="placeholder small">还没有插件。</div>
-            ) : (
-              <div className="plugin-list">
-                {plugins.plugins.map((plugin) => (
-                  <div key={plugin.id} className="plugin-row">
-                    <div className="plugin-main">
-                      <div className="plugin-title">
-                        <strong>{plugin.name}</strong>
-                        <span className="muted"> v{plugin.version}</span>
-                        <span className={`badge badge-${plugin.kind === 'ui' ? 'anime' : 'game'}`}>
-                          {plugin.kind === 'ui' ? 'UI' : '能力'}
-                        </span>
-                        <span className={plugin.enabled ? 'badge badge-bound' : 'badge'}>
-                          {plugin.enabled ? '已启用' : '未启用'}
-                        </span>
-                        {!plugin.installed && <span className="badge">未安装</span>}
+
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                <span className="font-mono-tech text-[var(--accent-secondary)]">{'{file}'}</span>{' '}
+                换成视频路径，
+                <span className="font-mono-tech text-[var(--accent-secondary)]">
+                  {'{seconds}'}
+                </span>{' '}
+                换成已看秒数。PotPlayer 必须写成{' '}
+                <span className="font-mono-tech">
+                  /new &quot;{'{file}'}&quot; /seek={'{seconds}'}
+                </span>
+                。
+              </p>
+            </ChamferBox>
+          )}
+
+          {activeSection === 'plugins' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  插件系统（{plugins?.plugins.length ?? 0}）
+                </h2>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshPlugins()}
+                    className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void pickDirectory('plugin')}
+                    disabled={pluginBusy !== null}
+                    className="clip-chamfer-sm bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-45"
+                  >
+                    安装插件…
+                  </button>
+                </div>
+              </div>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[var(--text-muted)]">
+                  插件根目录（留空使用默认）
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    className="clip-chamfer-sm min-w-[200px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    placeholder={settings?.defaultPluginsDir ?? ''}
+                    value={pluginsDir}
+                    onChange={(event) => setPluginsDir(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickDirectory('plugins')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold"
+                  >
+                    浏览…
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPluginsDir('')}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold text-[var(--text-muted)]"
+                  >
+                    恢复默认
+                  </button>
+                </div>
+              </label>
+              <p className="text-xs text-[var(--text-muted)]">
+                当前生效：<span className="font-mono-tech">{plugins?.root ?? ''}</span>
+                （修改根目录后需点右上角「保存设置」生效）
+              </p>
+
+              {!plugins || plugins.plugins.length === 0 ? (
+                <div className="py-6 text-center text-xs text-[var(--text-muted)]">
+                  还没有插件。
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {plugins.plugins.map((plugin) => (
+                    <div
+                      key={plugin.id}
+                      className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <strong className="text-sm text-[var(--text-primary)]">
+                              {plugin.name}
+                            </strong>
+                            <span className="font-mono-tech text-xs text-[var(--text-muted)]">
+                              v{plugin.version}
+                            </span>
+                            <StatusBadge tone={plugin.kind === 'ui' ? 'primary' : 'clash'}>
+                              {plugin.kind === 'ui' ? 'UI' : '能力'}
+                            </StatusBadge>
+                            <StatusBadge tone={plugin.enabled ? 'ok' : 'neutral'}>
+                              {plugin.enabled ? '已启用' : '未启用'}
+                            </StatusBadge>
+                            {!plugin.installed && <StatusBadge tone="warn">未安装</StatusBadge>}
+                          </div>
+                          <div className="font-mono-tech text-[11px] text-[var(--text-muted)]">
+                            {plugin.id} · API {plugin.apiVersion || '?'}
+                            {plugin.permissions.length > 0 &&
+                              ` · 权限：${plugin.permissions.join('、')}`}
+                            {plugin.capabilities.length > 0 &&
+                              ` · 能力：${plugin.capabilities.join('、')}`}
+                            {plugin.mount && ` · 挂载点：${plugin.mount}`}
+                          </div>
+                          {plugin.error && (
+                            <div className="text-xs font-bold text-[var(--danger)]">
+                              {plugin.error}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {plugin.installed ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleTogglePlugin(plugin.id, !plugin.enabled)}
+                                disabled={pluginBusy !== null || plugin.error !== null}
+                                className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-bold hover:border-[var(--accent-secondary)] disabled:opacity-40"
+                              >
+                                {plugin.enabled ? '禁用' : '启用'}
+                              </button>
+                              {plugin.kind === 'capability' && plugin.enabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => openInvoke(plugin)}
+                                  disabled={pluginBusy !== null}
+                                  className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-2.5 py-1 text-xs font-bold"
+                                >
+                                  运行…
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleUninstallPlugin(plugin.id)}
+                                disabled={pluginBusy !== null}
+                                className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-bold text-[var(--danger)] hover:border-[var(--danger)] disabled:opacity-40"
+                              >
+                                卸载
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleInstallPlugin(plugin.dir)}
+                              disabled={pluginBusy !== null || plugin.error !== null}
+                              className="clip-chamfer-sm bg-[var(--accent-primary)] px-2.5 py-1 text-xs font-bold text-[var(--text-on-primary)]"
+                            >
+                              安装
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="muted plugin-meta">
-                        <span className="mono">{plugin.id}</span>
-                        {' · '}API {plugin.apiVersion || '?'}
-                        {plugin.permissions.length > 0 &&
-                          ` · 权限：${plugin.permissions.join('、')}`}
-                        {plugin.capabilities.length > 0 &&
-                          ` · 能力：${plugin.capabilities.join('、')}`}
-                        {plugin.mount && ` · 挂载点：${plugin.mount}`}
-                      </div>
-                      {plugin.error && <div className="warn-text">{plugin.error}</div>}
+
                       {invokingId === plugin.id && (
-                        <div className="plugin-runner">
+                        <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
                           <textarea
-                            className="plugin-runner-input"
+                            className="font-mono-tech clip-chamfer-sm w-full border border-[var(--border-subtle)] bg-[var(--bg-deep)] p-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                             rows={3}
                             value={invokeInput}
                             onChange={(event) => setInvokeInput(event.target.value)}
                             spellCheck={false}
                           />
-                          <div className="row-actions">
+                          <div className="flex gap-2">
                             <button
                               type="button"
-                              className="btn btn-tiny"
                               onClick={() => void handleInvoke(plugin.id)}
                               disabled={invoking}
+                              className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-3 py-1 text-xs font-bold text-[var(--text-on-primary)]"
                             >
+                              <Play className="h-3 w-3 fill-current" />
                               {invoking ? '执行中…' : '执行'}
                             </button>
                             <button
                               type="button"
-                              className="btn btn-tiny"
                               onClick={() => {
                                 setInvokingId(null);
                                 setInvokeResult(null);
                                 setInvokeError(null);
                               }}
+                              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-bold"
                             >
                               收起
                             </button>
                           </div>
-                          {invokeError && <div className="warn-text">{invokeError}</div>}
+                          {invokeError && (
+                            <div className="text-xs font-bold text-[var(--danger)]">
+                              {invokeError}
+                            </div>
+                          )}
                           {invokeResult && (
-                            <div className="plugin-runner-result">
-                              <div className="muted">
+                            <div className="space-y-2 text-xs">
+                              <div className="font-mono-tech text-[var(--text-muted)]">
                                 耗时 {invokeResult.durationMs} ms · 指令预算 {invokeResult.fuelUsed}
                               </div>
-                              <pre className="plugin-runner-output">
+                              <pre className="font-mono-tech clip-chamfer-sm overflow-x-auto border border-[var(--border-subtle)] bg-[var(--bg-deep)] p-2.5 text-[11px]">
                                 {JSON.stringify(invokeResult.output, null, 2)}
                               </pre>
                               {invokeResult.logs.length > 0 && (
-                                <pre className="plugin-runner-log">
+                                <pre className="font-mono-tech clip-chamfer-sm overflow-x-auto border border-[var(--border-subtle)] bg-[var(--bg-deep)] p-2.5 text-[11px] text-[var(--accent-secondary)]">
                                   {invokeResult.logs.join('\n')}
                                 </pre>
                               )}
@@ -911,300 +1098,318 @@ export default function SettingsPage({ onSaved }: Props) {
                         </div>
                       )}
                     </div>
-                    <div className="row-actions">
-                      {plugin.installed ? (
-                        <>
-                          <button
-                            type="button"
-                            className="btn btn-tiny"
-                            onClick={() => void handleTogglePlugin(plugin.id, !plugin.enabled)}
-                            disabled={pluginBusy !== null || plugin.error !== null}
-                          >
-                            {plugin.enabled ? '禁用' : '启用'}
-                          </button>
-                          {plugin.kind === 'capability' && plugin.enabled && (
-                            <button
-                              type="button"
-                              className="btn btn-tiny"
-                              onClick={() => openInvoke(plugin)}
-                              disabled={pluginBusy !== null}
-                            >
-                              运行…
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-tiny"
-                            onClick={() => void handleUninstallPlugin(plugin.id)}
-                            disabled={pluginBusy !== null}
-                          >
-                            卸载
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-tiny"
-                          onClick={() => void handleInstallPlugin(plugin.dir)}
-                          disabled={pluginBusy !== null || plugin.error !== null}
-                        >
-                          安装
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+                  ))}
+                </div>
+              )}
+            </ChamferBox>
+          )}
 
-          <section className="card" data-sec="cache-stats">
-            <div className="card-head">
-              <h2>元数据缓存</h2>
-              <div className="row-actions">
-                <button type="button" className="btn btn-tiny" onClick={() => void refreshCache()}>
-                  刷新
-                </button>
+          {activeSection === 'theme' && (
+            <ThemeStudio
+              activeThemeId={activeThemeId}
+              surfaceMode={surfaceMode}
+              customTokens={customTokens}
+              onSelectTheme={onSelectTheme}
+              onChangeSurfaceMode={onChangeSurfaceMode}
+              onChangeCustomTokens={onChangeCustomTokens}
+            />
+          )}
+
+          {activeSection === 'nsfw' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                成人内容过滤（NSFW）
+              </h2>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                开启后会隐藏标记为成人内容的条目。判定依据依次是 Bangumi 的 nsfw
+                标记、条目标签与下方人工裁定。尚未判定的条目照常显示。
+              </p>
+              <div className="flex items-center justify-between gap-4 border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+                <span className="text-xs font-bold text-[var(--text-primary)]">
+                  隐藏标记为成人内容的条目（条目库与分类页右上角 H 钮可随时切换）
+                </span>
+                <TechSwitch checked={hideNsfw} onCheckedChange={setHideNsfw} label="隐藏成人内容" />
+              </div>
+
+              <div className="flex items-center justify-between pt-2">
+                <h3 className="text-xs font-extrabold text-[var(--text-primary)]">
+                  待人工裁定（{nsfwPending.length}）
+                </h3>
                 <button
                   type="button"
-                  className="btn btn-tiny btn-danger"
-                  onClick={() => void handleClearCache()}
-                  disabled={cacheBusy}
-                >
-                  {cacheBusy ? '清理中…' : '清空缓存'}
-                </button>
-              </div>
-            </div>
-            <p className="muted">
-              每个 Bangumi
-              条目的资料（标题、简介、封面地址）缓存一个目录；清空只删缓存，不影响条目与进度。
-            </p>
-            <p className="muted">
-              目录：<span className="mono">{cache?.dir ?? '读取中…'}</span>
-            </p>
-            <p className="muted">
-              当前占用：{cache ? formatBytes(cache.totalBytes) : '—'} · {cache?.subjectDirs ?? 0}{' '}
-              个条目 · {cache?.fileCount ?? 0} 个文件
-            </p>
-          </section>
-
-          <section className="card" data-sec="progress">
-            <div className="card-head">
-              <h2>孤立进度</h2>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-tiny"
-                  onClick={() => void handleCleanupProgress()}
-                  disabled={progressBusy}
-                >
-                  {progressBusy ? '清理中…' : '清理孤立进度'}
-                </button>
-              </div>
-            </div>
-            <p className="muted">
-              补齐缺失集、换压制组或重命名之后，旧集号会留在进度表里，表现为「第 12
-              集已看」却选不到第 12 集。清理会逐条扫描动画目录，删掉磁盘上已不存在的集号对应的进度。
-            </p>
-            <p className="muted">只删进度记录：条目、Bangumi 绑定与磁盘文件都不动。</p>
-          </section>
-
-          <section className="card" data-sec="logs">
-            <div className="card-head">
-              <h2>日志</h2>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-tiny"
-                  onClick={() => void handleOpenLogDir()}
-                >
-                  打开目录
-                </button>
-                <button type="button" className="btn btn-tiny" onClick={() => void refreshLogs()}>
-                  刷新
-                </button>
-              </div>
-            </div>
-            <p className="muted">
-              日志同时输出到控制台与文件，按大小与日期滚动：单文件上限{' '}
-              {formatBytes(logs?.maxBytes ?? 0)}，保留最近 {logs?.keepFiles ?? 0} 个归档。
-            </p>
-            <p className="muted">
-              目录：<span className="mono">{logs?.dir ?? '读取中…'}</span>
-            </p>
-            {logs && logs.files.length > 0 ? (
-              <ul className="log-list">
-                {logs.files.map((file) => (
-                  <li key={file.name} className="log-row">
-                    <span className="mono">{file.name}</span>
-                    <span className="muted">
-                      {formatBytes(file.sizeBytes)} · {file.modifiedAt}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <div className="placeholder small">还没有日志文件。</div>
-            )}
-          </section>
-
-          <section className="card" data-sec="nsfw">
-            <h2>NSFW</h2>
-            <p className="muted">
-              开启后会隐藏标记为相关内容的条目。判定依据依次是 Bangumi 的 nsfw
-              标记、条目标签，最后是下面的人工裁定。尚未判定的条目一律照常显示。
-            </p>
-            <label className="checkbox-inline" title="隐藏被判定为成人内容的条目">
-              <input
-                type="checkbox"
-                checked={hideNsfw}
-                onChange={(event) => setHideNsfw(event.target.checked)}
-              />
-              隐藏标记为相关内容的条目（条目库与分类页右上角的 H 圆钮可随时切换）
-            </label>
-
-            <div className="card-head" style={{ marginTop: 12 }}>
-              <h3>待人工裁定（{nsfwPending.length}）</h3>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-tiny"
                   onClick={() => void handleRescanNsfw()}
                   disabled={nsfwBusy}
+                  className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3 py-1.5 text-xs font-bold disabled:opacity-45"
                 >
                   {nsfwBusy ? '处理中…' : '按已有元数据判定'}
                 </button>
               </div>
-            </div>
-            <p className="muted">
-              只有「尚未判定」的条目会出现在这里：已由元数据自动判定的会自动排除。
-            </p>
-            {nsfwNotice && <p className="muted">{nsfwNotice}</p>}
-            {nsfwPending.length === 0 ? (
-              <div className="placeholder small">没有待裁定的条目。</div>
-            ) : (
-              <>
-                <ul className="nsfw-list">
-                  {nsfwPending.map((item) => (
-                    <li key={item.id} className="nsfw-row">
-                      <label className="checkbox-inline">
-                        <input
-                          type="checkbox"
-                          checked={nsfwPicked.includes(item.id)}
-                          onChange={(event) =>
-                            setNsfwPicked((picked) =>
-                              event.target.checked
-                                ? [...picked, item.id]
-                                : picked.filter((id) => id !== item.id),
-                            )
-                          }
-                        />
-                        {item.title}
-                      </label>
-                      <span className="muted">{item.kind === 'anime' ? '动画' : '游戏'}</span>
+              {nsfwNotice && <p className="text-xs text-[var(--accent-secondary)]">{nsfwNotice}</p>}
+              {nsfwPending.length === 0 ? (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  没有待裁定的条目。
+                </div>
+              ) : (
+                <>
+                  <ul className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                    {nsfwPending.map((item) => (
+                      <li
+                        key={item.id}
+                        className="clip-chamfer-sm flex items-center justify-between border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs"
+                      >
+                        <label className="flex cursor-pointer items-center gap-2 font-semibold">
+                          <input
+                            type="checkbox"
+                            checked={nsfwPicked.includes(item.id)}
+                            onChange={(event) =>
+                              setNsfwPicked((picked) =>
+                                event.target.checked
+                                  ? [...picked, item.id]
+                                  : picked.filter((id) => id !== item.id),
+                              )
+                            }
+                            className="accent-[var(--accent-primary)]"
+                          />
+                          {item.title}
+                        </label>
+                        <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                          {item.kind === 'anime' ? '动画' : '游戏'}
+                        </StatusBadge>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void applyNsfwSelection(false)}
+                      disabled={nsfwBusy || nsfwPicked.length === 0}
+                      className="clip-chamfer-sm bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-on-primary)] disabled:opacity-40"
+                    >
+                      勾选的标为相关内容（{nsfwPicked.length}）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void applyNsfwSelection(true)}
+                      disabled={nsfwBusy}
+                      className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold"
+                    >
+                      勾选标为相关内容，其余标为正常
+                    </button>
+                  </div>
+                </>
+              )}
+            </ChamferBox>
+          )}
+
+          {activeSection === 'window' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                窗口与系统托盘
+              </h2>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                留驻托盘后应用仍在后台运行：播放会话轮询、进度回写与连播会继续工作。
+                要彻底退出，右键托盘图标选「退出」，或取消下面的选项后再关窗口。
+              </p>
+              <div className="flex items-center justify-between gap-4 border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+                <span className="text-xs font-bold text-[var(--text-primary)]">
+                  关闭主窗口时留驻托盘（取消勾选则关闭即退出应用）
+                </span>
+                <TechSwitch
+                  checked={closeToTray}
+                  onCheckedChange={setCloseToTray}
+                  label="关闭主窗口时留驻托盘"
+                />
+              </div>
+            </ChamferBox>
+          )}
+
+          {activeSection === 'cache-stats' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  元数据缓存统计
+                </h2>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshCache()}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold"
+                  >
+                    刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearCache()}
+                    disabled={cacheBusy}
+                    className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--danger)] px-3 py-1.5 text-xs font-bold text-white disabled:opacity-45"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {cacheBusy ? '清理中…' : '清空缓存'}
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                每个 Bangumi 条目的资料缓存一个目录；清空只删缓存，不影响条目与进度。
+              </p>
+              <p className="font-mono-tech text-xs text-[var(--text-muted)]">
+                目录：{cache?.dir ?? '读取中…'}
+              </p>
+              <p className="font-mono-tech text-xs font-bold text-[var(--accent-secondary)]">
+                当前占用：{cache ? formatBytes(cache.totalBytes) : '—'} · {cache?.subjectDirs ?? 0}{' '}
+                个条目 · {cache?.fileCount ?? 0} 个文件
+              </p>
+            </ChamferBox>
+          )}
+
+          {activeSection === 'progress' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  孤立进度清理
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void handleCleanupProgress()}
+                  disabled={progressBusy}
+                  className="clip-chamfer-sm bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)] disabled:opacity-45"
+                >
+                  {progressBusy ? '清理中…' : '清理孤立进度'}
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                补齐缺失集、换压制组或重命名之后，旧集号会留在进度表里。清理会逐条扫描动画目录，删掉磁盘上已不存在的集号对应的进度。只删进度记录：条目、Bangumi
+                绑定与磁盘文件都不动。
+              </p>
+            </ChamferBox>
+          )}
+
+          {activeSection === 'logs' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  运行日志
+                </h2>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenLogDir()}
+                    className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    打开目录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void refreshLogs()}
+                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-bold"
+                  >
+                    刷新
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                单文件上限 {formatBytes(logs?.maxBytes ?? 0)}，保留最近 {logs?.keepFiles ?? 0}{' '}
+                个归档。目录：<span className="font-mono-tech">{logs?.dir ?? '读取中…'}</span>
+              </p>
+              {logs && logs.files.length > 0 ? (
+                <ul className="space-y-1.5">
+                  {logs.files.map((file) => (
+                    <li
+                      key={file.name}
+                      className="clip-chamfer-sm flex items-center justify-between border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs"
+                    >
+                      <span className="font-mono-tech font-bold text-[var(--text-primary)]">
+                        {file.name}
+                      </span>
+                      <span className="font-mono-tech text-[var(--text-muted)]">
+                        {formatBytes(file.sizeBytes)} · {file.modifiedAt}
+                      </span>
                     </li>
                   ))}
                 </ul>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    className="btn btn-tiny"
-                    onClick={() => void applyNsfwSelection(false)}
-                    disabled={nsfwBusy || nsfwPicked.length === 0}
-                  >
-                    勾选的标为相关内容（{nsfwPicked.length}）
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-tiny"
-                    onClick={() => void applyNsfwSelection(true)}
-                    disabled={nsfwBusy}
-                  >
-                    勾选标为相关内容，其余标为正常
-                  </button>
+              ) : (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  还没有日志文件。
                 </div>
-              </>
-            )}
-          </section>
+              )}
+            </ChamferBox>
+          )}
 
-          <section className="card" data-sec="window">
-            <h2>窗口与托盘</h2>
-            <p className="muted">
-              留驻托盘后应用仍在后台运行：播放会话轮询、进度回写与连播会继续工作。
-              要彻底退出，右键托盘图标选「退出」，或取消下面的选项后再关窗口。
-            </p>
-            <label className="checkbox-inline" title="关闭主窗口时只隐藏窗口，不结束进程">
-              <input
-                type="checkbox"
-                checked={closeToTray}
-                onChange={(event) => setCloseToTray(event.target.checked)}
-              />
-              关闭主窗口时留驻托盘（取消勾选则关闭即退出应用）
-            </label>
-          </section>
-
-          <section className="card" data-sec="about">
-            <div className="card-head">
-              <h2>关于</h2>
-              <div className="row-actions">
+          {activeSection === 'about' && (
+            <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  关于 HASHITA & 检查更新
+                </h2>
                 <button
                   type="button"
-                  className="btn btn-tiny"
                   onClick={() => void handleCheckUpdate()}
                   disabled={updateBusy}
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-1.5 text-xs font-bold"
                 >
+                  <RefreshCw className={`h-3.5 w-3.5 ${updateBusy ? 'animate-spin' : ''}`} />
                   {updateBusy ? '检查中…' : '检查更新'}
                 </button>
               </div>
-            </div>
-            <p className="muted">
-              当前版本 <span className="mono">{version ? `v${version}` : '—'}</span>
-              {update ? ` · 最新版本 v${update.latestVersion}` : ''}
-            </p>
-            {updateError && <div className="banner banner-error">{updateError}</div>}
-            {update && !update.hasUpdate && !updateError && (
-              <p className="muted">已是最新版本。软件不会自动下载或安装更新。</p>
-            )}
-            {update?.hasUpdate && (
-              <div className="banner banner-warn">
-                <span>
-                  发现新版本 v{update.latestVersion}
-                  {update.autoInstall ? '，可直接下载安装。' : '，需到发布页下载安装包。'}
-                </span>
-                <div className="row-actions">
-                  {update.autoInstall && (
+              <p className="font-mono-tech text-xs text-[var(--text-muted)]">
+                当前版本 {version ? `v${version}` : '—'}
+                {update ? ` · 最新版本 v${update.latestVersion}` : ''}
+              </p>
+              {updateError && (
+                <div className="clip-chamfer-sm border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-xs">
+                  {updateError}
+                </div>
+              )}
+              {update && !update.hasUpdate && !updateError && (
+                <p className="text-xs text-[var(--ok)]">
+                  已是最新版本。软件不会自动下载或安装更新。
+                </p>
+              )}
+              {update?.hasUpdate && (
+                <div className="clip-chamfer-sm flex flex-wrap items-center justify-between gap-3 border border-[var(--accent-tertiary)] bg-[var(--warn-soft)] px-3.5 py-2.5 text-xs">
+                  <span>
+                    发现新版本 v{update.latestVersion}
+                    {update.autoInstall ? '，可直接下载安装。' : '，需到发布页下载安装包。'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {update.autoInstall && (
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallUpdate()}
+                        disabled={installing}
+                        className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-3 py-1 font-extrabold text-[var(--text-on-primary)]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        {installing ? '下载中…' : '下载并安装'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn btn-primary btn-tiny"
-                      onClick={() => void handleInstallUpdate()}
-                      disabled={installing}
+                      onClick={() => void openExternal(update.releaseUrl)}
+                      className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 font-bold"
                     >
-                      {installing ? '下载中…' : '下载并安装'}
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      打开发布页
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-tiny"
-                    onClick={() => void openExternal(update.releaseUrl)}
-                  >
-                    打开发布页
-                  </button>
+                  </div>
                 </div>
-              </div>
-            )}
-            {installing && (
-              <p className="muted">
-                {updateProgress
-                  ? `已下载 ${formatBytes(updateProgress.downloaded)}${
-                      updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ''
-                    } · 下载完成后应用会自动退出并由安装程序重启`
-                  : '正在准备下载…'}
-              </p>
-            )}
-            {update?.hasUpdate && update.notes && (
-              <p className="muted update-notes">{update.notes}</p>
-            )}
-          </section>
+              )}
+              {installing && (
+                <p className="font-mono-tech text-xs text-[var(--accent-secondary)]">
+                  {updateProgress
+                    ? `已下载 ${formatBytes(updateProgress.downloaded)}${
+                        updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ''
+                      } · 下载完成后应用会自动退出并由安装程序重启`
+                    : '正在准备下载…'}
+                </p>
+              )}
+              {update?.hasUpdate && update.notes && (
+                <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
+                  {update.notes}
+                </p>
+              )}
+            </ChamferBox>
+          )}
         </div>
       </div>
 

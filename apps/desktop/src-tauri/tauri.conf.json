@@ -13,11 +13,12 @@
     "windows": [
       {
         "label": "main",
-        "title": "LAGM · 本地动画 / 游戏库",
+        "title": "HASHITA · 新和风媒体库",
         "width": 1280,
         "height": 820,
         "minWidth": 1024,
         "minHeight": 680,
+        "decorations": false,
         "resizable": true,
         "center": true
       }

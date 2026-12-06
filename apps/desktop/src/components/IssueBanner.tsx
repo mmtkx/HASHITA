@@ -1,3 +1,4 @@
+import { AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import { useState } from 'react';
 
 interface Props {
@@ -7,10 +8,8 @@ interface Props {
 }
 
 /**
- * 批量操作的问题汇总（自动匹配、批量刷新等）。
- *
- * 这些操作一次可能产出十几条原因，全量铺开会把页面顶掉；
- * 这里默认只显示前两条与总数，其余折叠，需要时再展开。
+ * 批量操作的问题汇总（自动匹配、批量刷新、导入结果等）。
+ * 默认展示前两条与总数，其余折叠，需要时展开。
  */
 export default function IssueBanner({ title, items, onDismiss }: Props) {
   const [expanded, setExpanded] = useState(false);
@@ -20,42 +19,49 @@ export default function IssueBanner({ title, items, onDismiss }: Props) {
   const rest = items.length - preview.length;
 
   return (
-    <div className="banner banner-warn">
-      <div className="issue-head">
-        <span>
+    <div className="clip-chamfer-sm border border-[var(--accent-tertiary)] bg-[var(--warn-soft)] px-4 py-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-2 font-bold text-[var(--text-primary)]">
+          <AlertCircle className="h-4 w-4 text-[var(--accent-tertiary)]" />
           {title}（{items.length} 项）
         </span>
-        <div className="row-actions">
+        <div className="flex items-center gap-2">
           {items.length > preview.length && (
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => setExpanded((value) => !value)}
+              className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
             >
-              {expanded ? '收起' : `展开全部（${items.length}）`}
+              {expanded ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  收起
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  展开全部（{items.length}）
+                </>
+              )}
             </button>
           )}
           {onDismiss && (
-            <button type="button" className="btn btn-tiny" onClick={onDismiss}>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
               知道了
             </button>
           )}
         </div>
       </div>
-      {expanded ? (
-        <ul className="issue-list">
-          {items.map((item, index) => (
-            <li key={`${index}-${item.slice(0, 12)}`}>{item}</li>
-          ))}
-        </ul>
-      ) : (
-        <ul className="issue-list">
-          {preview.map((item, index) => (
-            <li key={`${index}-${item.slice(0, 12)}`}>{item}</li>
-          ))}
-          {rest > 0 && <li className="muted">还有 {rest} 项…</li>}
-        </ul>
-      )}
+      <ul className="mt-2 list-disc space-y-1 pl-5 text-[var(--text-muted)]">
+        {(expanded ? items : preview).map((item, index) => (
+          <li key={`${index}-${item.slice(0, 12)}`}>{item}</li>
+        ))}
+        {!expanded && rest > 0 && <li className="opacity-75">还有 {rest} 项…</li>}
+      </ul>
     </div>
   );
 }

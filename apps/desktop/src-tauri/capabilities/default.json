@@ -3,5 +3,12 @@
   "identifier": "default",
   "description": "基础能力：核心事件与窗口，以及目录选择对话框（设置页选根目录用）",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
 }

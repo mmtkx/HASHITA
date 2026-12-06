@@ -1,8 +1,9 @@
-import { defineConfig } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [tailwindcss(), react()],
   // Tauri 自己管理控制台输出，Vite 清屏会盖掉 Rust 侧日志。
   clearScreen: false,
   server: {
@@ -11,7 +12,7 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
-    target: 'chrome105',
+    target: 'chrome114',
     sourcemap: false,
   },
 });

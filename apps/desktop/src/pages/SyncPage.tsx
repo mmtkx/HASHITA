@@ -1,10 +1,11 @@
+import { ArrowDownToLine, ArrowUpFromLine, Check, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
 import {
   ApiError,
+  discardSyncEntry,
   formatDuration,
   listConflicts,
-  discardSyncEntry,
   listSyncQueue,
   pushPending,
   resolveConflicts,
@@ -15,9 +16,11 @@ import {
   type SyncQueueItem,
   type SyncStats,
 } from '../api';
-
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
+import ChamferBox from '../components/ui/ChamferBox';
+import ChibiMascot from '../components/ui/ChibiMascot';
+import StatusBadge from '../components/ui/StatusBadge';
 
 const COLLECTION_LABELS: Record<number, string> = {
   1: '想看',
@@ -56,7 +59,6 @@ function displayValue(field: string, raw: string | null): string {
   }
   if (field === 'rating') return `${raw} 分`;
   if (field.startsWith('progress:')) {
-    // 进度冲突值是「看过 / 未看」；兼容历史数据里的秒数。
     if (raw === '看过' || raw === '未看') return raw;
     const seconds = Number(raw);
     return Number.isFinite(seconds) ? formatDuration(seconds) : raw;
@@ -67,7 +69,7 @@ function displayValue(field: string, raw: string | null): string {
 function friendlyError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'sync_not_authorized') {
-      return '尚未授权 Bangumi，请先到「设置 → Bangumi 授权」填写凭据并完成授权。';
+      return '尚未授权 Bangumi，请先到「账号授权」页完成 OAuth 授权。';
     }
     return err.message;
   }
@@ -85,7 +87,6 @@ export default function SyncPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // 与其它页面共用同一个消息窗口，出现 / 消失不挤动下面的统计与列表。
   const message: MessageContent | null = error
     ? { kind: 'error', text: error }
     : notice
@@ -234,37 +235,51 @@ export default function SyncPage() {
 
   if (loading) {
     return (
-      <div className="page">
-        <div className="placeholder">正在读取同步状态…</div>
-      </div>
+      <div className="py-12 text-center text-sm text-[var(--text-muted)]">正在读取同步状态…</div>
     );
   }
 
   return (
-    <div className="page">
-      <header className="page-head">
+    <div className="space-y-4 pb-8">
+      <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1>Bangumi 同步</h1>
-          <p className="muted">本地变更先入队，手动触发后按限速推送；云端拉取在启动时自动执行。</p>
+          <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
+            <span className="h-2 w-2 bg-[var(--accent-primary)]" />
+            SYNC ENGINE // BI-DIRECTIONAL
+          </div>
+          <h1 className="font-display mt-0.5 text-2xl font-black tracking-wide text-[var(--text-primary)]">
+            Bangumi 同步
+          </h1>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            本地变更先入队，手动触发后按限速推送；云端拉取在启动时自动执行。
+          </p>
         </div>
-        <div className="page-actions">
-          <button type="button" className="btn" onClick={() => void refresh()}>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
             刷新
           </button>
           <button
             type="button"
-            className="btn"
             onClick={() => void handlePull()}
             disabled={busy !== null}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
           >
+            <ArrowDownToLine className="h-3.5 w-3.5" />
             {busy === 'pull' ? '拉取中…' : '拉取云端'}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
             onClick={() => void handlePush()}
             disabled={busy !== null || (stats?.pending ?? 0) === 0}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
           >
+            <ArrowUpFromLine className="h-3.5 w-3.5" />
             {busy === 'push' ? '推送中…' : `推送待发${stats ? `（${stats.pending}）` : ''}`}
           </button>
         </div>
@@ -273,108 +288,133 @@ export default function SyncPage() {
       <MessageBar message={message} onDismiss={dismissMessage} />
 
       {stats && !stats.authorized && (
-        <div className="banner banner-warn">
-          尚未授权 Bangumi。请到「设置 → Bangumi 授权」填写 App ID / App Secret
-          并点击授权；在此之前「拉取/推送」会提示未授权。
+        <div className="clip-chamfer-sm border border-[var(--accent-tertiary)] bg-[var(--warn-soft)] px-4 py-3 text-xs font-bold text-[var(--text-primary)]">
+          尚未授权 Bangumi。请到「账号授权」页完成 OAuth 授权；在此之前「拉取/推送」会提示未授权。
         </div>
       )}
 
       {stats && (
-        <div className="stat-row">
-          <div className="stat">
-            <span className="stat-value">{stats.pending}</span>
-            <span className="stat-label">待发送</span>
-          </div>
-          <div className="stat">
-            <span className="stat-value">{stats.failed}</span>
-            <span className="stat-label">失败待重试</span>
-          </div>
-          <div className="stat">
-            <span className="stat-value">{stats.done}</span>
-            <span className="stat-label">已完成</span>
-          </div>
-          <div className="stat">
-            <span className="stat-value">{stats.unresolvedConflicts}</span>
-            <span className="stat-label">未解决冲突</span>
-          </div>
-          <div className="stat">
-            <span className={stats.authorized ? 'stat-value ok' : 'stat-value warn'}>
-              {stats.authorized ? '已授权' : '未授权'}
-            </span>
-            <span className="stat-label">账号状态</span>
-          </div>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          {[
+            { label: '待发送', value: stats.pending, tone: 'primary' as const },
+            {
+              label: '失败待重试',
+              value: stats.failed,
+              tone: stats.failed > 0 ? ('danger' as const) : ('surface' as const),
+            },
+            { label: '已完成', value: stats.done, tone: 'clash' as const },
+            {
+              label: '未解决冲突',
+              value: stats.unresolvedConflicts,
+              tone: stats.unresolvedConflicts > 0 ? ('warn' as const) : ('surface' as const),
+            },
+            {
+              label: '账号状态',
+              value: stats.authorized ? '已授权' : '未授权',
+              tone: stats.authorized ? ('clash' as const) : ('warn' as const),
+            },
+          ].map((stat) => (
+            <ChamferBox key={stat.label} cut="sm" tone={stat.tone} innerClassName="p-3.5">
+              <div className="font-mono-tech text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
+                {stat.label}
+              </div>
+              <div className="font-display mt-1 text-2xl font-black text-[var(--text-primary)]">
+                {stat.value}
+              </div>
+            </ChamferBox>
+          ))}
         </div>
       )}
 
-      <section className="card">
-        <div className="card-head">
-          <h2>冲突（{conflicts.length}）</h2>
-          <div className="row-actions">
+      {/* 冲突裁决区 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+            冲突裁决（{conflicts.length}）
+          </h2>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => void handleResolve('local')}
               disabled={busy !== null || selected.size === 0}
+              className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-on-primary)] disabled:opacity-40"
             >
+              <Check className="h-3.5 w-3.5" />
               采用本地
             </button>
             <button
               type="button"
-              className="btn btn-tiny"
               onClick={() => void handleResolve('cloud')}
               disabled={busy !== null || selected.size === 0}
+              className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--accent-secondary)] bg-[var(--accent-secondary-soft)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-40"
             >
+              <Check className="h-3.5 w-3.5" />
               采用云端
             </button>
           </div>
         </div>
+
         {conflicts.length === 0 ? (
-          <div className="placeholder small">
+          <div className="py-4 text-center text-xs text-[var(--text-muted)]">
             暂无未解决冲突。拉取云端后，两侧不一致的字段会出现在这里。
           </div>
         ) : (
-          <div className="table-wrap">
-            <table className="table">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr>
-                  <th className="col-check">
+                <tr className="border-b border-[var(--border-subtle)] text-[11px] font-bold text-[var(--text-muted)] uppercase">
+                  <th className="w-10 px-3 py-2">
                     <input
                       type="checkbox"
                       checked={selected.size === conflicts.length && conflicts.length > 0}
                       onChange={toggleAll}
                       aria-label="全选冲突"
+                      className="accent-[var(--accent-primary)]"
                     />
                   </th>
-                  <th>条目</th>
-                  <th className="col-field">字段</th>
-                  <th>本地</th>
-                  <th>云端</th>
+                  <th className="px-3 py-2">条目</th>
+                  <th className="px-3 py-2">字段</th>
+                  <th className="px-3 py-2">本地</th>
+                  <th className="px-3 py-2">云端</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {conflicts.map((row) => (
-                  <tr key={row.id}>
-                    <td className="col-check">
+                  <tr key={row.id} className="hover:bg-[var(--bg-hover)]">
+                    <td className="px-3 py-2.5">
                       <input
                         type="checkbox"
                         checked={selected.has(row.id)}
                         onChange={() => toggleOne(row.id)}
                         aria-label={`选择冲突 ${row.id}`}
+                        className="accent-[var(--accent-primary)]"
                       />
                     </td>
-                    <td className="cell-title">{row.itemTitle ?? row.itemId ?? '—'}</td>
-                    <td className="muted">{fieldLabel(row.field)}</td>
-                    <td>
-                      <span className="diff diff-local">
-                        {displayValue(row.field, row.localValue)}
-                      </span>
-                      {row.localTs && <span className="diff-ts">{row.localTs}</span>}
+                    <td className="px-3 py-2.5 font-bold text-[var(--text-primary)]">
+                      {row.itemTitle ?? row.itemId ?? '—'}
                     </td>
-                    <td>
-                      <span className="diff diff-cloud">
+                    <td className="px-3 py-2.5 text-[var(--text-muted)]">
+                      {fieldLabel(row.field)}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusBadge tone="primary">
+                        {displayValue(row.field, row.localValue)}
+                      </StatusBadge>
+                      {row.localTs && (
+                        <div className="font-mono-tech mt-1 text-[10px] text-[var(--text-muted)]">
+                          {row.localTs}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusBadge tone="clash">
                         {displayValue(row.field, row.cloudValue)}
-                      </span>
-                      {row.cloudTs && <span className="diff-ts">{row.cloudTs}</span>}
+                      </StatusBadge>
+                      {row.cloudTs && (
+                        <div className="font-mono-tech mt-1 text-[10px] text-[var(--text-muted)]">
+                          {row.cloudTs}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -382,45 +422,71 @@ export default function SyncPage() {
             </table>
           </div>
         )}
-      </section>
+      </ChamferBox>
 
-      <section className="card">
-        <h2>推送队列（{queue.length}）</h2>
+      {/* 推送队列 */}
+      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+          推送队列（{queue.length}）
+        </h2>
+
         {queue.length === 0 ? (
-          <div className="placeholder small">
-            队列为空。修改已绑定条目的收藏、评分或进度后会出现在这里。
-          </div>
+          <ChibiMascot
+            mood="sync"
+            codeTag="SYNC QUEUE // IDLE"
+            title="推送队列为空"
+            description="修改已绑定条目的收藏状态、评分或单集观看进度后，待推送任务会自动在此排队。"
+          />
         ) : (
-          <div className="table-wrap">
-            <table className="table">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr>
-                  <th>条目</th>
-                  <th className="col-op">操作</th>
-                  <th className="col-status">状态</th>
-                  <th className="col-attempts">尝试</th>
-                  <th className="col-retry">下次重试</th>
-                  <th className="col-time">入队时间</th>
-                  <th className="col-queue-actions">操作</th>
+                <tr className="border-b border-[var(--border-subtle)] text-[11px] font-bold text-[var(--text-muted)] uppercase">
+                  <th className="px-3 py-2">条目</th>
+                  <th className="px-3 py-2">操作</th>
+                  <th className="px-3 py-2">状态</th>
+                  <th className="px-3 py-2">尝试</th>
+                  <th className="px-3 py-2">下次重试</th>
+                  <th className="px-3 py-2">入队时间</th>
+                  <th className="px-3 py-2 text-right">操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {queue.map((row) => (
-                  <tr key={row.id}>
-                    <td className="cell-title">{row.itemTitle ?? row.itemId ?? '—'}</td>
-                    <td className="muted">{OP_LABELS[row.op] ?? row.op}</td>
-                    <td>
-                      <span className={`badge badge-sync-${row.status}`}>
-                        {STATUS_LABELS[row.status] ?? row.status}
-                      </span>
+                  <tr key={row.id} className="hover:bg-[var(--bg-hover)]">
+                    <td className="px-3 py-2.5 font-bold text-[var(--text-primary)]">
+                      {row.itemTitle ?? row.itemId ?? '—'}
                     </td>
-                    <td className="muted">{row.attempts}</td>
-                    <td className="muted">{row.nextRetryAt ?? '—'}</td>
-                    <td className="muted">{row.createdAt}</td>
-                    <td>
+                    <td className="px-3 py-2.5 text-[var(--text-muted)]">
+                      {OP_LABELS[row.op] ?? row.op}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusBadge
+                        tone={
+                          row.status === 'done'
+                            ? 'ok'
+                            : row.status === 'failed'
+                              ? 'danger'
+                              : row.status === 'sending'
+                                ? 'clash'
+                                : 'warn'
+                        }
+                      >
+                        {STATUS_LABELS[row.status] ?? row.status}
+                      </StatusBadge>
+                    </td>
+                    <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
+                      {row.attempts}
+                    </td>
+                    <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
+                      {row.nextRetryAt ?? '—'}
+                    </td>
+                    <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
+                      {row.createdAt}
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
                       <button
                         type="button"
-                        className="btn btn-tiny"
                         onClick={() => void handleDiscard(row.id)}
                         disabled={discarding !== null || row.status === 'sending'}
                         title={
@@ -428,7 +494,9 @@ export default function SyncPage() {
                             ? '正在发送中，稍后再试'
                             : '只删除本地队列记录，不影响云端数据'
                         }
+                        className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1 font-bold text-[var(--text-muted)] hover:border-[var(--danger)] hover:text-[var(--danger-fg)] disabled:opacity-40"
                       >
+                        <Trash2 className="h-3 w-3" />
                         {discarding === row.id ? '删除中…' : '删除'}
                       </button>
                     </td>
@@ -438,7 +506,7 @@ export default function SyncPage() {
             </table>
           </div>
         )}
-      </section>
+      </ChamferBox>
     </div>
   );
 }
