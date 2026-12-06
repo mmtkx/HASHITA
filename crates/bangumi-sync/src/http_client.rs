@@ -844,10 +844,10 @@ mod tests {
 
     #[test]
     fn parses_account_profile_with_avatar_fallback() {
-        let raw = r#"{"id":123456,"username":"lagm_user","nickname":"测试用户","avatar":{"large":"https://lain.bgm.tv/pic/user/l/1.jpg","medium":"","small":""}}"#;
+        let raw = r#"{"id":123456,"username":"hashita_user","nickname":"测试用户","avatar":{"large":"https://lain.bgm.tv/pic/user/l/1.jpg","medium":"","small":""}}"#;
         let account = parse_account(raw).expect("parse");
         assert_eq!(account.id, 123456);
-        assert_eq!(account.username, "lagm_user");
+        assert_eq!(account.username, "hashita_user");
         assert_eq!(account.nickname, "测试用户");
         assert_eq!(
             account.avatar_url.as_deref(),

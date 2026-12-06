@@ -1,4 +1,4 @@
-# LAGM
+# HASHITA
 
 本地动画 / 游戏库管理客户端（Windows 桌面，Tauri v2 + React + Rust）。
 
@@ -20,7 +20,7 @@
 
 ## 安装
 
-到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `LAGM_x.y.z_x64-setup.exe`，双击安装即可。
+到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
 
@@ -68,7 +68,7 @@ $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=cargo --remap-path-prefix
 pnpm tauri build
 ```
 
-产物：`target/release/bundle/nsis/LAGM_x.y.z_x64-setup.exe`。
+产物：`target/release/bundle/nsis/HASHITA_x.y.z_x64-setup.exe`。
 
 构建完清掉 `RUSTFLAGS`（`Remove-Item Env:RUSTFLAGS`）：它参与编译指纹，留着会让后续 `cargo` 全量重建。
 
@@ -76,8 +76,8 @@ pnpm tauri build
 
 | 内容 | 路径 |
 |---|---|
-| 条目库、设置 | `%APPDATA%\com.lagm.desktop\library.db` |
-| 日志 | `%LOCALAPPDATA%\LAGM\logs`（滚动保存） |
+| 条目库、设置 | `%APPDATA%\com.hashita.desktop\library.db` |
+| 日志 | `%LOCALAPPDATA%\HASHITA\logs`（滚动保存） |
 | 封面缓存 | 设置页可配置，默认在用户缓存目录 |
 | Bangumi token | Windows 凭据管理器（不落明文文件） |
 
@@ -103,7 +103,7 @@ pnpm tauri build
 1. **保留许可与版权声明**——这是 MIT 唯一的硬性要求：再分发源码或二进制时，须附带 [LICENSE](LICENSE) 与原版权声明。
 2. **换掉内置的 Bangumi 应用凭据**——`crates/app-services/src/builtin.rs` 里是本项目自己的 OAuth 应用。照原样分发会让所有使用者共用同一份配额，一方被限流会牵连所有人；请在 Bangumi 开发者页面注册自己的应用后替换（回调地址见「开始开发」）。
 3. **衍生数据库仍需 ODbL**——若修改或再分发 `crates/bangumi-sync/data/titles.tsv`，衍生数据同样要以 ODbL v1.0 提供，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-4. **不要借名义背书**——MIT 不授予商标权。修改版请改名或注明「基于 LAGM 修改」，避免让人误以为是原作者发布的官方版本。
+4. **不要借名义背书**——MIT 不授予商标权。修改版请改名或注明「基于 HASHITA 修改」，避免让人误以为是原作者发布的官方版本。
 5. **标明本项目的仓库地址**
 
 只是自己改着用的话，除第 2 条外都不必操心。

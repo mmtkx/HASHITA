@@ -134,7 +134,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('lagm.autoNext') === '1');
+  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('hashita.autoNext') === '1');
   const [activeEpisode, setActiveEpisode] = useState<number | null>(null);
   const [cover, setCover] = useState<string | null>(null);
 
@@ -154,7 +154,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   }, [id, detail?.item.bangumiSubjectId]);
 
   useEffect(() => {
-    localStorage.setItem('lagm.autoNext', autoNext ? '1' : '0');
+    localStorage.setItem('hashita.autoNext', autoNext ? '1' : '0');
   }, [autoNext]);
 
   const [editing, setEditing] = useState<{ episode: number; value: string } | null>(null);

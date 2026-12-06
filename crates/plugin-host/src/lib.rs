@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     fn ensure_root_creates_directory() {
-        let root = std::env::temp_dir().join(format!("lagm-host-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hashita-host-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let host = PluginHost::new(&root);
         host.ensure_root().expect("create");

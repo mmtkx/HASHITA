@@ -575,7 +575,7 @@ mod tests {
     }
 
     fn temp_media(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("lagm-{}-{}", name, std::process::id()));
+        let path = std::env::temp_dir().join(format!("hashita-{}-{}", name, std::process::id()));
         std::fs::write(&path, b"x").expect("media");
         path
     }

@@ -85,8 +85,8 @@ impl KeyringTokenStore {
         }
     }
 
-    pub fn lagm() -> Self {
-        Self::new("LAGM", "bangumi-oauth")
+    pub fn hashita() -> Self {
+        Self::new("HASHITA", "bangumi-oauth")
     }
 
     fn entry(&self) -> SyncResult<keyring::Entry> {

@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn rejects_missing_player_executable() {
         let adapter = ExternalPlayerAdapter::new("D:/nope/player.exe");
-        let media = std::env::temp_dir().join(format!("lagm-media-{}.mkv", std::process::id()));
+        let media = std::env::temp_dir().join(format!("hashita-media-{}.mkv", std::process::id()));
         std::fs::write(&media, b"x").expect("media");
         let err = adapter.play(&media, 0).expect_err("应当拒绝");
         assert_eq!(err.code(), "player_invalid");
@@ -248,7 +248,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn play_spawns_process_and_emits_playing_state() {
-        let media = std::env::temp_dir().join(format!("lagm-play-{}.mkv", std::process::id()));
+        let media = std::env::temp_dir().join(format!("hashita-play-{}.mkv", std::process::id()));
         std::fs::write(&media, b"x").expect("media");
         // 用 where.exe 充当播放器：接受任意参数后立即退出，不留后台进程。
         let adapter = ExternalPlayerAdapter::new("C:\\Windows\\System32\\where.exe");

@@ -62,7 +62,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("lagm-paths-{}-{}", name, uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("hashita-paths-{}-{}", name, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -106,7 +106,8 @@ mod tests {
 
     #[test]
     fn missing_root_reports_path_unavailable() {
-        let missing = std::env::temp_dir().join(format!("lagm-missing-{}", uuid::Uuid::new_v4()));
+        let missing =
+            std::env::temp_dir().join(format!("hashita-missing-{}", uuid::Uuid::new_v4()));
         let err = ensure_directory(&missing).expect_err("应当失败");
         assert!(matches!(err, CoreError::NotADirectory(_)));
     }

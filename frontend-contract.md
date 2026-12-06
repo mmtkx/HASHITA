@@ -1,4 +1,4 @@
-# LAGM 前端接口与通信契约
+# HASHITA 前端接口与通信契约
 
 > 用途：给**接手重构前端的助手**看的唯一契约。后端（Rust）不改的前提下，前端可以整体重写；
 > 但下面列出的命令名、参数名、返回结构、事件主题、错误码、领域语义都不能变。
@@ -72,7 +72,7 @@ class ApiError extends Error { readonly code: string }
 
 ### 2.2 事件（后端 → 前端）
 
-- **单通道**：`lagm://event`（常量 `EVENT_CHANNEL`）。
+- **单通道**：`hashita://event`（常量 `EVENT_CHANNEL`）。
 - **信封结构**：
 
 ```ts
@@ -331,7 +331,7 @@ type View =
 
 - `library:item:*` / `scanner:job:finished` → 刷新条目列表。
 - `bangumi:auth:changed` → 重取账号。
-- `player:session:finished` + `localStorage['lagm.autoNext'] === '1'` → `play_next_episode`。
+- `player:session:finished` + `localStorage['hashita.autoNext'] === '1'` → `play_next_episode`。
   **必须放在 App 层**：切到别的页面也要继续连播。
 
 ### 8.3 提示与消息窗口

@@ -109,7 +109,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   const [batchBusy, setBatchBusy] = useState<'refresh' | 'trash' | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [viewMode, setViewMode] = useState<'table' | 'grid'>(() =>
-    localStorage.getItem('lagm.viewMode') === 'table' ? 'table' : 'grid',
+    localStorage.getItem('hashita.viewMode') === 'table' ? 'table' : 'grid',
   );
   const [covers, setCovers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -167,7 +167,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   }, [version]);
 
   useEffect(() => {
-    localStorage.setItem('lagm.viewMode', viewMode);
+    localStorage.setItem('hashita.viewMode', viewMode);
   }, [viewMode]);
 
   useEffect(() => {

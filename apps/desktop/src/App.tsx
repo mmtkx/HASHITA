@@ -197,7 +197,7 @@ export default function App() {
       }
       // 连播放在 App 层：切换页面也继续播放下一集。
       if (envelope.topic === 'player:session:finished') {
-        if (localStorage.getItem('lagm.autoNext') !== '1') return;
+        if (localStorage.getItem('hashita.autoNext') !== '1') return;
         const itemId = String(envelope.payload['itemId'] ?? '');
         const episode = Number(envelope.payload['episode']);
         if (itemId === '' || !Number.isFinite(episode)) return;

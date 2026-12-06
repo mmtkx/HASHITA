@@ -146,7 +146,7 @@ export default function CategoriesPage({ onOpen }: Props) {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(() => {
-    const saved = Number(localStorage.getItem('lagm.catDrawerWidth'));
+    const saved = Number(localStorage.getItem('hashita.catDrawerWidth'));
     return Number.isFinite(saved) && saved >= 240 ? saved : 320;
   });
   const [drawerKind, setDrawerKind] = useState<KindFilter>('all');
@@ -748,7 +748,7 @@ export default function CategoriesPage({ onOpen }: Props) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setDrawerWidth((value) => {
-        localStorage.setItem('lagm.catDrawerWidth', String(value));
+        localStorage.setItem('hashita.catDrawerWidth', String(value));
         return value;
       });
     };

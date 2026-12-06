@@ -47,10 +47,10 @@ impl State {
     fn rotate(&mut self) {
         let _ = self.file.flush();
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let mut archive = self.dir.join(format!("lagm-{stamp}.log"));
+        let mut archive = self.dir.join(format!("hashita-{stamp}.log"));
         let mut index = 1;
         while archive.exists() {
-            archive = self.dir.join(format!("lagm-{stamp}-{index}.log"));
+            archive = self.dir.join(format!("hashita-{stamp}-{index}.log"));
             index += 1;
         }
         // 归档失败也要继续用新文件写，否则日志会一直涨下去。
@@ -81,7 +81,7 @@ fn prune(dir: &Path) {
                 return None;
             }
             let name = path.file_name()?.to_string_lossy().to_string();
-            if name == LOG_FILE_NAME || !name.starts_with("lagm-") || !name.ends_with(".log") {
+            if name == LOG_FILE_NAME || !name.starts_with("hashita-") || !name.ends_with(".log") {
                 return None;
             }
             let modified = entry.metadata().ok()?.modified().ok()?;
@@ -157,7 +157,7 @@ impl<'a> MakeWriter<'a> for RollingWriter {
 /// 初始化日志。返回是否成功落盘到文件（失败时仅控制台，不影响启动）。
 pub fn init(log_dir: &Path) -> bool {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,lagm_desktop=debug,app_services=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,hashita_desktop=debug,app_services=debug"));
 
     let file_layer = match RollingWriter::new(log_dir) {
         Ok(writer) => Some(
@@ -198,7 +198,8 @@ mod tests {
     use std::io::Write;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lagm-logging-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hashita-logging-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
         dir

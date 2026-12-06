@@ -47,8 +47,7 @@ use crate::dto::{
 };
 use crate::error::{ApiResult, AppError};
 use crate::settings::{
-    default_metadata_dir, AppSettings, BangumiConfigInput, SettingsInput, SettingsService,
-    DEFAULT_BANGUMI_REDIRECT_URI,
+    AppSettings, BangumiConfigInput, SettingsInput, SettingsService, DEFAULT_BANGUMI_REDIRECT_URI,
 };
 
 /// 组合根：按 plan.md 3.1 装配各模块，并作为唯一对外入口。
@@ -79,6 +78,10 @@ pub struct Services {
     plugins: Arc<SqlitePluginRegistryRepository>,
     /// 默认插件目录（设置未自定义时使用）。
     default_plugins_dir: PathBuf,
+    /// 数据根目录：数据库、插件、分类封面的父目录。
+    data_root: PathBuf,
+    /// 缓存根目录：日志与元数据缓存；便携模式下与 `data_root` 相同。
+    cache_root: PathBuf,
     /// 能力插件的 WASM 沙箱运行时（引擎复用，模块每次调用按需编译）。
     plugin_runtime: CapabilityRuntime,
     anime: AnimeScanner,
@@ -151,8 +154,22 @@ impl SyncConfigProvider for SettingsSyncConfig {
 
 impl Services {
     /// 生产构造：token 存 Windows 凭据管理器，API 走真实网络客户端。
+    ///
+    /// 缓存目录取历史默认值；应用启动请用 [`Services::new_with_cache_root`]，
+    /// 由 `app_dirs` 决定数据与缓存的真实位置。
     pub fn new(db_path: &Path) -> ApiResult<Self> {
-        Self::build(db_path, Arc::new(KeyringTokenStore::lagm()), None)
+        Self::build(db_path, Arc::new(KeyringTokenStore::hashita()), None)
+    }
+
+    /// 指定缓存根目录的生产构造（便携模式与回退模式都走这里）。
+    pub fn new_with_cache_root(db_path: &Path, cache_root: &Path) -> ApiResult<Self> {
+        Self::build_full(
+            db_path,
+            cache_root,
+            Arc::new(KeyringTokenStore::hashita()),
+            None,
+            Arc::new(SystemRemover),
+        )
     }
 
     /// 测试用：注入自定义客户端与内存 token 存储。
@@ -165,7 +182,13 @@ impl Services {
         token_store: Arc<dyn TokenStore>,
         injected: Option<Arc<dyn BangumiClient>>,
     ) -> ApiResult<Self> {
-        Self::build_with_remover(db_path, token_store, injected, Arc::new(SystemRemover))
+        Self::build_full(
+            db_path,
+            &crate::app_dirs::legacy_cache_root(),
+            token_store,
+            injected,
+            Arc::new(SystemRemover),
+        )
     }
 
     /// 测试专用：替换目录删除后端，避免 `cargo test` 往系统回收站写临时目录。
@@ -176,6 +199,26 @@ impl Services {
         injected: Option<Arc<dyn BangumiClient>>,
         remover: Arc<dyn FolderRemover>,
     ) -> ApiResult<Self> {
+        Self::build_full(
+            db_path,
+            &crate::app_dirs::legacy_cache_root(),
+            token_store,
+            injected,
+            remover,
+        )
+    }
+
+    fn build_full(
+        db_path: &Path,
+        cache_root: &Path,
+        token_store: Arc<dyn TokenStore>,
+        injected: Option<Arc<dyn BangumiClient>>,
+        remover: Arc<dyn FolderRemover>,
+    ) -> ApiResult<Self> {
+        let data_root = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let db = Arc::new(Db::open(db_path)?);
         db.migrate()?;
 
@@ -188,7 +231,7 @@ impl Services {
         let bindings: Arc<dyn GameBindingRepository> =
             Arc::new(SqliteGameBindingRepository::new(Arc::clone(&db)));
         let store = Arc::new(SqliteSettingsStore::new(Arc::clone(&db)));
-        let settings = SettingsService::new(store);
+        let settings = SettingsService::new(store, cache_root.join("metadata"));
         // 内置应用构建下清掉旧版本残留的用户凭据（不会有任何界面入口再改它）。
         match settings.purge_saved_bangumi_credentials() {
             Ok(true) => tracing::info!("已清理旧版本保存的 Bangumi 应用凭据（当前使用内置应用）"),
@@ -221,10 +264,7 @@ impl Services {
         let player = Player::new(placeholder, progress.clone(), bus.clone());
 
         let plugins = Arc::new(SqlitePluginRegistryRepository::new(Arc::clone(&db)));
-        let default_plugins_dir = db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("plugins");
+        let default_plugins_dir = data_root.join("plugins");
         if let Err(err) = std::fs::create_dir_all(&default_plugins_dir) {
             tracing::warn!(error = %err, root = %default_plugins_dir.display(), "创建插件目录失败");
         }
@@ -244,6 +284,8 @@ impl Services {
             settings,
             plugins,
             default_plugins_dir,
+            data_root,
+            cache_root: cache_root.to_path_buf(),
             plugin_runtime: CapabilityRuntime::new()?,
             anime: AnimeScanner::new()?,
             game: GameScanner::new()?,
@@ -574,7 +616,7 @@ impl Services {
         if let Some(dir) = data_dir {
             rows.push(("data", "数据目录（数据库）", "app", dir));
         }
-        rows.push(("logs", "日志目录", "app", crate::logs::default_log_dir()));
+        rows.push(("logs", "日志目录", "app", self.cache_root.join("logs")));
         rows.push((
             "metadata",
             "元数据缓存",
@@ -582,7 +624,7 @@ impl Services {
             settings.metadata_cache_dir.clone(),
         ));
         rows.push(("plugins", "插件目录", "app", plugins_dir));
-        rows.push(("covers", "分类封面", "app", Self::category_cover_dir()));
+        rows.push(("covers", "分类封面", "app", self.category_cover_dir()));
         if let Some(root) = settings.anime_root.clone() {
             rows.push(("anime", "动画根目录", "resource", root));
         }
@@ -806,14 +848,9 @@ impl Services {
         Ok(categories)
     }
 
-    /// 分类封面副本目录：与数据库同级的应用数据目录。
-    fn category_cover_dir() -> PathBuf {
-        match std::env::var_os("APPDATA") {
-            Some(base) => PathBuf::from(base)
-                .join("com.lagm.desktop")
-                .join("category-covers"),
-            None => std::env::temp_dir().join("lagm").join("category-covers"),
-        }
+    /// 分类封面副本目录：跟着数据根目录走（便携模式下在 `<exe>\data\category-covers`）。
+    fn category_cover_dir(&self) -> PathBuf {
+        self.data_root.join("category-covers")
     }
 
     /// 切换封面来源。`title` / `carousel` 不需要图片，直接清掉自定义副本。
@@ -857,7 +894,7 @@ impl Services {
         }
 
         let previous = self.repo.category_by_id(id)?;
-        let dir = Self::category_cover_dir();
+        let dir = self.category_cover_dir();
         std::fs::create_dir_all(&dir).map_err(|err| {
             AppError::Core(CoreError::Io {
                 path: dir.clone(),
@@ -1778,7 +1815,7 @@ impl Services {
 
     /// 打开日志目录（不存在时先创建），便于用户取日志排查。
     pub fn open_log_dir(&self) -> ApiResult<()> {
-        let dir = crate::logs::default_log_dir();
+        let dir = self.log_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|err| AppError::Internal(format!("创建日志目录失败：{err}")))?;
         std::process::Command::new("explorer")
@@ -1788,6 +1825,11 @@ impl Services {
         Ok(())
     }
 
+    /// 实际日志目录：跟随缓存根目录（便携模式下是 `<exe>\data\logs`）。
+    pub fn log_dir(&self) -> PathBuf {
+        self.cache_root.join("logs")
+    }
+
     // ---- 拖入导入（M5 迭代） ----
 
     /// 把拖进窗口的目录 / zip 识别成动画或游戏，剪切到对应根目录后重新扫描。
@@ -1795,7 +1837,7 @@ impl Services {
     /// 单项失败不影响其它项；导入成功后立刻 scan，条目会随扫描事件出现在列表里。
     pub fn import_drop(&self, paths: &[String]) -> ApiResult<ImportReportDto> {
         let settings = self.settings.load()?;
-        let staging = std::env::temp_dir().join("lagm-import");
+        let staging = std::env::temp_dir().join("hashita-import");
         std::fs::create_dir_all(&staging)
             .map_err(|err| AppError::Internal(format!("创建暂存目录失败：{err}")))?;
 
@@ -3135,7 +3177,11 @@ impl Services {
                 .game_root
                 .map(|path| path.to_string_lossy().to_string()),
             metadata_cache_dir: settings.metadata_cache_dir.to_string_lossy().to_string(),
-            default_metadata_cache_dir: default_metadata_dir().to_string_lossy().to_string(),
+            default_metadata_cache_dir: self
+                .cache_root
+                .join("metadata")
+                .to_string_lossy()
+                .to_string(),
             metadata_cache_dir_is_default: settings.metadata_cache_dir_is_default,
             player_path: settings
                 .player_path
@@ -3400,7 +3446,7 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "lagm-services-{}-{}",
+            "hashita-services-{}-{}",
             name,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3498,6 +3544,42 @@ mod tests {
         );
 
         fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn data_dirs_follow_the_data_root() {
+        let base = temp_root("data-layout");
+        let cache = temp_root("data-layout-cache");
+        let services =
+            Services::new_with_cache_root(&base.join("library.db"), &cache).expect("services");
+
+        let folders = services.app_folders().expect("folders");
+        let path_of = |key: &str| {
+            PathBuf::from(
+                &folders
+                    .iter()
+                    .find(|row| row.key == key)
+                    .unwrap_or_else(|| panic!("缺少目录 {key}"))
+                    .path,
+            )
+        };
+        // 数据：库、插件、封面都跟 db 父目录走。
+        assert_eq!(path_of("plugins"), base.join("plugins"));
+        assert_eq!(path_of("covers"), base.join("category-covers"));
+        // 缓存：日志与默认元数据目录跟 cache_root 走。
+        assert_eq!(path_of("logs"), cache.join("logs"));
+        assert_eq!(
+            PathBuf::from(
+                services
+                    .get_settings()
+                    .expect("settings")
+                    .default_metadata_cache_dir
+            ),
+            cache.join("metadata")
+        );
+
+        fs::remove_dir_all(base).ok();
+        fs::remove_dir_all(cache).ok();
     }
 
     #[test]
@@ -4656,17 +4738,17 @@ mod tests {
             .plugin_install(example.to_str().expect("path"))
             .expect("install");
         services
-            .plugin_set_enabled("com.lagm.demo-scanner", true)
+            .plugin_set_enabled("com.hashita.demo-scanner", true)
             .expect("enable");
 
         let result = services
             .plugin_invoke(
-                "com.lagm.demo-scanner",
+                "com.hashita.demo-scanner",
                 serde_json::json!({ "file": "[Group] 夏日重现 - 12 [1080p].mkv" }),
             )
             .expect("invoke");
 
-        assert_eq!(result.id, "com.lagm.demo-scanner");
+        assert_eq!(result.id, "com.hashita.demo-scanner");
         assert_eq!(result.output["episode"], 12);
         assert_eq!(result.output["season"], 1);
         assert_eq!(result.output["title"], "夏日重现");
@@ -4735,7 +4817,7 @@ mod tests {
         std::fs::create_dir_all(&root).expect("root");
         let module = r#"
 (module
-  (import "lagm" "read_items" (func $read_items (result i64)))
+  (import "hashita" "read_items" (func $read_items (result i64)))
   (memory (export "memory") 2)
   (global $next (mut i32) (i32.const 1024))
   (func (export "alloc") (param $len i32) (result i32)

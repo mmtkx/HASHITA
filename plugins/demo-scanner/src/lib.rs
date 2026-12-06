@@ -1,7 +1,7 @@
 //! 示例能力插件：从动画文件名解析标题、季、集号。
 //!
 //! 这是给插件作者的最小可运行样例，刻意不依赖任何 crate：
-//! - 只使用 `lagm` 模块的 `log` 导入（无需任何权限）；
+//! - 只使用 `hashita` 模块的 `log` 导入（无需任何权限）；
 //! - 输入输出都是 JSON 文本，通过线性内存传递，避免绑定生成器。
 //!
 //! 构建：
@@ -14,7 +14,7 @@
 use std::slice;
 
 // 宿主提供的日志导入（level：0 debug、1 info、2 warn、3 error）。
-#[link(wasm_import_module = "lagm")]
+#[link(wasm_import_module = "hashita")]
 extern "C" {
     fn log(level: i32, ptr: *const u8, len: usize);
 }

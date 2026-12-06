@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::error::{ApiResult, AppError};
 
 /// ADR-009 中的 `<AppName>`。
-pub const APP_NAME: &str = "LAGM";
+pub const APP_NAME: &str = "HASHITA";
 
 /// 播放器参数模板默认值：只传文件，不断点续播。
 pub const DEFAULT_PLAYER_ARGS: &str = "\"{file}\"";
@@ -19,7 +19,7 @@ pub const POTPLAYER_ARGS: &str = "/new \"{file}\" /seek={seconds}";
 /// 早期版本给出的错误顺序，读取配置时自动纠正，避免用户还要手动重选预设。
 const LEGACY_POTPLAYER_ARGS: &str = "\"{file}\" /seek={seconds} /new";
 
-/// 元数据缓存默认目录：`%LOCALAPPDATA%\LAGM\metadata`（ADR-009）。
+/// 元数据缓存默认目录：`%LOCALAPPDATA%\HASHITA\metadata`（ADR-009）。
 pub fn default_metadata_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
         Some(base) => PathBuf::from(base).join(APP_NAME).join("metadata"),
@@ -117,11 +117,18 @@ pub struct BangumiConfig {
 #[derive(Clone)]
 pub struct SettingsService {
     store: Arc<dyn SettingsStore>,
+    /// 设置里没自定义缓存目录时使用的默认值（随数据布局变化）。
+    default_metadata_dir: PathBuf,
 }
 
 impl SettingsService {
-    pub fn new(store: Arc<dyn SettingsStore>) -> Self {
-        Self { store }
+    /// `default_metadata_dir` 由调用方注入：便携模式下是 `<exe>\data\metadata`，
+    /// 回退模式下是 `%LOCALAPPDATA%\HASHITA\metadata`。设置里自定义过的路径优先。
+    pub fn new(store: Arc<dyn SettingsStore>, default_metadata_dir: PathBuf) -> Self {
+        Self {
+            store,
+            default_metadata_dir,
+        }
     }
 
     pub fn load(&self) -> ApiResult<AppSettings> {
@@ -132,7 +139,7 @@ impl SettingsService {
         let is_default = stored_cache.is_none();
         let metadata_cache_dir = stored_cache
             .map(PathBuf::from)
-            .unwrap_or_else(default_metadata_dir);
+            .unwrap_or_else(|| self.default_metadata_dir.clone());
 
         let player_path = non_empty(self.store.get(keys::PLAYER_PATH)?).map(PathBuf::from);
         let player_args = normalize_player_args(
@@ -487,9 +494,10 @@ mod tests {
         let db = Db::open_in_memory().expect("db");
         db.migrate().expect("migrate");
         let store = Arc::new(SqliteSettingsStore::new(Arc::new(db)));
-        let base = std::env::temp_dir().join(format!("lagm-settings-{}", uuid_like()));
+        let base = std::env::temp_dir().join(format!("hashita-settings-{}", uuid_like()));
         fs::create_dir_all(&base).expect("base");
-        (SettingsService::new(store), base)
+        let service = SettingsService::new(store, base.join("metadata"));
+        (service, base)
     }
 
     fn uuid_like() -> String {
@@ -504,14 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_adr009_cache_dir() {
+    fn defaults_to_the_injected_cache_dir() {
         let (service, base) = service();
         let settings = service.load().expect("load");
         assert!(settings.metadata_cache_dir_is_default);
-        assert!(
-            settings.metadata_cache_dir.ends_with("LAGM/metadata")
-                || settings.metadata_cache_dir.ends_with("LAGM\\metadata")
-        );
+        // 默认缓存目录由调用方注入（便携模式在 data\metadata，回退模式在 %LOCALAPPDATA%\HASHITA\metadata）。
+        assert_eq!(settings.metadata_cache_dir, base.join("metadata"));
         fs::remove_dir_all(base).ok();
     }
 

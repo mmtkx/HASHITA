@@ -776,7 +776,7 @@ export function bangumiCompleteManual(callback: string): Promise<BangumiStatus> 
 }
 
 /** 主干道事件通道，主题在信封的 topic 字段里。 */
-export const EVENT_CHANNEL = 'lagm://event';
+export const EVENT_CHANNEL = 'hashita://event';
 
 export async function subscribeAppEvents(
   handler: (envelope: AppEventEnvelope) => void,

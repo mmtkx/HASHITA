@@ -33,7 +33,7 @@ fn notify_tray_hint(app: &AppHandle) {
     let result = app
         .notification()
         .builder()
-        .title("LAGM 仍在后台运行")
+        .title("HASHITA 仍在后台运行")
         .body("窗口已隐藏到托盘。左键托盘图标可唤回，右键可退出。")
         .show();
     if let Err(err) = result {
@@ -52,7 +52,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("LAGM · 本地动画 / 游戏库")
+        .tooltip("HASHITA · 本地动画 / 游戏库")
         // 左键直接唤回窗口更符合直觉，右键才出菜单。
         .show_menu_on_left_click(false)
         .menu(&menu)
@@ -89,13 +89,24 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// 当前可执行文件所在目录；解析失败时退回工作目录（只影响便携目录的探测）。
+fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 fn main() {
-    // 日志在拿到 Tauri 路径之前就要可用：目录按 ADR-009 的同级约定自行解析。
-    let log_dir = app_services::logs::default_log_dir();
-    let file_logging = logging::init(&log_dir);
+    // 日志在拿到 Tauri 路径之前就要可用，所以先按 exe 位置解析目录：
+    // release 优先 `<exe>\data`（便携，整目录可搬走），不可写时回退用户目录。
+    let dirs = app_services::app_dirs::AppDirs::resolve(&exe_dir());
+    let file_logging = logging::init(&dirs.logs());
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        log_dir = %log_dir.display(),
+        data_root = %dirs.data_root().display(),
+        cache_root = %dirs.cache_root().display(),
+        log_dir = %dirs.logs().display(),
         file_logging,
         "应用启动"
     );
@@ -113,17 +124,14 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         // 系统选择对话框：设置页的根目录选择走它，才能拿到真实路径。
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|err| std::io::Error::other(format!("无法解析应用数据目录：{err}")))?;
-            std::fs::create_dir_all(&data_dir)?;
+            std::fs::create_dir_all(dirs.data_root())?;
+            std::fs::create_dir_all(dirs.cache_root())?;
 
-            let services = Services::new(&data_dir.join("library.db"))
+            let services = Services::new_with_cache_root(&dirs.db(), dirs.cache_root())
                 .map_err(|err| std::io::Error::other(format!("初始化服务失败：{err}")))?;
-            tracing::info!(db = %data_dir.join("library.db").display(), "数据库就绪");
+            tracing::info!(db = %dirs.db().display(), "数据库就绪");
 
             bridge::spawn_event_bridge(handle, services.bus().clone());
             let services = Arc::new(services);
