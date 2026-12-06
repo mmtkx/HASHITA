@@ -20,7 +20,7 @@
 
 ## 安装
 
-到 [Releases](https://github.com/mmtkx/bangumi_gal/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
+到 [Releases](https://github.com/mmtkx/HASHITA/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
 
