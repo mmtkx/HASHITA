@@ -16,6 +16,9 @@ import {
   type SyncStats,
 } from '../api';
 
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
+
 const COLLECTION_LABELS: Record<number, string> = {
   1: '想看',
   2: '看过',
@@ -81,6 +84,17 @@ export default function SyncPage() {
   const [busy, setBusy] = useState<null | 'pull' | 'push' | 'resolve'>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 与其它页面共用同一个消息窗口，出现 / 消失不挤动下面的统计与列表。
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -256,8 +270,7 @@ export default function SyncPage() {
         </div>
       </header>
 
-      {error && <div className="banner banner-error">{error}</div>}
-      {notice && <div className="banner banner-ok">{notice}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
       {stats && !stats.authorized && (
         <div className="banner banner-warn">

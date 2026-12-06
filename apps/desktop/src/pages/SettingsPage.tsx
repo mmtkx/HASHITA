@@ -1,5 +1,5 @@
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import {
   appFolders,
@@ -37,6 +37,8 @@ import {
   type UpdateProgress,
 } from '../api';
 import ExePicker from '../components/ExePicker';
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
 
 type PickerTarget = 'anime' | 'game' | 'cache' | 'player' | 'plugin' | 'plugins';
 
@@ -128,6 +130,17 @@ export default function SettingsPage({ onSaved }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 与分类页共用同一个消息窗口；出现 / 消失不再挤动设置项。
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
   // 检查更新：结果只用于展示，不涉及下载与安装。
   const [version, setVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateCheck | null>(null);
@@ -561,8 +574,7 @@ export default function SettingsPage({ onSaved }: Props) {
         </div>
       </header>
 
-      {error && <div className="banner banner-error">{error}</div>}
-      {notice && <div className="banner banner-ok">{notice}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
       <div className="settings-body">
         <nav className="settings-nav" aria-label="设置分类">

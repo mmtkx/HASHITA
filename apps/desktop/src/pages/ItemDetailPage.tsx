@@ -36,6 +36,8 @@ import {
 } from '../api';
 import DeleteItemDialog from '../components/DeleteItemDialog';
 import ExePicker from '../components/ExePicker';
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
 import { mountUiPlugins, type MountedPlugin } from '../plugins/host';
 
 const SUBJECT_TYPE_LABEL: Record<number, string> = {
@@ -103,6 +105,17 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   const [savingSubject, setSavingSubject] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 提示统一走页面顶部的消息窗口，出现 / 消失不挤动下面的内容。
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // 连播：详情页记住开关，播完自动接下一集。
@@ -684,8 +697,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         </div>
       </header>
 
-      {error && <div className="banner banner-error">{error}</div>}
-      {notice && <div className="banner banner-ok">{notice}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
       <section className="card">
         <h2>所属分类</h2>

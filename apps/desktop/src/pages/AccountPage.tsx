@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { bangumiAccount, bangumiStatus, type AccountInfo, type BangumiStatus } from '../api';
 import BangumiAuth from '../components/BangumiAuth';
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
 
 interface Props {
   /** 授权或账号变化后通知外层刷新（例如同步页的账号状态）。 */
@@ -13,6 +15,9 @@ export default function AccountPage({ onChanged }: Props) {
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const message: MessageContent | null = error ? { kind: 'error', text: error } : null;
+  const dismissMessage = useCallback(() => setError(null), []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -65,7 +70,7 @@ export default function AccountPage({ onChanged }: Props) {
         </div>
       </header>
 
-      {error && <div className="banner banner-error">{error}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
       <section className="card">
         <h2>当前账号</h2>

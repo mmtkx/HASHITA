@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import MessageBar from '../components/MessageBar';
+import type { MessageContent } from '../components/MessageBar';
 import NsfwToggle from '../components/NsfwToggle';
 
 import {
@@ -114,6 +116,17 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [issues, setIssues] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 提示统一走页面顶部的消息窗口：出现 / 消失不再把列表顶下去。
+  const message: MessageContent | null = error
+    ? { kind: 'error', text: error }
+    : notice
+      ? { kind: 'info', text: notice }
+      : null;
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -626,9 +639,8 @@ export default function LibraryPage({ version, onOpen, onConfigure }: Props) {
         </div>
       )}
 
-      {error && <div className="banner banner-error">{error}</div>}
+      <MessageBar message={message} onDismiss={dismissMessage} />
       <IssueBanner title="自动匹配提示" items={issues} onDismiss={() => setIssues([])} />
-      {notice && <div className="banner banner-ok">{notice}</div>}
 
       {loading ? (
         <div className="placeholder">正在读取条目…</div>

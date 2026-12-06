@@ -229,17 +229,11 @@ export default function CategoriesPage({ onOpen }: Props) {
   }, [hideNsfw, reloadCovers]);
 
   // 普通提示 5 秒后自动消失；错误留 8 秒，够看清又不长期占着窗口。
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
-
-  useEffect(() => {
-    if (!error) return;
-    const timer = window.setTimeout(() => setError(null), 8000);
-    return () => window.clearTimeout(timer);
-  }, [error]);
+  // 普通提示 5 秒、错误 8 秒的自动消失交给 MessageBar，页面只负责清状态。
+  const dismissMessage = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   // 轮播每 4 秒换一张；没有轮播卡时也只是空转一次 setState。
   useEffect(() => {
@@ -873,7 +867,7 @@ export default function CategoriesPage({ onOpen }: Props) {
         </div>
       </header>
 
-      <MessageBar message={message} />
+      <MessageBar message={message} onDismiss={dismissMessage} />
 
       <nav className="cat-crumbs" aria-label="分类路径">
         <button
