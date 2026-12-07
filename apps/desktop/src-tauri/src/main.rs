@@ -121,6 +121,8 @@ fn main() {
         // 更新器：端点与公钥在 tauri.conf.json 的 plugins.updater 里，
         // 私钥只在打包时通过 TAURI_SIGNING_PRIVATE_KEY 提供，绝不进仓库。
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // 进程控制：更新安装完成后直接重启到新版本。
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         // 系统选择对话框：设置页的根目录选择走它，才能拿到真实路径。
         .plugin(tauri_plugin_dialog::init())

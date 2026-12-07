@@ -1,4 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { relaunch } from '@tauri-apps/plugin-process';
 import { Upload } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -7,12 +8,14 @@ import {
   checkUpdate,
   importDrop,
   importTargets,
+  installUpdate,
   openExternal,
   playNextEpisode,
   subscribeAppEvents,
+  subscribeUpdateProgress,
   uiReady,
 } from './api';
-import type { AccountInfo, ImportTargets, UpdateCheck } from './api';
+import type { AccountInfo, ImportTargets, UpdateCheck, UpdateProgress } from './api';
 import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
 import UpdatePrompt from './components/UpdatePrompt';
@@ -66,6 +69,10 @@ export default function App() {
   const [updateNotice, setUpdateNotice] = useState<UpdateCheck | null>(null);
   /** 更新弹窗当前展示的版本；null 表示不显示。 */
   const [updatePrompt, setUpdatePrompt] = useState<UpdateCheck | null>(null);
+  // 下载安装由 App 统一驱动：顶栏横幅和弹窗共用同一份进度与状态。
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installProgress, setInstallProgress] = useState<UpdateProgress | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
   /** 拖入时存在多个候选根目录，暂存路径等待用户选择。 */
   const [importChoice, setImportChoice] = useState<{
     paths: string[];
@@ -116,6 +123,41 @@ export default function App() {
   }, []);
 
   const bumpLibrary = useCallback(() => setLibraryVersion((value) => value + 1), []);
+
+  // 安装期间订阅下载进度；关弹窗也不影响，顶栏横幅会接着显示。
+  useEffect(() => {
+    if (!installingUpdate) return;
+    let dispose: (() => void) | null = null;
+    let cancelled = false;
+    void subscribeUpdateProgress((progress) => setInstallProgress(progress)).then((unlisten) => {
+      if (cancelled) unlisten();
+      else dispose = unlisten;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, [installingUpdate]);
+
+  /** 下载 → 验签 → 静默安装 → 自动重启到新版本。 */
+  const handleInstallUpdate = useCallback(async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    setInstallError(null);
+    setInstallProgress(null);
+    try {
+      await installUpdate();
+      try {
+        await relaunch();
+      } catch {
+        setInstallError('更新已安装，但自动重启失败，请手动重启 HASHITA。');
+        setInstallingUpdate(false);
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : String(err));
+      setInstallingUpdate(false);
+    }
+  }, [installingUpdate]);
 
   const reloadAccount = useCallback(() => {
     bangumiAccount()
@@ -300,6 +342,9 @@ export default function App() {
         updateNotice={updateNotice}
         onOpenRelease={(url) => void openExternal(url)}
         onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
+        onInstallUpdate={() => void handleInstallUpdate()}
+        installingUpdate={installingUpdate}
+        updateProgress={installProgress}
         onDismissUpdate={() => setUpdateNotice(null)}
       />
 
@@ -382,6 +427,10 @@ export default function App() {
         update={updatePrompt}
         onClose={() => setUpdatePrompt(null)}
         onOpenRelease={(url) => void openExternal(url)}
+        onInstall={() => void handleInstallUpdate()}
+        installing={installingUpdate}
+        progress={installProgress}
+        error={installError}
       />
 
       {/* 拖入时有多个候选目录：先选落点 */}

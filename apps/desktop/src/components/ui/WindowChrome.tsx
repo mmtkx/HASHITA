@@ -2,7 +2,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Download, Minus, Moon, Palette, RotateCcw, Square, Sun, X } from 'lucide-react';
 import { useState } from 'react';
 
-import type { UpdateCheck } from '../../api';
+import type { UpdateCheck, UpdateProgress } from '../../api';
 import { THEME_PRESETS, type SurfaceMode, type ThemePreset } from '../../theme/themes';
 
 interface WindowChromeProps {
@@ -17,6 +17,10 @@ interface WindowChromeProps {
   onOpenRelease: (url: string) => void;
   /** 重新打开更新详情弹窗（横幅上的「详情」）。 */
   onOpenUpdateDetails: () => void;
+  /** 直接下载并安装；签名包可用时横幅主按钮走这里。 */
+  onInstallUpdate: () => void;
+  installingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
   onDismissUpdate: () => void;
 }
 
@@ -37,9 +41,16 @@ export default function WindowChrome({
   updateNotice,
   onOpenRelease,
   onOpenUpdateDetails,
+  onInstallUpdate,
+  installingUpdate,
+  updateProgress,
   onDismissUpdate,
 }: WindowChromeProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const installPercent =
+    updateProgress && updateProgress.total && updateProgress.total > 0
+      ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+      : null;
 
   async function handleMinimize() {
     try {
@@ -114,13 +125,28 @@ export default function WindowChrome({
             >
               详情
             </button>
-            <button
-              type="button"
-              onClick={() => onOpenRelease(updateNotice.releaseUrl)}
-              className="clip-skew-badge bg-[var(--accent-tertiary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-on-tertiary)] hover:brightness-110"
-            >
-              去下载
-            </button>
+            {updateNotice.autoInstall ? (
+              <button
+                type="button"
+                onClick={onInstallUpdate}
+                disabled={installingUpdate}
+                className="clip-skew-badge bg-[var(--accent-tertiary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-on-tertiary)] hover:brightness-110 disabled:opacity-70"
+              >
+                {installingUpdate
+                  ? installPercent === null
+                    ? '更新中…'
+                    : `更新中 ${installPercent}%`
+                  : '立即更新'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenRelease(updateNotice.releaseUrl)}
+                className="clip-skew-badge bg-[var(--accent-tertiary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-on-tertiary)] hover:brightness-110"
+              >
+                去下载
+              </button>
+            )}
             <button
               type="button"
               onClick={onDismissUpdate}
