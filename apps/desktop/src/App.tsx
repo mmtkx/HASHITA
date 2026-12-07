@@ -6,13 +6,16 @@ import {
   bangumiAccount,
   checkUpdate,
   importDrop,
+  importTargets,
   openExternal,
   playNextEpisode,
   subscribeAppEvents,
   uiReady,
 } from './api';
-import type { AccountInfo, UpdateCheck } from './api';
+import type { AccountInfo, ImportTargets, UpdateCheck } from './api';
+import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
+import UpdatePrompt from './components/UpdatePrompt';
 import AppNav, { type LibraryPresetShortcut, type NavTarget } from './components/ui/AppNav';
 import WindowChrome from './components/ui/WindowChrome';
 import AccountPage from './pages/AccountPage';
@@ -59,8 +62,15 @@ export default function App() {
   const [account, setAccount] = useState<AccountInfo | null>(null);
   // 头像加载失败（外链被 CSP 拦或图片 404）时退回字母块，避免出现破图。
   const [avatarFailed, setAvatarFailed] = useState(false);
-  // 启动时的静默检查结果：只在真有新版时用一条顶栏提示呈现，不弹窗。
+  // 启动时的静默检查结果：顶栏横幅 + 首次弹窗（弹窗关闭后本次运行不再弹）。
   const [updateNotice, setUpdateNotice] = useState<UpdateCheck | null>(null);
+  /** 更新弹窗当前展示的版本；null 表示不显示。 */
+  const [updatePrompt, setUpdatePrompt] = useState<UpdateCheck | null>(null);
+  /** 拖入时存在多个候选根目录，暂存路径等待用户选择。 */
+  const [importChoice, setImportChoice] = useState<{
+    paths: string[];
+    targets: ImportTargets;
+  } | null>(null);
 
   const handleSelectTheme = useCallback(
     (nextId: string) => {
@@ -95,7 +105,10 @@ export default function App() {
     const timer = window.setTimeout(() => {
       checkUpdate()
         .then((result) => {
-          if (result.hasUpdate) setUpdateNotice(result);
+          if (result.hasUpdate) {
+            setUpdateNotice(result);
+            setUpdatePrompt(result);
+          }
         })
         .catch(() => undefined);
     }, 6000);
@@ -117,19 +130,21 @@ export default function App() {
     reloadAccount();
   }, [reloadAccount]);
 
-  const handleDrop = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
+  /** 真正执行导入：落到用户选定的根目录。 */
+  const runImport = useCallback(
+    async (paths: string[], rootId: string) => {
       setImporting(true);
       setImportNotice(null);
       setImportIssues([]);
       try {
-        const report = await importDrop(paths);
+        const report = await importDrop(paths, rootId);
         const lines = report.imported.map(
-          (item) => `${item.name} → ${item.kind === 'anime' ? '动画' : '游戏'}根目录`,
+          (item) => `${item.name} → ${item.kind === 'anime' ? '动画' : '游戏'}目录`,
         );
         if (report.imported.length > 0) {
           setImportNotice(`已导入 ${report.imported.length} 项，正在刷新目录…`);
+          window.localStorage.setItem('hashita.importRoot', rootId);
+          bumpLibrary();
         }
         setImportIssues([...lines, ...report.skipped, ...report.failed]);
         if (
@@ -139,7 +154,6 @@ export default function App() {
         ) {
           setImportNotice('没有识别到可导入的内容。');
         }
-        if (report.imported.length > 0) bumpLibrary();
       } catch (err) {
         setImportNotice(null);
         setImportIssues([err instanceof Error ? err.message : String(err)]);
@@ -148,6 +162,35 @@ export default function App() {
       }
     },
     [bumpLibrary],
+  );
+
+  const handleDrop = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      setImporting(true);
+      setImportNotice(null);
+      setImportIssues([]);
+      try {
+        const targets = await importTargets(paths);
+        if (targets.roots.length === 0) {
+          setImportIssues([
+            targets.kind
+              ? `没有可用的${targets.kind === 'anime' ? '动画' : '游戏'}目录，请先在设置里添加。`
+              : '还没有配置资源目录，请先在设置里添加。',
+          ]);
+          setImporting(false);
+          return;
+        }
+        // 无论候选多少都先确认：拖入即搬运不可逆，必须让用户点头并看清目标目录。
+        setImporting(false);
+        setImportChoice({ paths, targets });
+      } catch (err) {
+        setImportNotice(null);
+        setImportIssues([err instanceof Error ? err.message : String(err)]);
+        setImporting(false);
+      }
+    },
+    [runImport],
   );
 
   useEffect(() => {
@@ -256,6 +299,7 @@ export default function App() {
         onOpenThemeSettings={handleOpenThemeSettings}
         updateNotice={updateNotice}
         onOpenRelease={(url) => void openExternal(url)}
+        onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
         onDismissUpdate={() => setUpdateNotice(null)}
       />
 
@@ -331,6 +375,27 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* 启动检测到新版本：弹窗确认；关闭后顶栏横幅保留，可点「详情」重开 */}
+      <UpdatePrompt
+        update={updatePrompt}
+        onClose={() => setUpdatePrompt(null)}
+        onOpenRelease={(url) => void openExternal(url)}
+      />
+
+      {/* 拖入时有多个候选目录：先选落点 */}
+      {importChoice && (
+        <ImportTargetDialog
+          targets={importChoice.targets}
+          count={importChoice.paths.length}
+          onCancel={() => setImportChoice(null)}
+          onConfirm={(rootPath) => {
+            const pending = importChoice;
+            setImportChoice(null);
+            if (pending) void runImport(pending.paths, rootPath);
+          }}
+        />
       )}
 
       {/* 拖入导入结果固定浮层 */}

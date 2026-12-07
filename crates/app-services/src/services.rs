@@ -14,7 +14,9 @@ use library_core::category::{
 };
 use library_core::db::Db;
 use library_core::metadata::{MetadataIndexRepository, SqliteMetadataIndexRepository};
-use library_core::model::{ItemKind, LibraryItem, MediaProbe, NsfwState, ProgressSource};
+use library_core::model::{
+    ItemKind, LibraryItem, MediaProbe, NsfwState, ProgressSource, ScanReport,
+};
 use library_core::plugin::{PluginRegistryRepository, SqlitePluginRegistryRepository};
 use library_core::progress::{ProgressRepository, SqliteProgressRepository};
 use library_core::repo::{LibraryRepository, SqliteRepository};
@@ -34,20 +36,23 @@ use plugin_host::{
 use scanner_anime::AnimeScanner;
 use scanner_game::GameScanner;
 
+use crate::category_import;
 use crate::delete::{DeleteMode, FolderRemover, SystemRemover};
 use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
-    BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDto, CollectionDto, ConflictDto,
-    DeleteItemDto, GameBindingDto, GameStatusDto, ImportReportDto, ImportedItemDto,
+    BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDirRootDto, CategoryDto,
+    CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
+    GameBindingDto, GameStatusDto, ImportReportDto, ImportTargetsDto, ImportedItemDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MediaSummaryDto, MetadataCacheDto,
     NsfwRescanDto, PluginDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto,
     PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto,
-    ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto,
-    SyncStatsDto, UpdateCheckDto,
+    ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
+    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::settings::{
-    AppSettings, BangumiConfigInput, SettingsInput, SettingsService, DEFAULT_BANGUMI_REDIRECT_URI,
+    AppSettings, BangumiConfigInput, ResourceRoot, SettingsInput, SettingsService,
+    DEFAULT_BANGUMI_REDIRECT_URI,
 };
 
 /// 组合根：按 plan.md 3.1 装配各模块，并作为唯一对外入口。
@@ -492,75 +497,74 @@ impl Services {
 
     /// 扫描两个根目录。已配置的根目录才会被扫描，未配置的给出提示而不是报错。
     pub fn scan(&self) -> ApiResult<ScanSummaryDto> {
+        // 先清掉磁盘上已经不存在的资源目录，避免每次扫描都对着死路径报错。
+        let removed_roots = self.settings.prune_missing_roots()?;
         let settings = self.settings.load()?;
         let mut messages = Vec::new();
-        let mut anime_report = None;
-        let mut game_report = None;
+        let mut anime_report: Option<ScanReport> = None;
+        let mut game_report: Option<ScanReport> = None;
 
-        match &settings.anime_root {
-            Some(root) => {
-                let root_text = root.to_string_lossy().to_string();
-                self.bus.publish(AppEvent::ScannerJobStarted {
-                    kind: ItemKind::Anime,
-                    root: root_text.clone(),
-                });
-                match self.anime.scan(root, self.repo.as_ref(), self.bus.as_ref()) {
-                    Ok(report) => {
-                        self.bus.publish(AppEvent::ScannerJobFinished {
-                            kind: ItemKind::Anime,
-                            root: root_text,
-                            created: report.created,
-                            updated: report.updated,
-                            unchanged: report.unchanged,
-                        });
-                        anime_report = Some(report);
-                    }
-                    Err(err) => {
-                        let message = format!("动画扫描失败：{err}");
-                        tracing::warn!(error = %err, "动画扫描失败");
-                        self.bus.publish(AppEvent::ScannerJobFailed {
-                            kind: ItemKind::Anime,
-                            root: root_text,
-                            message: message.clone(),
-                        });
-                        messages.push(message);
-                    }
-                }
-            }
-            None => messages.push("尚未配置动画根目录，已跳过动画扫描".to_owned()),
+        if !removed_roots.is_empty() {
+            messages.push(format!(
+                "已移除 {} 个不存在的资源目录：{}",
+                removed_roots.len(),
+                removed_roots.join("、")
+            ));
         }
 
-        match &settings.game_root {
-            Some(root) => {
-                let root_text = root.to_string_lossy().to_string();
-                self.bus.publish(AppEvent::ScannerJobStarted {
-                    kind: ItemKind::Game,
-                    root: root_text.clone(),
-                });
-                match self.game.scan(root, self.repo.as_ref(), self.bus.as_ref()) {
-                    Ok(report) => {
-                        self.bus.publish(AppEvent::ScannerJobFinished {
-                            kind: ItemKind::Game,
-                            root: root_text,
-                            created: report.created,
-                            updated: report.updated,
-                            unchanged: report.unchanged,
-                        });
-                        game_report = Some(report);
-                    }
-                    Err(err) => {
-                        let message = format!("游戏扫描失败：{err}");
-                        tracing::warn!(error = %err, "游戏扫描失败");
-                        self.bus.publish(AppEvent::ScannerJobFailed {
-                            kind: ItemKind::Game,
-                            root: root_text,
-                            message: message.clone(),
-                        });
-                        messages.push(message);
-                    }
+        if settings.resource_roots.is_empty() {
+            messages.push("尚未配置资源目录，已跳过扫描".to_owned());
+        }
+
+        // 逐个根目录扫描：根之间允许重叠，条目按（目录 + 过滤器）唯一，
+        // 同一目录被两个根扫到只会更新，不会重复建条目。
+        for root in &settings.resource_roots {
+            let root_text = root.path.to_string_lossy().to_string();
+            let kind = root.kind;
+            self.bus.publish(AppEvent::ScannerJobStarted {
+                kind,
+                root: root_text.clone(),
+            });
+            let result = match kind {
+                ItemKind::Anime => {
+                    self.anime
+                        .scan(&root.path, self.repo.as_ref(), self.bus.as_ref())
+                }
+                ItemKind::Game => self
+                    .game
+                    .scan(&root.path, self.repo.as_ref(), self.bus.as_ref()),
+            };
+            match result {
+                Ok(report) => {
+                    self.bus.publish(AppEvent::ScannerJobFinished {
+                        kind,
+                        root: root_text,
+                        created: report.created,
+                        updated: report.updated,
+                        unchanged: report.unchanged,
+                    });
+                    let slot = match kind {
+                        ItemKind::Anime => &mut anime_report,
+                        ItemKind::Game => &mut game_report,
+                    };
+                    merge_scan_report(slot, report);
+                }
+                Err(err) => {
+                    let label = if kind == ItemKind::Anime {
+                        "动画"
+                    } else {
+                        "游戏"
+                    };
+                    let message = format!("{label}扫描失败（{root_text}）：{err}");
+                    tracing::warn!(error = %err, root = %root_text, "扫描失败");
+                    self.bus.publish(AppEvent::ScannerJobFailed {
+                        kind,
+                        root: root_text,
+                        message: message.clone(),
+                    });
+                    messages.push(message);
                 }
             }
-            None => messages.push("尚未配置游戏根目录，已跳过游戏扫描".to_owned()),
         }
 
         let total_created = anime_report.as_ref().map_or(0, |r| r.created)
@@ -612,31 +616,66 @@ impl Services {
             .and_then(|path| path.parent())
             .map(Path::to_path_buf);
 
-        let mut rows: Vec<(&str, &str, &str, PathBuf)> = Vec::new();
+        let mut rows: Vec<(String, String, &'static str, PathBuf)> = Vec::new();
         if let Some(dir) = data_dir {
-            rows.push(("data", "数据目录（数据库）", "app", dir));
+            rows.push((
+                "data".to_owned(),
+                "数据目录（数据库）".to_owned(),
+                "app",
+                dir,
+            ));
         }
-        rows.push(("logs", "日志目录", "app", self.cache_root.join("logs")));
         rows.push((
-            "metadata",
-            "元数据缓存",
+            "logs".to_owned(),
+            "日志目录".to_owned(),
+            "app",
+            self.cache_root.join("logs"),
+        ));
+        rows.push((
+            "metadata".to_owned(),
+            "元数据缓存".to_owned(),
             "app",
             settings.metadata_cache_dir.clone(),
         ));
-        rows.push(("plugins", "插件目录", "app", plugins_dir));
-        rows.push(("covers", "分类封面", "app", self.category_cover_dir()));
-        if let Some(root) = settings.anime_root.clone() {
-            rows.push(("anime", "动画根目录", "resource", root));
-        }
-        if let Some(root) = settings.game_root.clone() {
-            rows.push(("game", "游戏根目录", "resource", root));
+        rows.push((
+            "plugins".to_owned(),
+            "插件目录".to_owned(),
+            "app",
+            plugins_dir,
+        ));
+        rows.push((
+            "covers".to_owned(),
+            "分类封面".to_owned(),
+            "app",
+            self.category_cover_dir(),
+        ));
+        // 每个资源根都列出来；key 带上序号，避免重名目录在同一份列表里撞键。
+        for (index, root) in settings.resource_roots.iter().enumerate() {
+            let label = root
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.path.to_string_lossy().to_string());
+            rows.push((
+                format!("{}-{}", root.kind.as_str(), index),
+                format!(
+                    "{}根目录：{label}",
+                    if root.kind == ItemKind::Anime {
+                        "动画"
+                    } else {
+                        "游戏"
+                    }
+                ),
+                "resource",
+                root.path.clone(),
+            ));
         }
 
         Ok(rows
             .into_iter()
             .map(|(key, label, kind, path)| AppFolderDto {
-                key: key.to_owned(),
-                label: label.to_owned(),
+                key,
+                label,
                 exists: path.is_dir(),
                 path: path.to_string_lossy().to_string(),
                 kind: kind.to_owned(),
@@ -668,9 +707,34 @@ impl Services {
 
     // ---- 用户自定义分类 ----
 
+    /// 清理配置里已不存在的资源目录（只改配置，不删任何文件）；返回被移除的路径。
+    pub fn prune_resource_roots(&self) -> ApiResult<Vec<String>> {
+        let removed = self.settings.prune_missing_roots()?;
+        if !removed.is_empty() {
+            tracing::info!(count = removed.len(), "已移除不存在的资源目录");
+        }
+        Ok(removed)
+    }
+
     /// 平铺返回全部分类（含层级与条目数），树结构由前端按 `parentId` 组。
     pub fn list_categories(&self) -> ApiResult<Vec<CategoryDto>> {
         self.category_dtos()
+    }
+
+    /// 探测资源根下的分类候选目录（根目录本身是一级分类）。
+    pub fn detect_category_dirs(&self) -> ApiResult<Vec<CategoryDirRootDto>> {
+        let settings = self.settings.load()?;
+        let library = self.repo.list_items(None)?;
+        Ok(category_import::detect(&settings.resource_roots, &library))
+    }
+
+    /// 把用户勾选的目录批量建成分类，并把目录下已有条目归类。
+    pub fn import_category_dirs(
+        &self,
+        items: &[CategoryImportItemDto],
+    ) -> ApiResult<CategoryImportResultDto> {
+        let library = self.repo.list_items(None)?;
+        category_import::import(self.repo.as_ref(), items, &library)
     }
 
     pub fn create_category(
@@ -1832,10 +1896,38 @@ impl Services {
 
     // ---- 拖入导入（M5 迭代） ----
 
+    /// 拖入前的落点候选：识别类型（目录可直接判断，zip 为 None）+ 可选的根目录。
+    ///
+    /// 前端据此决定是否需要弹窗让用户选择具体资源目录。
+    pub fn import_targets(&self, paths: &[String]) -> ApiResult<ImportTargetsDto> {
+        let settings = self.settings.load()?;
+        // 只按第一个路径判断类型：常见用法是一次拖一个来源。
+        let kind = paths
+            .iter()
+            .map(std::path::Path::new)
+            .find(|path| path.is_dir())
+            .and_then(crate::import::classify_dir);
+        let roots = settings
+            .resource_roots
+            .iter()
+            .filter(|root| kind.is_none_or(|kind| root.kind == kind))
+            .map(resource_root_dto)
+            .collect();
+        Ok(ImportTargetsDto {
+            kind: kind.map(|kind| kind.as_str().to_owned()),
+            roots,
+        })
+    }
+
     /// 把拖进窗口的目录 / zip 识别成动画或游戏，剪切到对应根目录后重新扫描。
     ///
+    /// `root_id` 是目标根目录的路径（根目录以路径为标识）；为空时取同类型的第一条。
     /// 单项失败不影响其它项；导入成功后立刻 scan，条目会随扫描事件出现在列表里。
-    pub fn import_drop(&self, paths: &[String]) -> ApiResult<ImportReportDto> {
+    pub fn import_drop(
+        &self,
+        paths: &[String],
+        root_id: Option<&str>,
+    ) -> ApiResult<ImportReportDto> {
         let settings = self.settings.load()?;
         let staging = std::env::temp_dir().join("hashita-import");
         std::fs::create_dir_all(&staging)
@@ -1852,13 +1944,22 @@ impl Services {
                 }
             };
 
-            let root = match plan.kind {
-                ItemKind::Anime => settings.anime_root.clone(),
-                ItemKind::Game => settings.game_root.clone(),
+            // 目标根：显式指定优先；否则取同类型的第一条（老行为）。
+            let root = match root_id {
+                Some(id) => settings
+                    .resource_roots
+                    .iter()
+                    .find(|root| root.path.to_string_lossy() == id)
+                    .cloned(),
+                None => settings
+                    .resource_roots
+                    .iter()
+                    .find(|root| root.kind == plan.kind)
+                    .cloned(),
             };
             let Some(root) = root else {
                 report.skipped.push(format!(
-                    "{}：未配置{}根目录，已跳过",
+                    "{}：未配置{}目录，已跳过",
                     plan.name,
                     if plan.kind == ItemKind::Anime {
                         "动画"
@@ -1871,8 +1972,20 @@ impl Services {
                 }
                 continue;
             };
+            if root.kind != plan.kind {
+                report.failed.push(format!(
+                    "{}：识别为{}，但所选目录是{}目录",
+                    plan.name,
+                    kind_label(plan.kind),
+                    kind_label(root.kind)
+                ));
+                if let Some(dir) = &plan.cleanup {
+                    std::fs::remove_dir_all(dir).ok();
+                }
+                continue;
+            }
 
-            let result = crate::import::move_into(&plan.content, &root, &plan.name);
+            let result = crate::import::move_into(&plan.content, &root.path, &plan.name);
             if let Some(dir) = &plan.cleanup {
                 // zip 的暂存目录在搬运后已空，直接清掉。
                 std::fs::remove_dir_all(dir).ok();
@@ -3176,6 +3289,11 @@ impl Services {
             game_root: settings
                 .game_root
                 .map(|path| path.to_string_lossy().to_string()),
+            resource_roots: settings
+                .resource_roots
+                .iter()
+                .map(resource_root_dto)
+                .collect(),
             metadata_cache_dir: settings.metadata_cache_dir.to_string_lossy().to_string(),
             default_metadata_cache_dir: self
                 .cache_root
@@ -3438,6 +3556,45 @@ fn binding_dto(item: &LibraryItem, config: &launcher::GameLaunchConfig) -> GameB
     }
 }
 
+/// 根目录转 DTO：路径即标识，label 取最后一段目录名。
+fn resource_root_dto(root: &ResourceRoot) -> ResourceRootDto {
+    let path = root.path.to_string_lossy().to_string();
+    let label = root
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone());
+    ResourceRootDto {
+        path,
+        kind: root.kind.as_str().to_owned(),
+        label,
+    }
+}
+
+fn kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Anime => "动画",
+        ItemKind::Game => "游戏",
+    }
+}
+
+/// 把同类型的多次扫描结果合并成一份（多根目录时用）。
+fn merge_scan_report(slot: &mut Option<ScanReport>, report: ScanReport) {
+    match slot {
+        Some(acc) => {
+            acc.folders_seen += report.folders_seen;
+            acc.created += report.created;
+            acc.updated += report.updated;
+            acc.unchanged += report.unchanged;
+            // 多个根时 root 字段只作展示，标出「不止一个」避免误读。
+            if !acc.root.contains(" 等 ") {
+                acc.root = format!("{} 等目录", acc.root);
+            }
+        }
+        None => *slot = Some(report),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3494,6 +3651,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: Some(anime.to_string_lossy().into()),
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -3580,6 +3738,152 @@ mod tests {
 
         fs::remove_dir_all(base).ok();
         fs::remove_dir_all(cache).ok();
+    }
+
+    #[test]
+    fn import_targets_lists_roots_and_honours_selected_root() {
+        let base = temp_root("import-targets");
+        let first = base.join("anime-a");
+        let second = base.join("anime-b");
+        fs::create_dir_all(&first).expect("first");
+        fs::create_dir_all(&second).expect("second");
+        let services = services(&base);
+        services
+            .save_settings(&SettingsInput {
+                resource_roots: Some(vec![
+                    ResourceRoot {
+                        path: first.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                    ResourceRoot {
+                        path: second.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .expect("roots");
+
+        let source = base.join("incoming");
+        fs::create_dir_all(&source).expect("source");
+        fs::write(source.join("Show - 01.mkv"), b"x").expect("seed");
+
+        let targets = services
+            .import_targets(&[source.to_string_lossy().to_string()])
+            .expect("targets");
+        assert_eq!(targets.kind.as_deref(), Some("anime"));
+        assert_eq!(targets.roots.len(), 2);
+
+        // 指定第二个根：搬运结果必须落在那里，而不是默认的第一个。
+        let report = services
+            .import_drop(
+                &[source.to_string_lossy().to_string()],
+                Some(&second.to_string_lossy()),
+            )
+            .expect("drop");
+        assert_eq!(report.imported.len(), 1);
+        assert!(second.join("incoming").join("Show - 01.mkv").exists());
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn detects_and_imports_directory_categories() {
+        let base = temp_root("cat-import");
+        let root = base.join("anime");
+        let season = root.join("10月新番");
+        let romance = season.join("恋爱");
+        let series = romance.join("A");
+        fs::create_dir_all(&series).expect("dirs");
+        fs::write(series.join("A - 01.mkv"), b"x").expect("seed");
+        let services = services(&base);
+        services
+            .save_settings(&SettingsInput {
+                resource_roots: Some(vec![ResourceRoot {
+                    path: root.clone(),
+                    kind: ItemKind::Anime,
+                }]),
+                ..Default::default()
+            })
+            .expect("roots");
+
+        let tree = services.detect_category_dirs().expect("detect");
+        assert_eq!(tree.len(), 1);
+        // 根目录本身是一级分类。
+        assert_eq!(tree[0].node.depth, 1);
+        assert_eq!(tree[0].node.name, "anime");
+        let top = &tree[0].node.children[0];
+        assert_eq!(top.name, "10月新番");
+        assert_eq!(top.depth, 2);
+        assert!(top.suggested, "季度目录应被标记为推荐");
+        assert_eq!(top.children.len(), 1);
+        assert_eq!(top.children[0].name, "恋爱");
+        // 条目目录（A）没有直接媒体以外的子目录，不应再出现在候选里。
+        assert!(top.children[0].children.iter().all(|node| node.name != "A"));
+
+        let items = vec![
+            CategoryImportItemDto {
+                path: top.path.clone(),
+                name: top.name.clone(),
+                parent_path: None,
+            },
+            CategoryImportItemDto {
+                path: top.children[0].path.clone(),
+                name: top.children[0].name.clone(),
+                parent_path: Some(top.path.clone()),
+            },
+        ];
+        let result = services.import_category_dirs(&items).expect("import");
+        assert_eq!(result.categories, 2);
+
+        let categories = services.list_categories().expect("categories");
+        let parent = categories
+            .iter()
+            .find(|category| category.name == "10月新番")
+            .expect("parent");
+        let child = categories
+            .iter()
+            .find(|category| category.name == "恋爱")
+            .expect("child");
+        assert_eq!(child.parent_id.as_deref(), Some(parent.id.as_str()));
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn category_detection_marks_depth_limit_as_truncated() {
+        let base = temp_root("cat-depth");
+        let root = base.join("anime");
+        // 根下连续 7 层目录，最后放一个视频：第 5 层应标记 truncated（第 6 层仍是分类）。
+        let mut dir = root.clone();
+        for level in 1..=7 {
+            dir = dir.join(format!("L{level}"));
+        }
+        fs::create_dir_all(&dir).expect("dirs");
+        fs::write(dir.join("ep.mkv"), b"x").expect("seed");
+        let services = services(&base);
+        services
+            .save_settings(&SettingsInput {
+                resource_roots: Some(vec![ResourceRoot {
+                    path: root,
+                    kind: ItemKind::Anime,
+                }]),
+                ..Default::default()
+            })
+            .expect("roots");
+
+        let tree = services.detect_category_dirs().expect("detect");
+        // 根目录是第 1 层，向下最多展开到第 5 层。
+        let mut node = &tree[0].node;
+        let mut depth = 1;
+        while let Some(child) = node.children.first() {
+            node = child;
+            depth += 1;
+        }
+        assert_eq!(depth, 5, "候选树最多展开到第 5 层");
+        assert!(node.truncated, "第 5 层还有子目录，应标记截断");
+
+        fs::remove_dir_all(base).ok();
     }
 
     #[test]
@@ -3685,7 +3989,9 @@ mod tests {
         let base = temp_root("noroots");
         let services = services(&base);
         let summary = services.scan().expect("scan");
-        assert_eq!(summary.messages.len(), 2);
+        // 多根模型下没有配置时只提示一次（不再分别提示动画 / 游戏）。
+        assert_eq!(summary.messages.len(), 1);
+        assert!(summary.messages[0].contains("资源目录"));
         assert_eq!(summary.total_created, 0);
         fs::remove_dir_all(base).ok();
     }
@@ -3713,6 +4019,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some("C:\\Windows\\System32\\where.exe".into()),
                 ..Default::default()
@@ -3761,6 +4068,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some("C:\\Windows\\System32\\where.exe".into()),
                 player_args: Some("\"{file}\" /seek={seconds}".into()),
@@ -3823,6 +4131,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: Some(games.to_string_lossy().into()),
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -3863,6 +4172,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: Some(games.to_string_lossy().into()),
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -3925,6 +4235,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: Some(games.to_string_lossy().into()),
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -4262,6 +4573,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: Some(cache_dir.to_string_lossy().into()),
                 player_path: None,
                 ..Default::default()
@@ -4333,6 +4645,7 @@ mod tests {
             .save_settings(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: Some(meta_dir.to_string_lossy().into()),
                 player_path: None,
                 ..Default::default()

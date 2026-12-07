@@ -5,8 +5,12 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
+    /// 动画根目录（多根配置里第一条动画目录，兼容老前端）。
     pub anime_root: Option<String>,
+    /// 游戏根目录（多根配置里第一条游戏目录，兼容老前端）。
     pub game_root: Option<String>,
+    /// 全部资源根目录；扫描与拖入导入都按这个列表来。
+    pub resource_roots: Vec<ResourceRootDto>,
     pub metadata_cache_dir: String,
     pub default_metadata_cache_dir: String,
     pub metadata_cache_dir_is_default: bool,
@@ -33,6 +37,72 @@ pub struct SettingsDto {
     pub close_to_tray: bool,
     /// 是否隐藏成人内容条目。
     pub hide_nsfw: bool,
+}
+
+/// 一个资源根目录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceRootDto {
+    /// 绝对路径，同时充当标识（同一路径只允许出现一次）。
+    pub path: String,
+    /// `anime` / `game`。
+    pub kind: String,
+    /// 展示用目录名（路径最后一段）。
+    pub label: String,
+}
+
+/// 拖入导入前询问落点：识别出的类型 + 可用根目录。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTargetsDto {
+    /// 识别出的类型（anime / game）；zip 等无法提前判断时为 None。
+    pub kind: Option<String>,
+    pub roots: Vec<ResourceRootDto>,
+}
+
+/// 目录 → 分类：一个分类候选目录（根下的目录树）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDirNodeDto {
+    pub name: String,
+    pub path: String,
+    /// 相对资源根目录的层级，根下第一层为 1。
+    pub depth: i64,
+    /// 名称像「10月新番 / 1月恋爱番」这类季度目录，前端默认勾选。
+    pub suggested: bool,
+    /// 已达到分类层数上限、更深的子目录没有展开。
+    pub truncated: bool,
+    /// 该目录下已入库的条目数（按目录前缀统计）。
+    pub item_count: usize,
+    pub children: Vec<CategoryDirNodeDto>,
+}
+
+/// 一个资源根目录下的分类候选树。根目录本身也是一级分类节点（`node`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDirRootDto {
+    pub root_path: String,
+    pub root_label: String,
+    pub kind: String,
+    /// 根目录对应的分类节点，`depth` 为 1。
+    pub node: CategoryDirNodeDto,
+}
+
+/// 导入分类时提交的一项；`parentPath` 指向同一批里已选的父目录。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryImportItemDto {
+    pub path: String,
+    pub name: String,
+    pub parent_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryImportResultDto {
+    pub categories: usize,
+    pub linked: usize,
+    pub messages: Vec<String>,
 }
 
 /// 列表页的媒体摘要（不含完整文件列表，避免列表响应过大）。

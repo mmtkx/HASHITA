@@ -31,6 +31,7 @@ import {
   pluginList,
   pluginSetEnabled,
   pluginUninstall,
+  pruneResourceRoots,
   rescanNsfw,
   saveSettings,
   setItemNsfw,
@@ -42,6 +43,7 @@ import {
   type PluginInfo,
   type PluginInvocation,
   type PluginOverview,
+  type ResourceRoot,
   type Settings,
   type UpdateCheck,
   type UpdateProgress,
@@ -55,7 +57,7 @@ import TechSwitch from '../components/ui/TechSwitch';
 import ThemeStudio from '../components/ui/ThemeStudio';
 import type { CustomClashTokens, SurfaceMode } from '../theme/themes';
 
-type PickerTarget = 'anime' | 'game' | 'cache' | 'player' | 'plugin' | 'plugins';
+type PickerTarget = 'cache' | 'player' | 'plugin' | 'plugins';
 
 const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[] }[] = [
   {
@@ -99,8 +101,6 @@ interface Props {
 }
 
 const PICKER_TITLE: Record<PickerTarget, string> = {
-  anime: '选择动画根目录',
-  game: '选择游戏根目录',
   cache: '选择元数据缓存目录',
   player: '选择外部播放器',
   plugin: '选择插件目录（含 manifest.json）',
@@ -125,8 +125,9 @@ export default function SettingsPage({
   onSaved,
 }: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [animeRoot, setAnimeRoot] = useState('');
-  const [gameRoot, setGameRoot] = useState('');
+  /** 资源根目录列表：扫描与拖入导入都以它为准。 */
+  const [roots, setRoots] = useState<ResourceRoot[]>([]);
+  const [pruning, setPruning] = useState(false);
   const [cacheDir, setCacheDir] = useState('');
   const [pluginsDir, setPluginsDir] = useState('');
   const [playerPath, setPlayerPath] = useState('');
@@ -186,8 +187,7 @@ export default function SettingsPage({
       .then((data) => {
         if (cancelled) return;
         setSettings(data);
-        setAnimeRoot(data.animeRoot ?? '');
-        setGameRoot(data.gameRoot ?? '');
+        setRoots(data.resourceRoots ?? []);
         setCacheDir(data.metadataCacheDirIsDefault ? '' : data.metadataCacheDir);
         setPluginsDir(data.pluginsDir ?? '');
         setPlayerPath(data.playerPath ?? '');
@@ -269,8 +269,9 @@ export default function SettingsPage({
     setNotice(null);
     try {
       const saved = await saveSettings({
-        animeRoot: animeRoot.trim() === '' ? null : animeRoot.trim(),
-        gameRoot: gameRoot.trim() === '' ? null : gameRoot.trim(),
+        animeRoot: null,
+        gameRoot: null,
+        resourceRoots: roots,
         metadataCacheDir: cacheDir.trim() === '' ? null : cacheDir.trim(),
         playerPath: playerPath.trim() === '' ? null : playerPath.trim(),
         playerArgs: playerArgs.trim() === '' ? null : playerArgs.trim(),
@@ -279,8 +280,7 @@ export default function SettingsPage({
         hideNsfw,
       });
       setSettings(saved);
-      setAnimeRoot(saved.animeRoot ?? '');
-      setGameRoot(saved.gameRoot ?? '');
+      setRoots(saved.resourceRoots ?? []);
       setCacheDir(saved.metadataCacheDirIsDefault ? '' : saved.metadataCacheDir);
       setPluginsDir(saved.pluginsDir ?? '');
       setPlayerPath(saved.playerPath ?? '');
@@ -288,8 +288,7 @@ export default function SettingsPage({
       setCloseToTray(saved.closeToTray);
       setHideNsfw(saved.hideNsfw);
       const rootsChanged =
-        (settings?.animeRoot ?? null) !== saved.animeRoot ||
-        (settings?.gameRoot ?? null) !== saved.gameRoot;
+        JSON.stringify(settings?.resourceRoots ?? []) !== JSON.stringify(saved.resourceRoots ?? []);
       setNotice(
         rootsChanged
           ? '设置已保存。正在后台扫描新增目录并自动匹配，稍后回条目库查看。'
@@ -540,15 +539,11 @@ export default function SettingsPage({
 
   async function pickDirectory(target: Exclude<PickerTarget, 'player'>) {
     const initial =
-      target === 'anime'
-        ? animeRoot
-        : target === 'game'
-          ? gameRoot
-          : target === 'cache'
-            ? cacheDir
-            : target === 'plugins'
-              ? pluginsDir || (settings?.defaultPluginsDir ?? '')
-              : (plugins?.root ?? '');
+      target === 'cache'
+        ? cacheDir
+        : target === 'plugins'
+          ? pluginsDir || (settings?.defaultPluginsDir ?? '')
+          : (plugins?.root ?? '');
     try {
       const picked = await openDialog({
         directory: true,
@@ -564,10 +559,50 @@ export default function SettingsPage({
     }
   }
 
+  /** 添加一个资源根目录；同一路径只允许出现一次（后端也会校验）。 */
+  async function addRoot(kind: 'anime' | 'game') {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: kind === 'anime' ? '添加动画资源目录' : '添加游戏资源目录',
+      });
+      if (typeof picked !== 'string' || picked.trim() === '') return;
+      const path = picked.trim();
+      if (roots.some((root) => root.path === path)) {
+        setError('这个目录已经在列表里了');
+        return;
+      }
+      const label = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+      setRoots((prev) => [...prev, { path, kind, label }]);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** 清理磁盘上已经删掉的资源目录；外接盘未连接时会保留。 */
+  async function handlePruneRoots() {
+    setPruning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const removed = await pruneResourceRoots();
+      const data = await getSettings();
+      setSettings(data);
+      setRoots(data.resourceRoots ?? []);
+      setNotice(
+        removed.length > 0 ? `已移除 ${removed.length} 个不存在的目录。` : '没有发现不存在的目录。',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPruning(false);
+    }
+  }
+
   function handlePick(target: PickerTarget, path: string) {
-    if (target === 'anime') setAnimeRoot(path);
-    else if (target === 'game') setGameRoot(path);
-    else if (target === 'player') setPlayerPath(path);
+    if (target === 'player') setPlayerPath(path);
     else if (target === 'cache') setCacheDir(path);
     else if (target === 'plugins') setPluginsDir(path);
     else void handleInstallPlugin(path);
@@ -661,46 +696,82 @@ export default function SettingsPage({
                   资源根目录
                 </h2>
                 <p className="text-xs text-[var(--text-muted)]">
-                  动画根目录与游戏根目录不能相同，也不能互为父子目录（保存时会校验）。
+                  可以添加多个动画 / 游戏目录，目录之间允许嵌套或重叠。扫描会遍历全部目录，
+                  拖入导入时会让你选择具体落到哪一个。
                 </p>
               </div>
-              <label className="block space-y-1.5">
-                <span className="text-xs font-bold text-[var(--text-muted)]">动画根目录</span>
-                <div className="flex gap-2">
-                  <input
-                    className="clip-chamfer-sm min-w-0 flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-                    placeholder="例如 D:\Anime"
-                    value={animeRoot}
-                    onChange={(event) => setAnimeRoot(event.target.value)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void pickDirectory('anime')}
-                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
-                  >
-                    浏览…
-                  </button>
-                </div>
-              </label>
 
-              <label className="block space-y-1.5">
-                <span className="text-xs font-bold text-[var(--text-muted)]">游戏根目录</span>
-                <div className="flex gap-2">
-                  <input
-                    className="clip-chamfer-sm min-w-0 flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-                    placeholder="例如 D:\Games"
-                    value={gameRoot}
-                    onChange={(event) => setGameRoot(event.target.value)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void pickDirectory('game')}
-                    className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
-                  >
-                    浏览…
-                  </button>
+              {roots.length === 0 ? (
+                <div className="clip-chamfer-sm border border-dashed border-[var(--border-subtle)] px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+                  还没有资源目录。点下方按钮添加，改动需要保存才生效。
                 </div>
-              </label>
+              ) : (
+                <ul className="space-y-2">
+                  {roots.map((root) => (
+                    <li
+                      key={root.path}
+                      className="clip-chamfer-sm flex items-center gap-3 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2"
+                    >
+                      <span
+                        className={`clip-skew-badge px-2 py-0.5 text-[10px] font-extrabold ${
+                          root.kind === 'anime'
+                            ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+                            : 'bg-[var(--accent-secondary)] text-[var(--text-on-primary)]'
+                        }`}
+                      >
+                        {root.kind === 'anime' ? '动画' : '游戏'}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                          {root.label}
+                        </div>
+                        <div className="truncate font-mono-tech text-[11px] text-[var(--text-muted)]">
+                          {root.path}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        title="移除这个目录"
+                        onClick={() =>
+                          setRoots((prev) => prev.filter((item) => item.path !== root.path))
+                        }
+                        className="text-[var(--text-muted)] hover:text-[var(--danger)]"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void addRoot('anime')}
+                  className="clip-chamfer-sm flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  添加动画目录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void addRoot('game')}
+                  className="clip-chamfer-sm flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  添加游戏目录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePruneRoots()}
+                  disabled={pruning}
+                  title="移除磁盘上已经不存在的目录（外接盘未连接时会保留）"
+                  className="clip-chamfer-sm flex items-center gap-1.5 border border-[var(--border-subtle)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--accent-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${pruning ? 'animate-spin' : ''}`} />
+                  清理不存在的目录
+                </button>
+              </div>
             </ChamferBox>
           )}
 

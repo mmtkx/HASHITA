@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use library_core::model::ItemKind;
 use library_core::paths;
 use library_core::settings::{keys, SettingsStore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiResult, AppError};
 
@@ -31,12 +32,30 @@ pub fn default_metadata_dir() -> PathBuf {
 /// 默认 OAuth 回调地址：固定本地端口，需与 Bangumi 应用后台填写值一致。
 pub const DEFAULT_BANGUMI_REDIRECT_URI: &str = "http://127.0.0.1:27432/callback";
 
+/// 一个资源根目录：扫描从它开始，拖入导入也落到它下面。
+///
+/// 路径本身就是标识（同一路径只能出现一次，规范化后比较），所以没有额外 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceRoot {
+    pub path: PathBuf,
+    #[serde(default = "default_root_kind")]
+    pub kind: ItemKind,
+}
+
+fn default_root_kind() -> ItemKind {
+    ItemKind::Anime
+}
+
 /// 设置页提交的输入。空字符串/null 表示「清除该配置」。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsInput {
     pub anime_root: Option<String>,
     pub game_root: Option<String>,
+    /// 多根目录列表。为 None 时沿用 `animeRoot` / `gameRoot` 两个单根字段。
+    #[serde(default)]
+    pub resource_roots: Option<Vec<ResourceRoot>>,
     pub metadata_cache_dir: Option<String>,
     pub player_path: Option<String>,
     pub player_args: Option<String>,
@@ -60,6 +79,7 @@ impl Default for SettingsInput {
         Self {
             anime_root: None,
             game_root: None,
+            resource_roots: None,
             metadata_cache_dir: None,
             player_path: None,
             player_args: None,
@@ -83,8 +103,12 @@ pub struct BangumiConfigInput {
 
 #[derive(Debug, Clone)]
 pub struct AppSettings {
+    /// 动画根目录（多根配置里第一个动画目录，保留给老调用方）。
     pub anime_root: Option<PathBuf>,
+    /// 游戏根目录（多根配置里第一个游戏目录，保留给老调用方）。
     pub game_root: Option<PathBuf>,
+    /// 全部资源根目录（扫描与导入的真实来源）。
+    pub resource_roots: Vec<ResourceRoot>,
     pub metadata_cache_dir: PathBuf,
     pub metadata_cache_dir_is_default: bool,
     pub player_path: Option<PathBuf>,
@@ -131,9 +155,81 @@ impl SettingsService {
         }
     }
 
+    /// 读取多根列表：优先 JSON；缺失或损坏时回退到旧的两个单根键。
+    fn load_resource_roots(&self) -> ApiResult<Vec<ResourceRoot>> {
+        if let Some(raw) = self.store.get(keys::RESOURCE_ROOTS)? {
+            if !raw.trim().is_empty() {
+                match serde_json::from_str::<Vec<ResourceRoot>>(&raw) {
+                    Ok(list) if !list.is_empty() => return Ok(list),
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "资源根目录配置无法解析，回退到单根设置")
+                    }
+                }
+            }
+        }
+        let mut list = Vec::new();
+        if let Some(path) = non_empty(self.store.get(keys::ANIME_ROOT)?) {
+            list.push(ResourceRoot {
+                path: PathBuf::from(path),
+                kind: ItemKind::Anime,
+            });
+        }
+        if let Some(path) = non_empty(self.store.get(keys::GAME_ROOT)?) {
+            list.push(ResourceRoot {
+                path: PathBuf::from(path),
+                kind: ItemKind::Game,
+            });
+        }
+        Ok(list)
+    }
+
+    /// 移除磁盘上已不存在的资源目录（只改配置，不碰任何文件）。
+    ///
+    /// 盘符 / 网络位置本身不可用时视为「暂时离线」（外接盘没插），**保留配置**；
+    /// 只有所在卷还在、但目录已被删掉时才移除，避免掉盘时把用户的配置清空。
+    pub fn prune_missing_roots(&self) -> ApiResult<Vec<String>> {
+        let roots = self.load_resource_roots()?;
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (keep, removed): (Vec<_>, Vec<_>) =
+            roots.into_iter().partition(|root| !is_vanished(&root.path));
+        if removed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let roots_json = serde_json::to_string(&keep)
+            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
+        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
+        let first_anime = keep
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let first_game = keep
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
+        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
+        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
+
+        Ok(removed
+            .iter()
+            .map(|root| root.path.to_string_lossy().to_string())
+            .collect())
+    }
+
     pub fn load(&self) -> ApiResult<AppSettings> {
-        let anime_root = non_empty(self.store.get(keys::ANIME_ROOT)?).map(PathBuf::from);
-        let game_root = non_empty(self.store.get(keys::GAME_ROOT)?).map(PathBuf::from);
+        let resource_roots = self.load_resource_roots()?;
+        // 单根字段保留给老调用方（文件夹一览、状态展示），取列表里同类型的第一条。
+        let anime_root = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let game_root = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
         let stored_cache = non_empty(self.store.get(keys::METADATA_CACHE_DIR)?);
 
         let is_default = stored_cache.is_none();
@@ -150,6 +246,7 @@ impl SettingsService {
         Ok(AppSettings {
             anime_root,
             game_root,
+            resource_roots,
             metadata_cache_dir,
             metadata_cache_dir_is_default: is_default,
             player_path,
@@ -349,19 +446,26 @@ impl SettingsService {
 
     /// 保存设置。全部校验通过后才落库，避免出现「一半新一半旧」的配置。
     pub fn save(&self, input: &SettingsInput) -> ApiResult<AppSettings> {
-        let anime_root = non_empty(input.anime_root.clone()).map(PathBuf::from);
-        let game_root = non_empty(input.game_root.clone()).map(PathBuf::from);
-
-        if let Some(path) = &anime_root {
-            paths::ensure_directory(path)?;
-        }
-        if let Some(path) = &game_root {
-            paths::ensure_directory(path)?;
-        }
-        if let (Some(anime), Some(game)) = (&anime_root, &game_root) {
-            // plan.md 1.2：动画根目录与游戏根目录互不为父子关系。
-            paths::ensure_disjoint_roots(anime, game)?;
-        }
+        // 多根列表优先；老前端只传单根时按单根转换成列表（并允许两根本身嵌套）。
+        let resource_roots = match &input.resource_roots {
+            Some(list) => validate_roots(list)?,
+            None => {
+                let mut list = Vec::new();
+                if let Some(path) = non_empty(input.anime_root.clone()) {
+                    list.push(ResourceRoot {
+                        path: PathBuf::from(path),
+                        kind: ItemKind::Anime,
+                    });
+                }
+                if let Some(path) = non_empty(input.game_root.clone()) {
+                    list.push(ResourceRoot {
+                        path: PathBuf::from(path),
+                        kind: ItemKind::Game,
+                    });
+                }
+                validate_roots(&list)?
+            }
+        };
 
         let cache_dir = match non_empty(input.metadata_cache_dir.clone()) {
             Some(raw) => {
@@ -391,8 +495,20 @@ impl SettingsService {
             None => None,
         };
 
-        write_optional(&*self.store, keys::ANIME_ROOT, anime_root.as_deref())?;
-        write_optional(&*self.store, keys::GAME_ROOT, game_root.as_deref())?;
+        // 多根列表落库；同时把两种类型的第一条写回旧键，保持老调用方可读。
+        let roots_json = serde_json::to_string(&resource_roots)
+            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
+        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
+        let first_anime = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let first_game = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
+        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
+        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
         write_optional(&*self.store, keys::METADATA_CACHE_DIR, cache_dir.as_deref())?;
         write_optional(&*self.store, keys::PLUGINS_DIR, plugins_dir.as_deref())?;
 
@@ -434,10 +550,45 @@ impl SettingsService {
     }
 }
 
+/// 目录应该被清理吗：目录不存在、但所在卷仍然存在。
+///
+/// 卷本身不在（外接盘拔了、网络共享断开）时返回 false，保留配置等它回来。
+fn is_vanished(path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    match path.ancestors().last() {
+        Some(volume) => volume.exists(),
+        None => false,
+    }
+}
+
 fn non_empty(value: Option<String>) -> Option<String> {
     value
         .map(|raw| raw.trim().to_string())
         .filter(|raw| !raw.is_empty())
+}
+
+/// 校验根目录列表：每个路径必须是现存目录，同一物理路径只能出现一次。
+///
+/// 不再限制两个根之间互为父子或重叠（所有者要求放开），扫描时
+/// 条目按「目录 + 过滤器」唯一，重复扫到只会更新不会重复建。
+fn validate_roots(list: &[ResourceRoot]) -> ApiResult<Vec<ResourceRoot>> {
+    let mut checked = Vec::with_capacity(list.len());
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(list.len());
+    for root in list {
+        paths::ensure_directory(&root.path)?;
+        let normalized = paths::normalized(&root.path)?;
+        if seen.contains(&normalized) {
+            return Err(AppError::Validation(format!(
+                "目录重复添加：{}",
+                root.path.display()
+            )));
+        }
+        seen.push(normalized);
+        checked.push(root.clone());
+    }
+    Ok(checked)
 }
 
 /// 校验出站代理：空串表示自动探测系统代理；非空必须是带 scheme 的地址。
@@ -522,22 +673,132 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_roots() {
+    fn allows_nested_roots() {
         let (service, base) = service();
         let game = base.join("game");
         fs::create_dir_all(base.join("anime").join("inner")).expect("dirs");
         fs::create_dir_all(&game).expect("game");
 
-        let err = service
+        // 所有者要求放开限制：两个根互为父子也允许，扫描时按条目身份去重。
+        let saved = service
             .save(&SettingsInput {
                 anime_root: Some(base.to_string_lossy().into()),
                 game_root: Some(game.to_string_lossy().into()),
-                metadata_cache_dir: None,
-                player_path: None,
+                resource_roots: None,
                 ..Default::default()
             })
-            .expect_err("父子目录应当被拒绝");
-        assert_eq!(err.code(), "roots_overlap");
+            .expect("嵌套目录应当被接受");
+        assert_eq!(saved.resource_roots.len(), 2);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn saves_multiple_roots_and_rejects_duplicates() {
+        let (service, base) = service();
+        let first = base.join("anime-a");
+        let second = base.join("anime-b");
+        fs::create_dir_all(&first).expect("first");
+        fs::create_dir_all(&second).expect("second");
+
+        let saved = service
+            .save(&SettingsInput {
+                resource_roots: Some(vec![
+                    ResourceRoot {
+                        path: first.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                    ResourceRoot {
+                        path: second.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .expect("多根保存");
+        assert_eq!(saved.resource_roots.len(), 2);
+        // 兼容字段取同类型第一条。
+        assert_eq!(saved.anime_root.as_deref(), Some(first.as_path()));
+        assert!(saved.game_root.is_none());
+
+        let err = service
+            .save(&SettingsInput {
+                resource_roots: Some(vec![
+                    ResourceRoot {
+                        path: first.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                    ResourceRoot {
+                        path: first.clone(),
+                        kind: ItemKind::Game,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .expect_err("同一路径重复添加应被拒绝");
+        assert_eq!(err.code(), "validation_error");
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn prune_drops_vanished_roots_but_keeps_offline_volumes() {
+        let (service, base) = service();
+        let alive = base.join("alive");
+        let gone = base.join("gone");
+        fs::create_dir_all(&alive).expect("alive");
+        fs::create_dir_all(&gone).expect("gone");
+        service
+            .save(&SettingsInput {
+                resource_roots: Some(vec![
+                    ResourceRoot {
+                        path: alive.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                    ResourceRoot {
+                        path: gone.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .expect("save");
+
+        fs::remove_dir_all(&gone).expect("remove gone");
+        let removed = service.prune_missing_roots().expect("prune");
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].ends_with("gone"));
+
+        let reloaded = service.load().expect("load");
+        assert_eq!(reloaded.resource_roots.len(), 1);
+        assert_eq!(reloaded.resource_roots[0].path, alive);
+
+        // 盘符本身不存在 → 视为离线，不能清。
+        assert!(!is_vanished(std::path::Path::new("Q:\\not-there")));
+        assert!(!is_vanished(&alive));
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn single_root_input_becomes_a_one_item_list() {
+        let (service, base) = service();
+        let anime = base.join("anime");
+        fs::create_dir_all(&anime).expect("anime");
+
+        let saved = service
+            .save(&SettingsInput {
+                anime_root: Some(anime.to_string_lossy().into()),
+                ..Default::default()
+            })
+            .expect("save");
+        assert_eq!(saved.resource_roots.len(), 1);
+        assert_eq!(saved.resource_roots[0].kind, ItemKind::Anime);
+        assert_eq!(saved.resource_roots[0].path, anime);
+
+        // 再读一次：列表已落库，结果一致。
+        let reloaded = service.load().expect("load");
+        assert_eq!(reloaded.resource_roots, saved.resource_roots);
 
         fs::remove_dir_all(base).ok();
     }
@@ -554,6 +815,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: Some(anime.to_string_lossy().into()),
                 game_root: Some(game.to_string_lossy().into()),
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -566,6 +828,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: Some("   ".into()),
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: Some("".into()),
                 player_path: None,
                 ..Default::default()
@@ -585,6 +848,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: Some(missing.to_string_lossy().into()),
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: None,
                 ..Default::default()
@@ -619,6 +883,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some("D:/nope/player.exe".into()),
                 ..Default::default()
@@ -632,6 +897,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some(not_exe.to_string_lossy().into()),
                 ..Default::default()
@@ -649,6 +915,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some("C:\\Windows\\System32\\where.exe".into()),
                 ..Default::default()
@@ -660,6 +927,7 @@ mod tests {
             .save(&SettingsInput {
                 anime_root: None,
                 game_root: None,
+                resource_roots: None,
                 metadata_cache_dir: None,
                 player_path: Some("".into()),
                 ..Default::default()

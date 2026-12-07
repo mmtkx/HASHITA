@@ -17,7 +17,9 @@ import {
   autoMatch,
   getSettings,
   itemCover,
+  detectCategoryDirs,
   itemCovers,
+  listCategories,
   listItems,
   listProgress,
   playNextEpisode,
@@ -28,10 +30,12 @@ import {
   subscribeAppEvents,
   trashItems,
   type ActiveSession,
+  type CategoryDirRoot,
   type ItemKind,
   type ItemSummary,
 } from '../api';
 import ClearItemsDialog from '../components/ClearItemsDialog';
+import CategoryImportDialog from '../components/CategoryImportDialog';
 import EpisodePicker from '../components/EpisodePicker';
 import IssueBanner from '../components/IssueBanner';
 import MessageBar from '../components/MessageBar';
@@ -122,6 +126,8 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   const [error, setError] = useState<string | null>(null);
   const [issues, setIssues] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  /** 扫描后发现目录里已有分类结构，弹窗询问是否导入。 */
+  const [categoryPrompt, setCategoryPrompt] = useState<CategoryDirRoot[] | null>(null);
 
   useEffect(() => {
     if (!presetShortcut) return;
@@ -345,6 +351,12 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         setItems(await listItems(kind));
       }
       setNotice(msg);
+      // 扫描后顺手看看目录里有没有现成的分类结构；只在还没有任何分类时提示一次。
+      const categories = await listCategories().catch(() => []);
+      if (categories.length === 0) {
+        const roots = await detectCategoryDirs().catch(() => []);
+        if (roots.length > 0) setCategoryPrompt(roots);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -553,10 +565,10 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         </div>
       </header>
 
-      {/* 分镜式置顶看板（仅在有条目时显示） */}
-      {!loading && items.length > 0 && (
+      {/* 分镜式置顶看板：只在过滤后仍有可见条目时显示，避免隐藏 NSFW 时回退到未过滤列表 */}
+      {!loading && visible.length > 0 && (
         <ContinueHero
-          items={visible.length > 0 ? visible : items}
+          items={visible}
           covers={covers}
           runningIds={runningIds}
           activeSessions={sessions}
@@ -753,6 +765,18 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
 
       <MessageBar message={message} onDismiss={dismissMessage} />
       <IssueBanner title="自动匹配提示" items={issues} onDismiss={() => setIssues([])} />
+
+      {categoryPrompt && (
+        <CategoryImportDialog
+          roots={categoryPrompt}
+          onClose={() => setCategoryPrompt(null)}
+          onImported={(categories, linked, messages) => {
+            setCategoryPrompt(null);
+            setNotice(`已导入 ${categories} 个分类，归类 ${linked} 个条目。`);
+            if (messages.length > 0) setIssues(messages);
+          }}
+        />
+      )}
 
       {/* 内容展示区 */}
       {loading ? (

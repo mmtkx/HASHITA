@@ -12,7 +12,7 @@
 - **播放**：支持外部播放器（PotPlayer / VLC / mpv / MPC），未配置时走系统默认关联程序；断点续播
 - **进度**：按集记录观看进度，本地保存并与 Bangumi 双向同步（冲突可批量裁决）
 - **收藏状态**：想看 / 在看 / 看过 / 搁置 / 抛弃，动画与游戏措辞分开（想看 vs 想玩）
-- **自定义分类**：独立分类页，分类即封面卡片可逐层下钻；条目与分类多对多，拖到卡片上即可归类；分类卡与分类内条目都支持拖拽排序；封面支持名称、本地图片、轮播分类内条目封面
+- **自定义分类**：独立分类页，分类即封面卡片可逐层下钻；条目与分类多对多，拖到卡片上即可归类；分类卡与分类内条目都支持拖拽排序；封面支持名称、本地图片、轮播分类内条目封面；**可直接把资源目录的层级结构导入成分类**（如 `10月新番 / 恋爱 / 某番`），并自动归类目录下已有条目
 - **维护**：孤立进度清理（删掉磁盘上已不存在集号的进度记录）、元数据缓存统计与一键清空
 - **插件**：支持 UI 插件与 WASM 能力插件
 - **隐藏相关内容**：右上角圆钮一键显示 / 隐藏成人内容，条目库与分类页共用同一开关；判定依据是 Bangumi 标记与标签，未判定的条目会在设置页列出让你人工裁定
@@ -23,6 +23,8 @@
 到 [Releases](https://github.com/mmtkx/HASHITA/releases) 下载最新的 `HASHITA_x.y.z_x64-setup.exe`，双击安装即可。
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
+
+0.0.6 起应用标识改为 `com.hashita.desktop`，与此前的版本在系统里是两个独立应用：不会覆盖安装，旧版需自行卸载，数据也不自动迁移（旧库在 `%APPDATA%\com.lagm.desktop`，需要时拷到新目录的 `data\`）。
 
 ## 环境要求
 
@@ -71,6 +73,13 @@ pnpm tauri build
 产物：`target/release/bundle/nsis/HASHITA_x.y.z_x64-setup.exe`。
 
 构建完清掉 `RUSTFLAGS`（`Remove-Item Env:RUSTFLAGS`）：它参与编译指纹，留着会让后续 `cargo` 全量重建。
+
+发版时把更新说明写进 `latest.json`，客户端的新版弹窗会直接展示：
+
+```powershell
+pwsh -File scripts/build-release.ps1 -Bundled -Notes "本次修复 …；新增 …"
+# 或者把说明放到 release-notes/v<版本>.md，脚本会自动读取
+```
 
 ## 数据存放位置
 

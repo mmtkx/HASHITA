@@ -1,6 +1,6 @@
 {
   "name": "hashita",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "private": true,
   "description": "本地动画 / 游戏库管理客户端",
   "scripts": {
