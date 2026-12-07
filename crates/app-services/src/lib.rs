@@ -6,6 +6,7 @@
 pub mod app_dirs;
 pub mod bridge;
 pub mod builtin;
+pub mod category_import;
 pub mod commands;
 pub mod cover;
 pub mod delete;

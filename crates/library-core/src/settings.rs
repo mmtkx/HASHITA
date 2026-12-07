@@ -6,6 +6,8 @@ use crate::error::Result;
 pub mod keys {
     pub const ANIME_ROOT: &str = "anime_root";
     pub const GAME_ROOT: &str = "game_root";
+    /// 多资源根目录（JSON 数组）；为空时回退到上面两个单根键。
+    pub const RESOURCE_ROOTS: &str = "resource_roots";
     pub const METADATA_CACHE_DIR: &str = "metadata_cache_dir";
     /// 外部播放器可执行文件路径（plan.md 6.4 的「用户配置的外部播放器」）。
     pub const PLAYER_PATH: &str = "player_path";

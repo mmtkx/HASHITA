@@ -3,6 +3,7 @@ import {
   ArrowUp,
   ChevronRight,
   FolderPlus,
+  FolderTree,
   Image as ImageIcon,
   Layers,
   PanelRightClose,
@@ -20,6 +21,7 @@ import {
   categoryCoverPreview,
   createCategory,
   deleteCategory,
+  detectCategoryDirs,
   getSettings,
   itemCovers,
   listCategories,
@@ -34,7 +36,8 @@ import {
   swapCategoryOrder,
   unassignItemsFromCategory,
 } from '../api';
-import type { Category, ItemCandidate, ItemKind } from '../api';
+import type { Category, CategoryDirRoot, ItemCandidate, ItemKind } from '../api';
+import CategoryImportDialog from '../components/CategoryImportDialog';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
 import NsfwToggle from '../components/NsfwToggle';
@@ -180,6 +183,8 @@ export default function CategoriesPage({ onOpen }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** 「从目录导入」的候选树。 */
+  const [categoryPrompt, setCategoryPrompt] = useState<CategoryDirRoot[] | null>(null);
 
   const currentId = path.length > 0 ? path[path.length - 1] : null;
   const current = categories.find((row) => row.id === currentId) ?? null;
@@ -823,6 +828,28 @@ export default function CategoriesPage({ onOpen }: Props) {
             type="button"
             onClick={(event) => {
               event.stopPropagation();
+              void (async () => {
+                try {
+                  const roots = await detectCategoryDirs();
+                  if (roots.length === 0) {
+                    flash('没有找到可导入的目录结构（根目录下需要有分类层级的子目录）。');
+                    return;
+                  }
+                  setCategoryPrompt(roots);
+                } catch (err) {
+                  flash(err instanceof Error ? err.message : String(err));
+                }
+              })();
+            }}
+            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--accent-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <FolderTree className="h-3.5 w-3.5" />
+            从目录导入
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
               setCreating(true);
             }}
             className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
@@ -850,6 +877,22 @@ export default function CategoriesPage({ onOpen }: Props) {
       </header>
 
       <MessageBar message={message} onDismiss={dismissMessage} />
+
+      {categoryPrompt && (
+        <CategoryImportDialog
+          roots={categoryPrompt}
+          onClose={() => setCategoryPrompt(null)}
+          onImported={(categories, linked, messages) => {
+            setCategoryPrompt(null);
+            void applyCategories(listCategories());
+            flash(
+              `已导入 ${categories} 个分类，归类 ${linked} 个条目。${
+                messages.length > 0 ? `（${messages.length} 条提示）` : ''
+              }`,
+            );
+          }}
+        />
+      )}
 
       {/* 面包屑导航（带 data-drop 拖拽整层移入） */}
       <nav className="flex flex-wrap items-center gap-1.5 text-xs" aria-label="分类路径">

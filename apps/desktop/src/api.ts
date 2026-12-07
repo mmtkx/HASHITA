@@ -63,9 +63,18 @@ export interface ScanSummary {
   messages: string[];
 }
 
+/** 一个资源根目录：扫描从它开始，拖入导入也落到它下面。路径本身就是标识。 */
+export interface ResourceRoot {
+  path: string;
+  kind: 'anime' | 'game';
+  label: string;
+}
+
 export interface Settings {
   animeRoot: string | null;
   gameRoot: string | null;
+  /** 全部资源根目录；设置页以这个列表为准。 */
+  resourceRoots: ResourceRoot[];
   metadataCacheDir: string;
   defaultMetadataCacheDir: string;
   metadataCacheDirIsDefault: boolean;
@@ -90,6 +99,8 @@ export interface Settings {
 export interface SettingsInput {
   animeRoot: string | null;
   gameRoot: string | null;
+  /** 多根目录列表；传了就以它为准，animeRoot/gameRoot 可置 null。 */
+  resourceRoots?: ResourceRoot[] | null;
   metadataCacheDir: string | null;
   playerPath: string | null;
   playerArgs: string | null;
@@ -579,8 +590,19 @@ export interface ImportReport {
 }
 
 /** 导入拖进窗口的目录 / zip；返回逐项结果。 */
-export function importDrop(paths: string[]): Promise<ImportReport> {
-  return call<ImportReport>('import_drop', { paths });
+/** 拖入前的落点候选：识别出的类型 + 可选资源目录。 */
+export interface ImportTargets {
+  kind: 'anime' | 'game' | null;
+  roots: ResourceRoot[];
+}
+
+export function importTargets(paths: string[]): Promise<ImportTargets> {
+  return call<ImportTargets>('import_targets', { paths });
+}
+
+/** `rootId` 为目标根目录路径；省略时后端取同类型的第一条。 */
+export function importDrop(paths: string[], rootId?: string | null): Promise<ImportReport> {
+  return call<ImportReport>('import_drop', { paths, rootId: rootId ?? null });
 }
 
 /** 搜索结果的条目概览（右侧预览面板）。 */
@@ -893,6 +915,47 @@ export interface Category {
   coverKind: 'title' | 'image' | 'carousel';
   /** 自定义封面文件是否存在（只有 image 类可能为 true）。 */
   hasCover: boolean;
+}
+
+/** 目录 → 分类：一个候选目录节点。 */
+export interface CategoryDirNode {
+  name: string;
+  path: string;
+  /** 相对资源根目录的层级，根下第一层为 1。 */
+  depth: number;
+  /** 名字像「10月新番」，前端默认勾选。 */
+  suggested: boolean;
+  /** 已到分类层数上限，更深的子目录没有展开。 */
+  truncated: boolean;
+  itemCount: number;
+  children: CategoryDirNode[];
+}
+
+export interface CategoryDirRoot {
+  rootPath: string;
+  rootLabel: string;
+  kind: 'anime' | 'game';
+  children: CategoryDirNode[];
+}
+
+export interface CategoryImportItem {
+  path: string;
+  name: string;
+  parentPath: string | null;
+}
+
+export interface CategoryImportResult {
+  categories: number;
+  linked: number;
+  messages: string[];
+}
+
+export function detectCategoryDirs(): Promise<CategoryDirRoot[]> {
+  return call<CategoryDirRoot[]>('detect_category_dirs');
+}
+
+export function importCategoryDirs(items: CategoryImportItem[]): Promise<CategoryImportResult> {
+  return call<CategoryImportResult>('import_category_dirs', { items });
 }
 
 export function listCategories(): Promise<Category[]> {

@@ -8,12 +8,13 @@ use tauri::State;
 use crate::dirs;
 use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
-    BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDto, CollectionDto, ConflictDto,
-    DeleteItemDto, DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ItemCandidateDto,
-    ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto, PluginEntryDto,
-    PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto,
-    ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
-    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDirRootDto, CategoryDto,
+    CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
+    DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
+    ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
+    PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto,
+    PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
@@ -414,9 +415,20 @@ pub async fn open_log_dir(services: State<'_, Arc<Services>>) -> ApiResult<()> {
 pub async fn import_drop(
     services: State<'_, Arc<Services>>,
     paths: Vec<String>,
+    root_id: Option<String>,
 ) -> ApiResult<ImportReportDto> {
     let services = Arc::clone(services.inner());
-    run_blocking(move || services.import_drop(&paths)).await
+    run_blocking(move || services.import_drop(&paths, root_id.as_deref())).await
+}
+
+/// 拖入前的落点候选：识别出的类型与可选的资源目录（前端据此决定是否弹窗）。
+#[tauri::command]
+pub async fn import_targets(
+    services: State<'_, Arc<Services>>,
+    paths: Vec<String>,
+) -> ApiResult<ImportTargetsDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.import_targets(&paths)).await
 }
 
 // ---- 搜索结果预览（M5 迭代） ----
@@ -714,6 +726,25 @@ pub async fn create_category(
 ) -> ApiResult<Vec<CategoryDto>> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.create_category(&name, parent_id.as_deref())).await
+}
+
+/// 探测资源根下的分类候选目录（每个根一棵树），供前端弹窗预览勾选。
+#[tauri::command]
+pub async fn detect_category_dirs(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Vec<CategoryDirRootDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.detect_category_dirs()).await
+}
+
+/// 把勾选的目录批量建成分类，并把目录下已有条目归类。
+#[tauri::command]
+pub async fn import_category_dirs(
+    services: State<'_, Arc<Services>>,
+    items: Vec<CategoryImportItemDto>,
+) -> ApiResult<CategoryImportResultDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.import_category_dirs(&items)).await
 }
 
 #[tauri::command]

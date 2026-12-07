@@ -196,6 +196,8 @@ return () => unlisten();
 | --- | --- | --- | --- |
 | `list_categories` | — | `Category[]` | 全量树，前端自己按 `parentId` 分组 |
 | `create_category` | `name`, `parentId?: string \| null` | `Category[]` | 上限 10000 个 / 5 层 |
+| `detect_category_dirs` | 无 | `CategoryDirRoot[]` | 探测资源根下的目录树，给出分类候选（超 5 层标记 `truncated`） |
+| `import_category_dirs` | `items: {path,name,parentPath?}[]` | `{categories,linked,messages}` | 按目录建分类并把目录下已有条目归类（最深命中优先） |
 | `rename_category` | `id`, `name` | `Category[]` | |
 | `move_category` | `id`, `parentId: string \| null`, `sortOrder: number` | `Category[]` | 改父级 / 指定序号 |
 | `move_category_beside` | `id`, `targetId`, `after: boolean` | `Category[]` | 拖拽插入用：插到目标的同级前 / 后，事务内整层重排 |
@@ -231,7 +233,8 @@ return () => unlisten();
 
 | 命令 | 参数 | 返回 | 备注 |
 | --- | --- | --- | --- |
-| `import_drop` | `paths: string[]` | `ImportReport` | 目录 / zip → 识别 → 移动到根目录 → 重扫 |
+| `import_targets` | `paths: string[]` | `ImportTargets` | 拖入前询问落点：识别类型 + 可选根目录（多个时才需要选） |
+| `import_drop` | `paths: string[]`, `rootId?: string \| null` | `ImportReport` | 目录 / zip → 识别 → 移动到指定根目录（省略取同类型第一条）→ 重扫 |
 | `metadata_cache_stats` | — | `CacheStats` | 占用、条目目录数、文件数 |
 | `clear_metadata_cache` | — | `CacheClearResult` | 只删缓存 |
 | `cleanup_orphan_progress` | — | `number` | 删「磁盘上已不存在集号」的进度行；目录不可读时跳过 |
