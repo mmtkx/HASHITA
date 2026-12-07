@@ -13,6 +13,7 @@ import {
 } from './api';
 import type { AccountInfo, UpdateCheck } from './api';
 import IssueBanner from './components/IssueBanner';
+import UpdatePrompt from './components/UpdatePrompt';
 import AppNav, { type LibraryPresetShortcut, type NavTarget } from './components/ui/AppNav';
 import WindowChrome from './components/ui/WindowChrome';
 import AccountPage from './pages/AccountPage';
@@ -59,8 +60,10 @@ export default function App() {
   const [account, setAccount] = useState<AccountInfo | null>(null);
   // 头像加载失败（外链被 CSP 拦或图片 404）时退回字母块，避免出现破图。
   const [avatarFailed, setAvatarFailed] = useState(false);
-  // 启动时的静默检查结果：只在真有新版时用一条顶栏提示呈现，不弹窗。
+  // 启动时的静默检查结果：顶栏横幅 + 首次弹窗（弹窗关闭后本次运行不再弹）。
   const [updateNotice, setUpdateNotice] = useState<UpdateCheck | null>(null);
+  /** 更新弹窗当前展示的版本；null 表示不显示。 */
+  const [updatePrompt, setUpdatePrompt] = useState<UpdateCheck | null>(null);
 
   const handleSelectTheme = useCallback(
     (nextId: string) => {
@@ -95,7 +98,10 @@ export default function App() {
     const timer = window.setTimeout(() => {
       checkUpdate()
         .then((result) => {
-          if (result.hasUpdate) setUpdateNotice(result);
+          if (result.hasUpdate) {
+            setUpdateNotice(result);
+            setUpdatePrompt(result);
+          }
         })
         .catch(() => undefined);
     }, 6000);
@@ -256,6 +262,7 @@ export default function App() {
         onOpenThemeSettings={handleOpenThemeSettings}
         updateNotice={updateNotice}
         onOpenRelease={(url) => void openExternal(url)}
+        onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
         onDismissUpdate={() => setUpdateNotice(null)}
       />
 
@@ -332,6 +339,13 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* 启动检测到新版本：弹窗确认；关闭后顶栏横幅保留，可点「详情」重开 */}
+      <UpdatePrompt
+        update={updatePrompt}
+        onClose={() => setUpdatePrompt(null)}
+        onOpenRelease={(url) => void openExternal(url)}
+      />
 
       {/* 拖入导入结果固定浮层 */}
       {(importNotice || importIssues.length > 0) && (

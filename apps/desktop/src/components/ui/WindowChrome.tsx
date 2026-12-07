@@ -15,6 +15,8 @@ interface WindowChromeProps {
   onOpenThemeSettings: () => void;
   updateNotice: UpdateCheck | null;
   onOpenRelease: (url: string) => void;
+  /** 重新打开更新详情弹窗（横幅上的「详情」）。 */
+  onOpenUpdateDetails: () => void;
   onDismissUpdate: () => void;
 }
 
@@ -34,6 +36,7 @@ export default function WindowChrome({
   onOpenThemeSettings,
   updateNotice,
   onOpenRelease,
+  onOpenUpdateDetails,
   onDismissUpdate,
 }: WindowChromeProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -104,6 +107,13 @@ export default function WindowChrome({
             <span className="font-bold text-[var(--text-primary)]">
               发现新版本 v{updateNotice.latestVersion}
             </span>
+            <button
+              type="button"
+              onClick={onOpenUpdateDetails}
+              className="clip-skew-badge border border-[var(--accent-tertiary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--accent-tertiary)] hover:bg-[var(--accent-tertiary-soft)]"
+            >
+              详情
+            </button>
             <button
               type="button"
               onClick={() => onOpenRelease(updateNotice.releaseUrl)}

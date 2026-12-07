@@ -74,6 +74,13 @@ pnpm tauri build
 
 构建完清掉 `RUSTFLAGS`（`Remove-Item Env:RUSTFLAGS`）：它参与编译指纹，留着会让后续 `cargo` 全量重建。
 
+发版时把更新说明写进 `latest.json`，客户端的新版弹窗会直接展示：
+
+```powershell
+pwsh -File scripts/build-release.ps1 -Bundled -Notes "本次修复 …；新增 …"
+# 或者把说明放到 release-notes/v<版本>.md，脚本会自动读取
+```
+
 ## 数据存放位置
 
 发布版把应用数据放在**安装目录的 `data\`** 下，整个安装目录拷走即可迁移到另一台机器：
