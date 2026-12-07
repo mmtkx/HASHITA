@@ -24,6 +24,8 @@
 
 系统需 Windows 10 / 11 并具备 WebView2（Win11 自带，Win10 多数已预装；缺失时[手动安装](https://developer.microsoft.com/microsoft-edge/webview2/)）。
 
+0.0.6 起应用标识改为 `com.hashita.desktop`，与此前的版本在系统里是两个独立应用：不会覆盖安装，旧版需自行卸载，数据也不自动迁移（旧库在 `%APPDATA%\com.lagm.desktop`，需要时拷到新目录的 `data\`）。
+
 ## 环境要求
 
 | 依赖 | 版本 | 说明 |
