@@ -260,6 +260,11 @@ export function saveSettings(input: SettingsInput): Promise<Settings> {
   return call<Settings>('save_settings', { input });
 }
 
+/** 清理配置里已不存在的资源目录（只改配置，不删文件）；返回被移除的路径。 */
+export function pruneResourceRoots(): Promise<string[]> {
+  return call<string[]>('prune_resource_roots');
+}
+
 export function scanLibrary(): Promise<ScanSummary> {
   return call<ScanSummary>('scan_library');
 }
@@ -935,7 +940,8 @@ export interface CategoryDirRoot {
   rootPath: string;
   rootLabel: string;
   kind: 'anime' | 'game';
-  children: CategoryDirNode[];
+  /** 根目录本身作为一级分类节点（depth 为 1）。 */
+  node: CategoryDirNode;
 }
 
 export interface CategoryImportItem {

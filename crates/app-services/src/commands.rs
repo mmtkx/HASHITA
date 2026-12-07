@@ -49,16 +49,23 @@ pub async fn save_settings(
     let (dto, roots_changed) = run_blocking(move || {
         let before = worker.get_settings()?;
         let after = worker.save_settings(&input)?;
-        // 只有「根目录」变化才值得重扫：改播放器路径、插件目录都不需要。
-        let changed = before.anime_root != after.anime_root || before.game_root != after.game_root;
+        // 只有「根目录列表」变化才值得重扫：改播放器路径、插件目录都不需要。
+        let changed = before.resource_roots != after.resource_roots;
         Ok((after, changed))
     })
     .await?;
 
-    if roots_changed && (dto.anime_root.is_some() || dto.game_root.is_some()) {
+    if roots_changed && !dto.resource_roots.is_empty() {
         services.spawn_auto_import();
     }
     Ok(dto)
+}
+
+/// 清理配置里已不存在的资源目录（只改配置，不删文件）；返回被移除的路径。
+#[tauri::command]
+pub async fn prune_resource_roots(services: State<'_, Arc<Services>>) -> ApiResult<Vec<String>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.prune_resource_roots()).await
 }
 
 #[tauri::command]

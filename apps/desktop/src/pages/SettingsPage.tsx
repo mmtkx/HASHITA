@@ -31,6 +31,7 @@ import {
   pluginList,
   pluginSetEnabled,
   pluginUninstall,
+  pruneResourceRoots,
   rescanNsfw,
   saveSettings,
   setItemNsfw,
@@ -126,6 +127,7 @@ export default function SettingsPage({
   const [settings, setSettings] = useState<Settings | null>(null);
   /** 资源根目录列表：扫描与拖入导入都以它为准。 */
   const [roots, setRoots] = useState<ResourceRoot[]>([]);
+  const [pruning, setPruning] = useState(false);
   const [cacheDir, setCacheDir] = useState('');
   const [pluginsDir, setPluginsDir] = useState('');
   const [playerPath, setPlayerPath] = useState('');
@@ -579,6 +581,26 @@ export default function SettingsPage({
     }
   }
 
+  /** 清理磁盘上已经删掉的资源目录；外接盘未连接时会保留。 */
+  async function handlePruneRoots() {
+    setPruning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const removed = await pruneResourceRoots();
+      const data = await getSettings();
+      setSettings(data);
+      setRoots(data.resourceRoots ?? []);
+      setNotice(
+        removed.length > 0 ? `已移除 ${removed.length} 个不存在的目录。` : '没有发现不存在的目录。',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPruning(false);
+    }
+  }
+
   function handlePick(target: PickerTarget, path: string) {
     if (target === 'player') setPlayerPath(path);
     else if (target === 'cache') setCacheDir(path);
@@ -738,6 +760,16 @@ export default function SettingsPage({
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   添加游戏目录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePruneRoots()}
+                  disabled={pruning}
+                  title="移除磁盘上已经不存在的目录（外接盘未连接时会保留）"
+                  className="clip-chamfer-sm flex items-center gap-1.5 border border-[var(--border-subtle)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--accent-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${pruning ? 'animate-spin' : ''}`} />
+                  清理不存在的目录
                 </button>
               </div>
             </ChamferBox>

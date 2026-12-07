@@ -36,14 +36,15 @@ export default function ImportTargetDialog({
       onOpenChange={(next) => {
         if (!next) onCancel();
       }}
-      title="导入到哪个目录？"
+      title="确认导入"
       subtitle={`${count} 个来源${targets.kind ? ` · 识别为${targets.kind === 'anime' ? '动画' : '游戏'}` : ''}`}
       tag="IMPORT // 02"
       tone="primary"
     >
       <div className="flex flex-col gap-3">
         <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-          本次拖入的内容会被移动到所选目录下面，之后自动扫描入库。
+          导入会把源文件<strong>移动</strong>到下面选中的目录（不是复制），然后自动扫描入库。
+          请确认目标目录：
         </p>
         <div className="max-h-[36vh] space-y-2 overflow-y-auto">
           {targets.roots.map((root) => {

@@ -1,11 +1,12 @@
 //! 目录 → 分类导入：探测资源根下的「分类候选目录」，并按层级建分类、归类已有条目。
 //!
 //! 判定规则（与产品约定一致）：
-//! - 一个目录若**还有子目录**、且**自己不直接放媒体**（视频 / exe）→ 视为分类候选；
-//! - 直接装着媒体的目录 → 视为条目目录，不再下钻；
-//! - 层级受 `MAX_CATEGORY_DEPTH` 限制，到顶后标记 `truncated`，由前端提醒用户调整目录结构。
+//! - **资源根目录本身也作为一级分类**（如「Animation」「Game」），其下条目默认归到它；
+//! - 子目录若**还有子目录**、且**自己不直接放媒体**、且**不是已入库条目所在的目录** → 分类候选；
+//! - 直接装着媒体的目录、或已被扫描成条目的目录 → 视为条目，不再下钻；
+//! - 层级受 `MAX_CATEGORY_DEPTH` 限制（根为 1），到顶后标记 `truncated`，由前端提醒用户调整目录结构。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,51 +24,65 @@ const MEDIA_EXTS: &[&str] = &[
     "mpeg", "exe",
 ];
 
-/// 探测所有资源根下的分类候选树；没有任何候选的根会被过滤掉。
-pub fn detect(roots: &[ResourceRoot], items: &[String]) -> Vec<CategoryDirRootDto> {
-    roots
+/// 探测所有资源根下的分类候选树；根目录本身是 `depth = 1` 的节点。
+pub fn detect(roots: &[ResourceRoot], library: &[LibraryItem]) -> Vec<CategoryDirRootDto> {
+    let folders: Vec<String> = library
         .iter()
-        .filter_map(|root| {
-            let children = walk(&root.path, 1, items);
-            if children.is_empty() {
-                return None;
-            }
-            let label = root
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| root.path.to_string_lossy().to_string());
-            Some(CategoryDirRootDto {
-                root_path: root.path.to_string_lossy().to_string(),
-                root_label: label,
-                kind: root.kind.as_str().to_owned(),
+        .map(|item| normalize(&item.folder_path))
+        .collect();
+    let known: HashSet<String> = folders.iter().cloned().collect();
+
+    let mut result = Vec::new();
+    for root in roots {
+        let label = root
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| root.path.to_string_lossy().to_string());
+        let children = walk(&root.path, 2, &folders, &known);
+        let item_count = count_items(&root.path, &folders);
+        // 既没有条目也没有子分类的根没有导入价值，跳过。
+        if item_count == 0 && children.is_empty() {
+            continue;
+        }
+        result.push(CategoryDirRootDto {
+            root_path: root.path.to_string_lossy().to_string(),
+            root_label: label.clone(),
+            kind: root.kind.as_str().to_owned(),
+            node: CategoryDirNodeDto {
+                name: label,
+                path: root.path.to_string_lossy().to_string(),
+                depth: 1,
+                suggested: false,
+                truncated: false,
+                item_count,
                 children,
-            })
-        })
-        .collect()
+            },
+        });
+    }
+    result
 }
 
-/// 递归收集候选目录；`depth` 是当前目录将被建成分类时的层级。
-fn walk(dir: &Path, depth: i64, items: &[String]) -> Vec<CategoryDirNodeDto> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-        .map(|entry| entry.path())
-        .collect();
-    dirs.sort_by_key(|path| path.file_name().map(|name| name.to_ascii_lowercase()));
-
+/// 递归收集子目录里的候选分类；`depth` 是该目录被建成分类时的层级。
+fn walk(
+    dir: &Path,
+    depth: i64,
+    items: &[String],
+    known: &HashSet<String>,
+) -> Vec<CategoryDirNodeDto> {
     let mut nodes = Vec::new();
-    for child in dirs {
+    for child in subdirs(dir) {
+        let normalized = normalize(&child.to_string_lossy());
+        // 已入库条目所在的目录（如 [VCB-Studio] K-ON!）不是分类，哪怕它还有子目录。
+        if known.contains(&normalized) {
+            continue;
+        }
         // 直接放媒体的是条目目录，不是分类。
         if has_direct_media(&child) {
             continue;
         }
         let child_dirs = subdirs(&child);
         if child_dirs.is_empty() {
-            // 空目录或只有文件（非媒体）：没有可组织的分类层级。
             continue;
         }
 
@@ -76,12 +91,16 @@ fn walk(dir: &Path, depth: i64, items: &[String]) -> Vec<CategoryDirNodeDto> {
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
         let at_limit = depth >= MAX_CATEGORY_DEPTH;
-        // 到上限时，只有当下一层还存在候选目录才算「被截断」，避免对纯条目目录误报。
-        let truncated = at_limit && child_dirs.iter().any(|sub| !has_direct_media(sub));
+        // 到上限时，只有下一层还存在「既不是条目、也不直接放媒体」的目录才算被截断。
+        let truncated = at_limit
+            && child_dirs.iter().any(|sub| {
+                let key = normalize(&sub.to_string_lossy());
+                !known.contains(&key) && !has_direct_media(sub)
+            });
         let children = if at_limit {
             Vec::new()
         } else {
-            walk(&child, depth + 1, items)
+            walk(&child, depth + 1, items, known)
         };
 
         nodes.push(CategoryDirNodeDto {
@@ -98,7 +117,7 @@ fn walk(dir: &Path, depth: i64, items: &[String]) -> Vec<CategoryDirNodeDto> {
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir)
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
@@ -106,7 +125,9 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
                 .map(|entry| entry.path())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    dirs.sort_by_key(|path| path.file_name().map(|name| name.to_ascii_lowercase()));
+    dirs
 }
 
 fn has_direct_media(dir: &Path) -> bool {
@@ -154,10 +175,7 @@ fn count_items(dir: &Path, items: &[String]) -> usize {
     let prefix = normalize(&dir.to_string_lossy());
     items
         .iter()
-        .filter(|folder| {
-            let folder = normalize(folder);
-            folder.starts_with(&prefix)
-        })
+        .filter(|folder| folder.starts_with(&prefix))
         .count()
 }
 

@@ -565,10 +565,10 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         </div>
       </header>
 
-      {/* 分镜式置顶看板（仅在有条目时显示） */}
-      {!loading && items.length > 0 && (
+      {/* 分镜式置顶看板：只在过滤后仍有可见条目时显示，避免隐藏 NSFW 时回退到未过滤列表 */}
+      {!loading && visible.length > 0 && (
         <ContinueHero
-          items={visible.length > 0 ? visible : items}
+          items={visible}
           covers={covers}
           runningIds={runningIds}
           activeSessions={sessions}

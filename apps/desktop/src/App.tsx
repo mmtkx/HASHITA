@@ -181,12 +181,7 @@ export default function App() {
           setImporting(false);
           return;
         }
-        if (targets.roots.length === 1) {
-          setImporting(false);
-          await runImport(paths, targets.roots[0].path);
-          return;
-        }
-        // 多个候选：弹窗让用户选具体落到哪个目录。
+        // 无论候选多少都先确认：拖入即搬运不可逆，必须让用户点头并看清目标目录。
         setImporting(false);
         setImportChoice({ paths, targets });
       } catch (err) {

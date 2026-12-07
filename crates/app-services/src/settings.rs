@@ -184,6 +184,41 @@ impl SettingsService {
         Ok(list)
     }
 
+    /// 移除磁盘上已不存在的资源目录（只改配置，不碰任何文件）。
+    ///
+    /// 盘符 / 网络位置本身不可用时视为「暂时离线」（外接盘没插），**保留配置**；
+    /// 只有所在卷还在、但目录已被删掉时才移除，避免掉盘时把用户的配置清空。
+    pub fn prune_missing_roots(&self) -> ApiResult<Vec<String>> {
+        let roots = self.load_resource_roots()?;
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (keep, removed): (Vec<_>, Vec<_>) =
+            roots.into_iter().partition(|root| !is_vanished(&root.path));
+        if removed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let roots_json = serde_json::to_string(&keep)
+            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
+        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
+        let first_anime = keep
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let first_game = keep
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
+        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
+        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
+
+        Ok(removed
+            .iter()
+            .map(|root| root.path.to_string_lossy().to_string())
+            .collect())
+    }
+
     pub fn load(&self) -> ApiResult<AppSettings> {
         let resource_roots = self.load_resource_roots()?;
         // 单根字段保留给老调用方（文件夹一览、状态展示），取列表里同类型的第一条。
@@ -515,6 +550,19 @@ impl SettingsService {
     }
 }
 
+/// 目录应该被清理吗：目录不存在、但所在卷仍然存在。
+///
+/// 卷本身不在（外接盘拔了、网络共享断开）时返回 false，保留配置等它回来。
+fn is_vanished(path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    match path.ancestors().last() {
+        Some(volume) => volume.exists(),
+        None => false,
+    }
+}
+
 fn non_empty(value: Option<String>) -> Option<String> {
     value
         .map(|raw| raw.trim().to_string())
@@ -689,6 +737,45 @@ mod tests {
             })
             .expect_err("同一路径重复添加应被拒绝");
         assert_eq!(err.code(), "validation_error");
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn prune_drops_vanished_roots_but_keeps_offline_volumes() {
+        let (service, base) = service();
+        let alive = base.join("alive");
+        let gone = base.join("gone");
+        fs::create_dir_all(&alive).expect("alive");
+        fs::create_dir_all(&gone).expect("gone");
+        service
+            .save(&SettingsInput {
+                resource_roots: Some(vec![
+                    ResourceRoot {
+                        path: alive.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                    ResourceRoot {
+                        path: gone.clone(),
+                        kind: ItemKind::Anime,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .expect("save");
+
+        fs::remove_dir_all(&gone).expect("remove gone");
+        let removed = service.prune_missing_roots().expect("prune");
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].ends_with("gone"));
+
+        let reloaded = service.load().expect("load");
+        assert_eq!(reloaded.resource_roots.len(), 1);
+        assert_eq!(reloaded.resource_roots[0].path, alive);
+
+        // 盘符本身不存在 → 视为离线，不能清。
+        assert!(!is_vanished(std::path::Path::new("Q:\\not-there")));
+        assert!(!is_vanished(&alive));
 
         fs::remove_dir_all(base).ok();
     }

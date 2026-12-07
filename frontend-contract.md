@@ -196,8 +196,9 @@ return () => unlisten();
 | --- | --- | --- | --- |
 | `list_categories` | — | `Category[]` | 全量树，前端自己按 `parentId` 分组 |
 | `create_category` | `name`, `parentId?: string \| null` | `Category[]` | 上限 10000 个 / 5 层 |
-| `detect_category_dirs` | 无 | `CategoryDirRoot[]` | 探测资源根下的目录树，给出分类候选（超 5 层标记 `truncated`） |
+| `detect_category_dirs` | 无 | `CategoryDirRoot[]` | 探测资源根下的目录树，给出分类候选（根目录即一级分类，超 5 层标记 `truncated`） |
 | `import_category_dirs` | `items: {path,name,parentPath?}[]` | `{categories,linked,messages}` | 按目录建分类并把目录下已有条目归类（最深命中优先） |
+| `prune_resource_roots` | 无 | `string[]` | 移除磁盘上已不存在的资源目录（掉盘时保留）；返回被移除的路径 |
 | `rename_category` | `id`, `name` | `Category[]` | |
 | `move_category` | `id`, `parentId: string \| null`, `sortOrder: number` | `Category[]` | 改父级 / 指定序号 |
 | `move_category_beside` | `id`, `targetId`, `after: boolean` | `Category[]` | 拖拽插入用：插到目标的同级前 / 后，事务内整层重排 |

@@ -131,6 +131,14 @@ fn main() {
 
             let services = Services::new_with_cache_root(&dirs.db(), dirs.cache_root())
                 .map_err(|err| std::io::Error::other(format!("初始化服务失败：{err}")))?;
+            // 启动时顺手清掉磁盘上已删除的资源目录（掉盘的情况会保留配置）。
+            match services.prune_resource_roots() {
+                Ok(removed) if !removed.is_empty() => {
+                    tracing::info!(count = removed.len(), "启动时移除了不存在的资源目录")
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "启动清理资源目录失败"),
+            }
             tracing::info!(db = %dirs.db().display(), "数据库就绪");
 
             bridge::spawn_event_bridge(handle, services.bus().clone());
@@ -190,6 +198,7 @@ fn main() {
             commands::import_targets,
             commands::detect_category_dirs,
             commands::import_category_dirs,
+            commands::prune_resource_roots,
             commands::list_progress,
             commands::set_progress,
             commands::set_collection,

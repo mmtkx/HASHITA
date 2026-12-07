@@ -1,4 +1,4 @@
-import { AlertTriangle, FolderTree } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import { importCategoryDirs } from '../api';
@@ -37,7 +37,7 @@ export default function CategoryImportDialog({
   const flat = useMemo(
     () =>
       flatten(
-        roots.flatMap((root) => root.children),
+        roots.map((root) => root.node),
         null,
         [],
       ),
@@ -46,7 +46,8 @@ export default function CategoryImportDialog({
   const byPath = useMemo(() => new Map(flat.map((item) => [item.node.path, item])), [flat]);
 
   const [selected, setSelected] = useState<Set<string>>(() => {
-    const next = new Set<string>();
+    // 根目录默认选中（整体建一个一级分类），季度命名的子目录也默认选中。
+    const next = new Set<string>(roots.map((root) => root.node.path));
     for (const { node } of flat) {
       if (!node.suggested) continue;
       let current: FlatNode | undefined = byPath.get(node.path);
@@ -139,22 +140,13 @@ export default function CategoryImportDialog({
         <div className="clip-chamfer-sm max-h-[42vh] overflow-y-auto border border-[var(--border-subtle)] bg-[var(--bg-deep)] p-2">
           {roots.map((root) => (
             <div key={root.rootPath} className="mb-2">
-              <div className="flex items-center gap-2 px-2 py-1 text-[11px] font-bold text-[var(--text-muted)]">
-                <FolderTree className="h-3.5 w-3.5" />
-                {root.rootLabel}
-                <span className="font-mono-tech text-[10px] opacity-70">
-                  {root.kind === 'anime' ? '动画' : '游戏'}
-                </span>
-              </div>
-              {root.children.map((node) => (
-                <NodeRow
-                  key={node.path}
-                  node={node}
-                  selected={selected}
-                  onToggle={toggle}
-                  disabled={busy}
-                />
-              ))}
+              <NodeRow
+                node={root.node}
+                kind={root.kind}
+                selected={selected}
+                onToggle={toggle}
+                disabled={busy}
+              />
             </div>
           ))}
         </div>
@@ -190,11 +182,14 @@ export default function CategoryImportDialog({
 
 function NodeRow({
   node,
+  kind,
   selected,
   onToggle,
   disabled,
 }: {
   node: CategoryDirNode;
+  /** 只有根节点带类型标签。 */
+  kind?: 'anime' | 'game';
   selected: Set<string>;
   onToggle: (path: string) => void;
   disabled: boolean;
@@ -216,6 +211,11 @@ function NodeRow({
           className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
         />
         <span className="min-w-0 flex-1 truncate font-bold">{node.name}</span>
+        {kind && (
+          <span className="font-mono-tech text-[10px] opacity-70">
+            {kind === 'anime' ? '动画' : '游戏'}
+          </span>
+        )}
         {node.itemCount > 0 && (
           <span className="clip-skew-badge bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
             {node.itemCount}

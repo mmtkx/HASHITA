@@ -497,10 +497,20 @@ impl Services {
 
     /// 扫描两个根目录。已配置的根目录才会被扫描，未配置的给出提示而不是报错。
     pub fn scan(&self) -> ApiResult<ScanSummaryDto> {
+        // 先清掉磁盘上已经不存在的资源目录，避免每次扫描都对着死路径报错。
+        let removed_roots = self.settings.prune_missing_roots()?;
         let settings = self.settings.load()?;
         let mut messages = Vec::new();
         let mut anime_report: Option<ScanReport> = None;
         let mut game_report: Option<ScanReport> = None;
+
+        if !removed_roots.is_empty() {
+            messages.push(format!(
+                "已移除 {} 个不存在的资源目录：{}",
+                removed_roots.len(),
+                removed_roots.join("、")
+            ));
+        }
 
         if settings.resource_roots.is_empty() {
             messages.push("尚未配置资源目录，已跳过扫描".to_owned());
@@ -697,21 +707,25 @@ impl Services {
 
     // ---- 用户自定义分类 ----
 
+    /// 清理配置里已不存在的资源目录（只改配置，不删任何文件）；返回被移除的路径。
+    pub fn prune_resource_roots(&self) -> ApiResult<Vec<String>> {
+        let removed = self.settings.prune_missing_roots()?;
+        if !removed.is_empty() {
+            tracing::info!(count = removed.len(), "已移除不存在的资源目录");
+        }
+        Ok(removed)
+    }
+
     /// 平铺返回全部分类（含层级与条目数），树结构由前端按 `parentId` 组。
     pub fn list_categories(&self) -> ApiResult<Vec<CategoryDto>> {
         self.category_dtos()
     }
 
-    /// 探测资源根下的分类候选目录（目录树 → 分类树预览）。
+    /// 探测资源根下的分类候选目录（根目录本身是一级分类）。
     pub fn detect_category_dirs(&self) -> ApiResult<Vec<CategoryDirRootDto>> {
         let settings = self.settings.load()?;
-        let folders: Vec<String> = self
-            .repo
-            .list_items(None)?
-            .into_iter()
-            .map(|item| item.folder_path)
-            .collect();
-        Ok(category_import::detect(&settings.resource_roots, &folders))
+        let library = self.repo.list_items(None)?;
+        Ok(category_import::detect(&settings.resource_roots, &library))
     }
 
     /// 把用户勾选的目录批量建成分类，并把目录下已有条目归类。
@@ -3795,8 +3809,12 @@ mod tests {
 
         let tree = services.detect_category_dirs().expect("detect");
         assert_eq!(tree.len(), 1);
-        let top = &tree[0].children[0];
+        // 根目录本身是一级分类。
+        assert_eq!(tree[0].node.depth, 1);
+        assert_eq!(tree[0].node.name, "anime");
+        let top = &tree[0].node.children[0];
         assert_eq!(top.name, "10月新番");
+        assert_eq!(top.depth, 2);
         assert!(top.suggested, "季度目录应被标记为推荐");
         assert_eq!(top.children.len(), 1);
         assert_eq!(top.children[0].name, "恋爱");
@@ -3855,7 +3873,8 @@ mod tests {
             .expect("roots");
 
         let tree = services.detect_category_dirs().expect("detect");
-        let mut node = &tree[0].children[0];
+        // 根目录是第 1 层，向下最多展开到第 5 层。
+        let mut node = &tree[0].node;
         let mut depth = 1;
         while let Some(child) = node.children.first() {
             node = child;

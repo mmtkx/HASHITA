@@ -40,7 +40,7 @@ pub struct SettingsDto {
 }
 
 /// 一个资源根目录。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceRootDto {
     /// 绝对路径，同时充当标识（同一路径只允许出现一次）。
@@ -77,14 +77,15 @@ pub struct CategoryDirNodeDto {
     pub children: Vec<CategoryDirNodeDto>,
 }
 
-/// 一个资源根目录下的分类候选树。
+/// 一个资源根目录下的分类候选树。根目录本身也是一级分类节点（`node`）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CategoryDirRootDto {
     pub root_path: String,
     pub root_label: String,
     pub kind: String,
-    pub children: Vec<CategoryDirNodeDto>,
+    /// 根目录对应的分类节点，`depth` 为 1。
+    pub node: CategoryDirNodeDto,
 }
 
 /// 导入分类时提交的一项；`parentPath` 指向同一批里已选的父目录。
