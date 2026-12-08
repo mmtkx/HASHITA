@@ -10,9 +10,11 @@ import StatusBadge from '../components/ui/StatusBadge';
 
 interface Props {
   onChanged?: () => void;
+  /** 账号资料刷新成功时同步给 App，保证侧栏卡片与这里一致。 */
+  onAccountLoaded?: (account: AccountInfo) => void;
 }
 
-export default function AccountPage({ onChanged }: Props) {
+export default function AccountPage({ onChanged, onAccountLoaded }: Props) {
   const [status, setStatus] = useState<BangumiStatus | null>(null);
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -33,8 +35,11 @@ export default function AccountPage({ onChanged }: Props) {
         return;
       }
       try {
-        setAccount(await bangumiAccount());
+        const info = await bangumiAccount();
+        setAccount(info);
         setAvatarFailed(false);
+        // 侧栏卡片用的是 App 里的同一份数据，这里成功拉到就顺手同步过去。
+        onAccountLoaded?.(info);
       } catch (err) {
         setAccount(null);
         setError(err instanceof Error ? err.message : String(err));
@@ -44,7 +49,7 @@ export default function AccountPage({ onChanged }: Props) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onAccountLoaded]);
 
   useEffect(() => {
     void load();
@@ -122,6 +127,12 @@ export default function AccountPage({ onChanged }: Props) {
                 UID {account.id ?? '—'}
                 {account.expiresAt ? ` · token 到期 ${account.expiresAt}` : ''}
               </div>
+              {account.offline && (
+                <div className="text-[11px] leading-relaxed text-[var(--accent-tertiary)]">
+                  当前没连上
+                  Bangumi（断网或未开代理），显示的是上次缓存的资料；连上后点「刷新资料」即可更新。
+                </div>
+              )}
             </div>
           </div>
         ) : loading ? (

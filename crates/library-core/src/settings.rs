@@ -23,6 +23,8 @@ pub mod keys {
     pub const BANGUMI_REDIRECT_URI: &str = "bangumi_redirect_uri";
     /// 出站代理（如 `http://127.0.0.1:7890`）；空表示自动探测系统代理。
     pub const BANGUMI_PROXY: &str = "bangumi_proxy";
+    /// 最近一次成功拉取到的账号资料（JSON）；断网时用它兜底侧栏卡片。
+    pub const BANGUMI_ACCOUNT_CACHE: &str = "bangumi_account_cache";
 
     /// 插件根目录；空表示使用默认位置（应用数据目录下的 plugins）。
     pub const PLUGINS_DIR: &str = "plugins_dir";

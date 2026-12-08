@@ -172,6 +172,20 @@ export default function App() {
     reloadAccount();
   }, [reloadAccount]);
 
+  // 回到窗口 / 切回前台时重读账号：开代理后不必重启，切一下窗口卡片就会更新。
+  useEffect(() => {
+    const onFocus = () => reloadAccount();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') reloadAccount();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [reloadAccount]);
+
   /** 真正执行导入：落到用户选定的根目录。 */
   const runImport = useCallback(
     async (paths: string[], rootId: string) => {
@@ -386,7 +400,15 @@ export default function App() {
               />
             )}
             {view.name === 'sync' && <SyncPage />}
-            {view.name === 'account' && <AccountPage onChanged={reloadAccount} />}
+            {view.name === 'account' && (
+              <AccountPage
+                onChanged={reloadAccount}
+                onAccountLoaded={(info) => {
+                  setAccount(info);
+                  setAvatarFailed(false);
+                }}
+              />
+            )}
             {view.name === 'settings' && (
               <SettingsPage
                 activeThemeId={themeId}

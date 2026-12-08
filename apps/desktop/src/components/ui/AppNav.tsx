@@ -70,6 +70,7 @@ export default function AppNav({
 }: AppNavProps) {
   const displayName = account?.nickname?.trim() || account?.username || null;
   const fallbackLetter = displayName ? displayName.slice(0, 1).toUpperCase() : 'H';
+  const uidLabel = account?.id ? `UID ${account.id}` : '已授权 Bangumi';
 
   return (
     <aside className="flex w-60 shrink-0 flex-col justify-between border-r border-[var(--border-subtle)] bg-[var(--chrome-bg)] p-3">
@@ -98,11 +99,21 @@ export default function AppNav({
           <div className="min-w-0 flex-1">
             {account?.authorized ? (
               <>
-                <div className="truncate text-sm font-bold text-[var(--text-primary)] group-hover:text-[var(--accent-secondary)]">
-                  {displayName ?? `UID ${account.id ?? ''}`}
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-sm font-bold text-[var(--text-primary)] group-hover:text-[var(--accent-secondary)]">
+                    {displayName ?? uidLabel}
+                  </span>
+                  {account.offline && (
+                    <span
+                      title="没连上 Bangumi，显示的是上次缓存的资料；打开代理后会自动刷新"
+                      className="shrink-0 border border-[var(--border-subtle)] px-1 py-px text-[9px] font-bold text-[var(--text-muted)]"
+                    >
+                      离线
+                    </span>
+                  )}
                 </div>
                 <div className="font-mono-tech truncate text-[11px] text-[var(--text-muted)]">
-                  {account.username ? `@${account.username}` : `UID ${account.id ?? ''}`}
+                  {account.username ? `@${account.username}` : uidLabel}
                 </div>
               </>
             ) : (

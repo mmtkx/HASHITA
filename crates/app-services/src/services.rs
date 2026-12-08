@@ -2839,6 +2839,9 @@ impl Services {
     }
 
     /// 当前登录账号的资料（昵称、头像、ID）；未授权时返回 authorized=false。
+    ///
+    /// 有 token 但网络不通（未开代理 / 断网）时**不再报错**：用上次缓存的资料兜底并标记
+    /// `offline = true`，否则侧栏卡片会误显示成「未授权」，与账号页的状态自相矛盾。
     pub async fn bangumi_account(&self) -> ApiResult<AccountDto> {
         let token = self.token_store.load()?;
         let Some(token) = token else {
@@ -2849,20 +2852,56 @@ impl Services {
                 nickname: None,
                 avatar_url: None,
                 expires_at: None,
+                offline: false,
             });
         };
-        let profile = self.client.fetch_me().await.map_err(|err| {
-            tracing::warn!(error = %err, "读取 Bangumi 账号资料失败");
-            err
-        })?;
-        Ok(AccountDto {
-            authorized: true,
-            id: Some(profile.id),
-            username: Some(profile.username),
-            nickname: Some(profile.nickname),
-            avatar_url: profile.avatar_url,
-            expires_at: token.expires_at,
-        })
+        match self.client.fetch_me().await {
+            Ok(profile) => {
+                let cached = crate::settings::CachedAccount {
+                    id: profile.id,
+                    username: profile.username.clone(),
+                    nickname: profile.nickname.clone(),
+                    avatar_url: profile.avatar_url.clone(),
+                };
+                if let Err(err) = self.settings.save_cached_account(&cached) {
+                    tracing::warn!(error = %err, "缓存账号资料失败");
+                }
+                Ok(AccountDto {
+                    authorized: true,
+                    id: Some(profile.id),
+                    username: Some(profile.username),
+                    nickname: Some(profile.nickname),
+                    avatar_url: profile.avatar_url,
+                    expires_at: token.expires_at,
+                    offline: false,
+                })
+            }
+            // token 已失效：如实回报未授权，避免 UI 一直显示旧账号。
+            Err(bangumi_sync::SyncError::NotAuthorized) => Ok(AccountDto {
+                authorized: false,
+                id: None,
+                username: None,
+                nickname: None,
+                avatar_url: None,
+                expires_at: None,
+                offline: false,
+            }),
+            Err(err) => {
+                tracing::warn!(error = %err, "读取 Bangumi 账号资料失败，改用缓存资料");
+                let cached = self.settings.load_cached_account()?;
+                Ok(AccountDto {
+                    authorized: true,
+                    id: cached.as_ref().map(|account| account.id),
+                    username: cached.as_ref().map(|account| account.username.clone()),
+                    nickname: cached.as_ref().map(|account| account.nickname.clone()),
+                    avatar_url: cached
+                        .as_ref()
+                        .and_then(|account| account.avatar_url.clone()),
+                    expires_at: token.expires_at,
+                    offline: true,
+                })
+            }
+        }
     }
 
     /// 搜索结果的右侧预览：条目概览 + 标签 + 关联条目 + 封面。
