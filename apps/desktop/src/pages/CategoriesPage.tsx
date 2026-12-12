@@ -5,6 +5,7 @@ import {
   FolderPlus,
   FolderTree,
   Image as ImageIcon,
+  Inbox,
   Layers,
   PanelRightClose,
   PanelRightOpen,
@@ -27,6 +28,7 @@ import {
   listCategories,
   listCategoryCandidates,
   listCategoryItems,
+  listUncategorizedItems,
   moveCategory,
   moveCategoryBeside,
   moveCategoryItem,
@@ -39,6 +41,7 @@ import {
 import type { Category, CategoryDirRoot, ItemCandidate, ItemKind } from '../api';
 import CategoryImportDialog from '../components/CategoryImportDialog';
 import MessageBar from '../components/MessageBar';
+import UnclassifiedDialog from '../components/UnclassifiedDialog';
 import type { MessageContent } from '../components/MessageBar';
 import NsfwToggle from '../components/NsfwToggle';
 import StatusBadge from '../components/ui/StatusBadge';
@@ -185,12 +188,19 @@ export default function CategoriesPage({ onOpen }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
   /** 「从目录导入」的候选树。 */
   const [categoryPrompt, setCategoryPrompt] = useState<CategoryDirRoot[] | null>(null);
+  /** 「未分类」节点：未归入任何分类的条目与弹窗开关。 */
+  const [unclassified, setUnclassified] = useState<ItemCandidate[]>([]);
+  const [unclassifiedOpen, setUnclassifiedOpen] = useState(false);
 
   const currentId = path.length > 0 ? path[path.length - 1] : null;
   const current = categories.find((row) => row.id === currentId) ?? null;
 
   const reloadCategories = useCallback(async () => {
     setCategories(await listCategories());
+  }, []);
+
+  const reloadUnclassified = useCallback(async () => {
+    setUnclassified(await listUncategorizedItems());
   }, []);
 
   const reloadCovers = useCallback(async () => {
@@ -208,13 +218,15 @@ export default function CategoriesPage({ onOpen }: Props) {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      const [levelRows, candidateRows] = await Promise.all([
+      const [levelRows, candidateRows, uncategorizedRows] = await Promise.all([
         currentId ? listCategoryItems(currentId) : Promise.resolve([]),
         listCategoryCandidates(currentId),
+        listUncategorizedItems(),
       ]);
       if (cancelled) return;
       setLevelItems(levelRows);
       setCandidates(candidateRows);
+      setUnclassified(uncategorizedRows);
     };
     load().catch((err: unknown) => {
       if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -250,6 +262,8 @@ export default function CategoriesPage({ onOpen }: Props) {
   }, [categories]);
 
   const levelChildren = childrenOf.get(currentId) ?? [];
+  /** 隐藏成人内容时，未分类计数与列表也要跟着过滤。 */
+  const unclassifiedVisible = unclassified.filter((item) => !(hideNsfw && item.nsfw === 'adult'));
   const draggingCategoryId = dragPreview?.kind === 'category' ? dragPreview.categoryId : null;
 
   const gridChildren = useMemo(() => {
@@ -433,6 +447,8 @@ export default function CategoriesPage({ onOpen }: Props) {
       if (path.includes(category.id)) {
         setPath(path.slice(0, path.indexOf(category.id)));
       }
+      // 分类删掉后，它下面的条目会重新变成「未分类」。
+      await reloadUnclassified();
       flash(`已删除「${category.name}」`);
     });
   }
@@ -452,6 +468,7 @@ export default function CategoriesPage({ onOpen }: Props) {
         setCandidates(await listCategoryCandidates(categoryId));
       }
       setDrawerSelected([]);
+      await reloadUnclassified();
       const name = categories.find((row) => row.id === categoryId)?.name ?? '分类';
       flash(`已把 ${itemIds.length} 个条目加入「${name}」`);
     });
@@ -463,6 +480,7 @@ export default function CategoriesPage({ onOpen }: Props) {
       await applyCategories(unassignItemsFromCategory(currentId, [itemId]));
       setLevelItems(await listCategoryItems(currentId));
       setCandidates(await listCategoryCandidates(currentId));
+      await reloadUnclassified();
       flash('已从当前分类移出（未删除文件）');
     });
   }
@@ -885,6 +903,7 @@ export default function CategoriesPage({ onOpen }: Props) {
           onImported={(categories, linked, messages) => {
             setCategoryPrompt(null);
             void applyCategories(listCategories());
+            void reloadUnclassified();
             flash(
               `已导入 ${categories} 个分类，归类 ${linked} 个条目。${
                 messages.length > 0 ? `（${messages.length} 条提示）` : ''
@@ -970,6 +989,21 @@ export default function CategoriesPage({ onOpen }: Props) {
         </div>
       )}
 
+      {unclassifiedOpen && (
+        <UnclassifiedDialog
+          items={unclassified}
+          categories={categories}
+          hideNsfw={hideNsfw}
+          onClose={() => setUnclassifiedOpen(false)}
+          onAssigned={() => {
+            setUnclassifiedOpen(false);
+            void applyCategories(listCategories());
+            void reloadUnclassified();
+            flash('已把选中的未分类条目归入目标分类');
+          }}
+        />
+      )}
+
       {/* 主体：左侧分类/条目网格 + 右侧可缩放抽屉 */}
       <div className="flex min-h-0 flex-1 gap-4">
         <div
@@ -981,6 +1015,24 @@ export default function CategoriesPage({ onOpen }: Props) {
           }`}
         >
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {/* 虚拟节点：未分类。只在根层、且没在拖分类时出现，不参与排序与拖拽。 */}
+            {!currentId && !draggingCategoryId && (
+              <button
+                type="button"
+                onClick={() => setUnclassifiedOpen(true)}
+                title="查看所有还没归入分类的条目"
+                className="cat-uncat clip-chamfer-card flex min-h-40 flex-col justify-between border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-left transition hover:border-[var(--accent-tertiary)]"
+              >
+                <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-muted)]">
+                  <Inbox className="h-4 w-4" />
+                  未分类
+                </div>
+                <div className="font-display text-3xl font-black text-[var(--text-primary)]">
+                  {unclassifiedVisible.length}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">还没归入任何分类的条目</div>
+              </button>
+            )}
             {gridChildren.map((category, index) => {
               if (category === null) {
                 return (

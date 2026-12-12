@@ -43,6 +43,10 @@ export default function App() {
   const [view, setView] = useState<View>({ name: 'library' });
   const [libraryVersion, setLibraryVersion] = useState(0);
   const [themeId, setThemeId] = useState<string>(() => loadSavedThemeId());
+  // 侧栏收起状态：跟着用户走，下次启动保持。
+  const [navCollapsed, setNavCollapsed] = useState(
+    () => window.localStorage.getItem('hashita.navCollapsed') === '1',
+  );
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(() => loadSavedSurfaceMode());
   const [customTokens, setCustomTokens] = useState<CustomClashTokens | null>(() =>
     loadCustomTokens(),
@@ -105,6 +109,10 @@ export default function App() {
     },
     [themeId, surfaceMode],
   );
+
+  useEffect(() => {
+    window.localStorage.setItem('hashita.navCollapsed', navCollapsed ? '1' : '0');
+  }, [navCollapsed]);
 
   // 启动后延迟检查更新：开发构建（vite dev）里本地版本必然落后，故跳过。
   useEffect(() => {
@@ -373,6 +381,8 @@ export default function App() {
           activeShortcut={
             shortcutState ? { kind: shortcutState.kind, status: shortcutState.status } : null
           }
+          collapsed={navCollapsed}
+          onToggleCollapsed={() => setNavCollapsed((value) => !value)}
         />
 
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">

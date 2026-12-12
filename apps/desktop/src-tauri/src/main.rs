@@ -264,6 +264,7 @@ fn main() {
             commands::list_category_items,
             commands::move_category_item,
             commands::list_category_candidates,
+            commands::list_uncategorized_items,
             commands::item_categories,
             commands::set_category_cover,
             commands::set_category_cover_image,

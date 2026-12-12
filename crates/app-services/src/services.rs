@@ -902,6 +902,24 @@ impl Services {
             .collect())
     }
 
+    /// 没有归入任何分类的条目（分类页「未分类」节点用）。
+    pub fn list_uncategorized_items(&self) -> ApiResult<Vec<ItemCandidateDto>> {
+        // item_ids_by_category 给的是条目 id（不是 folder|filter 键）。
+        let linked: HashSet<String> = self
+            .repo
+            .item_ids_by_category()?
+            .into_values()
+            .flatten()
+            .collect();
+        Ok(self
+            .repo
+            .list_items(None)?
+            .into_iter()
+            .filter(|item| !linked.contains(&item.id))
+            .map(candidate_from)
+            .collect())
+    }
+
     /// 某个条目当前所属的分类（详情页的标签块）。
     pub fn item_categories(&self, item_id: &str) -> ApiResult<Vec<CategoryDto>> {
         let item = self.require_item(item_id)?;
@@ -3739,6 +3757,40 @@ mod tests {
             services.list_category_candidates(None).expect("all").len(),
             2
         );
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn uncategorized_items_exclude_assigned_ones() {
+        let base = temp_root("uncategorized");
+        let services = services(&base);
+        let anime = base.join("anime");
+        for name in ["[Group] Show A", "[Group] Show B"] {
+            let dir = anime.join(name);
+            fs::create_dir_all(&dir).expect("dir");
+            fs::write(dir.join(format!("{name} - 01.mkv")), b"x").expect("file");
+        }
+        services
+            .save_settings(&SettingsInput {
+                anime_root: Some(anime.to_string_lossy().into()),
+                ..Default::default()
+            })
+            .expect("save");
+        services.scan().expect("scan");
+
+        let category = services.create_category("10月新番", None).expect("create")[0]
+            .id
+            .clone();
+        let all = services.list_uncategorized_items().expect("uncategorized");
+        assert_eq!(all.len(), 2, "扫描后未归类的条目都应在列表里");
+
+        services
+            .assign_items(&category, std::slice::from_ref(&all[0].id))
+            .expect("assign");
+        let rest = services.list_uncategorized_items().expect("uncategorized");
+        assert_eq!(rest.len(), 1);
+        assert_ne!(rest[0].id, all[0].id);
 
         fs::remove_dir_all(base).ok();
     }
