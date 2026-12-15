@@ -75,7 +75,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-services"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bangumi-sync",
  "chrono",
@@ -282,7 +282,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bangumi-sync"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "chrono",
  "fast2s",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "hashita-desktop"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "app-services",
  "chrono",
@@ -1854,6 +1854,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tracing",
@@ -2414,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "library-core",
  "serde",
@@ -2495,7 +2496,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3227,7 +3228,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "player-adapter"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "library-core",
  "serde",
@@ -3253,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-host"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "library-core",
  "serde",
@@ -3896,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "scanner-anime"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "library-core",
  "regex",
@@ -3907,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "scanner-game"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "library-core",
  "regex",
@@ -4777,6 +4778,16 @@ dependencies = [
  "time",
  "url",
  "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-process"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74ae3d8549ae564c0397377373e262f340908eb23a5b9fbe03f2a00007dc0038"
+dependencies = [
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

@@ -47,6 +47,16 @@ fn default_root_kind() -> ItemKind {
     ItemKind::Anime
 }
 
+/// 最近一次成功拉取的 Bangumi 账号资料，断网时用于侧栏 / 账号页兜底。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedAccount {
+    pub id: i64,
+    pub username: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+}
+
 /// 设置页提交的输入。空字符串/null 表示「清除该配置」。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,6 +227,28 @@ impl SettingsService {
             .iter()
             .map(|root| root.path.to_string_lossy().to_string())
             .collect())
+    }
+
+    /// 读取上次成功拉取的账号资料（断网兜底）；没有或解析失败时返回 None。
+    pub fn load_cached_account(&self) -> ApiResult<Option<CachedAccount>> {
+        let Some(raw) = non_empty(self.store.get(keys::BANGUMI_ACCOUNT_CACHE)?) else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<CachedAccount>(&raw) {
+            Ok(account) => Ok(Some(account)),
+            Err(err) => {
+                tracing::warn!(error = %err, "账号缓存解析失败，忽略");
+                Ok(None)
+            }
+        }
+    }
+
+    /// 缓存最近一次成功拉取的账号资料，供断网时展示。
+    pub fn save_cached_account(&self, account: &CachedAccount) -> ApiResult<()> {
+        let json = serde_json::to_string(account)
+            .map_err(|err| AppError::Internal(format!("序列化账号缓存失败：{err}")))?;
+        self.store.set(keys::BANGUMI_ACCOUNT_CACHE, &json)?;
+        Ok(())
     }
 
     pub fn load(&self) -> ApiResult<AppSettings> {
@@ -776,6 +808,24 @@ mod tests {
         // 盘符本身不存在 → 视为离线，不能清。
         assert!(!is_vanished(std::path::Path::new("Q:\\not-there")));
         assert!(!is_vanished(&alive));
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn cached_account_round_trips() {
+        let (service, base) = service();
+        let cached = CachedAccount {
+            id: 42,
+            username: "tester".to_owned(),
+            nickname: "测试号".to_owned(),
+            avatar_url: Some("https://example.test/a.png".to_owned()),
+        };
+        service.save_cached_account(&cached).expect("save");
+        assert_eq!(
+            service.load_cached_account().expect("load"),
+            Some(cached.clone())
+        );
 
         fs::remove_dir_all(base).ok();
     }

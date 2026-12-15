@@ -659,6 +659,8 @@ export interface AccountInfo {
   nickname: string | null;
   avatarUrl: string | null;
   expiresAt: string | null;
+  /** 有 token 但本次没连上 Bangumi（断网 / 未开代理），资料来自上次缓存。 */
+  offline: boolean;
 }
 
 export function bangumiAccount(): Promise<AccountInfo> {
@@ -1038,6 +1040,11 @@ export interface ItemCandidate {
 
 export function listCategoryCandidates(categoryId: string | null): Promise<ItemCandidate[]> {
   return call<ItemCandidate[]>('list_category_candidates', { categoryId });
+}
+
+/** 没有归入任何分类的条目（分类页「未分类」节点）。 */
+export function listUncategorizedItems(): Promise<ItemCandidate[]> {
+  return call<ItemCandidate[]>('list_uncategorized_items');
 }
 
 /** 分类内条目排序：把某个条目插到目标条目的前面 / 后面。 */

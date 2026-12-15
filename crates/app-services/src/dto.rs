@@ -507,6 +507,8 @@ pub struct AccountDto {
     /// 头像直链（Bangumi CDN）。
     pub avatar_url: Option<String>,
     pub expires_at: Option<String>,
+    /// 有 token 但本次没连上 Bangumi（断网 / 未开代理），展示的是上次缓存的资料。
+    pub offline: bool,
 }
 
 /// 删除资源的执行结果（plan.md 6.5）。

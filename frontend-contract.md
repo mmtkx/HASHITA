@@ -211,6 +211,7 @@ return () => unlisten();
 | `list_category_items` | `categoryId` | `ItemCandidate[]` | **只查库，不 probe**（没有 media） |
 | `move_category_item` | `categoryId`, `itemId`, `targetId`, `after` | `ItemCandidate[]` | 分类内条目排序，整组重排 |
 | `list_category_candidates` | `categoryId?: string \| null` | `ItemCandidate[]` | 待归类抽屉；**只查库**，前端渲染上限 200 行 |
+| `list_uncategorized_items` | 无 | `ItemCandidate[]` | 未归入任何分类的条目（分类页「未分类」节点；只查库） |
 | `set_category_cover` | `id`, `kind: 'title' \| 'image' \| 'carousel'` | `Category[]` | |
 | `set_category_cover_image` | `id`, `fileName`, `data: string`(base64) | `Category[]` | 后端复制图片到应用数据目录 |
 | `category_cover_images` | — | `Record<string,string>` | 本地图片封面的 data URL |

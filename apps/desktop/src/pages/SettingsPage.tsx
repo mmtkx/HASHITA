@@ -1,4 +1,5 @@
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { relaunch } from '@tauri-apps/plugin-process';
 import {
   ArrowLeft,
   Download,
@@ -402,9 +403,13 @@ export default function SettingsPage({
     setUpdateError(null);
     try {
       await installUpdate();
-      setUpdateError(null);
-      setNotice('更新已安装，请手动重启应用生效。');
-      setInstalling(false);
+      // 安装完成后直接重启到新版本；重启失败才退化为提示手动重启。
+      try {
+        await relaunch();
+      } catch {
+        setUpdateError('更新已安装，但自动重启失败，请手动重启应用。');
+        setInstalling(false);
+      }
     } catch (err) {
       setUpdateError(err instanceof Error ? err.message : String(err));
       setInstalling(false);

@@ -871,6 +871,15 @@ pub async fn list_category_candidates(
     run_blocking(move || services.list_category_candidates(category_id.as_deref())).await
 }
 
+/// 没有归入任何分类的条目（分类页「未分类」节点）。
+#[tauri::command]
+pub async fn list_uncategorized_items(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Vec<ItemCandidateDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.list_uncategorized_items()).await
+}
+
 /// 切换分类卡封面来源（title / carousel）。自定义图片走 `set_category_cover_image`。
 #[tauri::command]
 pub async fn set_category_cover(

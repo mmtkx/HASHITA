@@ -1,4 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { relaunch } from '@tauri-apps/plugin-process';
 import { Upload } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -7,12 +8,14 @@ import {
   checkUpdate,
   importDrop,
   importTargets,
+  installUpdate,
   openExternal,
   playNextEpisode,
   subscribeAppEvents,
+  subscribeUpdateProgress,
   uiReady,
 } from './api';
-import type { AccountInfo, ImportTargets, UpdateCheck } from './api';
+import type { AccountInfo, ImportTargets, UpdateCheck, UpdateProgress } from './api';
 import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
 import UpdatePrompt from './components/UpdatePrompt';
@@ -40,6 +43,10 @@ export default function App() {
   const [view, setView] = useState<View>({ name: 'library' });
   const [libraryVersion, setLibraryVersion] = useState(0);
   const [themeId, setThemeId] = useState<string>(() => loadSavedThemeId());
+  // 侧栏收起状态：跟着用户走，下次启动保持。
+  const [navCollapsed, setNavCollapsed] = useState(
+    () => window.localStorage.getItem('hashita.navCollapsed') === '1',
+  );
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(() => loadSavedSurfaceMode());
   const [customTokens, setCustomTokens] = useState<CustomClashTokens | null>(() =>
     loadCustomTokens(),
@@ -66,6 +73,10 @@ export default function App() {
   const [updateNotice, setUpdateNotice] = useState<UpdateCheck | null>(null);
   /** 更新弹窗当前展示的版本；null 表示不显示。 */
   const [updatePrompt, setUpdatePrompt] = useState<UpdateCheck | null>(null);
+  // 下载安装由 App 统一驱动：顶栏横幅和弹窗共用同一份进度与状态。
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installProgress, setInstallProgress] = useState<UpdateProgress | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
   /** 拖入时存在多个候选根目录，暂存路径等待用户选择。 */
   const [importChoice, setImportChoice] = useState<{
     paths: string[];
@@ -99,6 +110,10 @@ export default function App() {
     [themeId, surfaceMode],
   );
 
+  useEffect(() => {
+    window.localStorage.setItem('hashita.navCollapsed', navCollapsed ? '1' : '0');
+  }, [navCollapsed]);
+
   // 启动后延迟检查更新：开发构建（vite dev）里本地版本必然落后，故跳过。
   useEffect(() => {
     if (!import.meta.env.PROD) return;
@@ -117,6 +132,41 @@ export default function App() {
 
   const bumpLibrary = useCallback(() => setLibraryVersion((value) => value + 1), []);
 
+  // 安装期间订阅下载进度；关弹窗也不影响，顶栏横幅会接着显示。
+  useEffect(() => {
+    if (!installingUpdate) return;
+    let dispose: (() => void) | null = null;
+    let cancelled = false;
+    void subscribeUpdateProgress((progress) => setInstallProgress(progress)).then((unlisten) => {
+      if (cancelled) unlisten();
+      else dispose = unlisten;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, [installingUpdate]);
+
+  /** 下载 → 验签 → 静默安装 → 自动重启到新版本。 */
+  const handleInstallUpdate = useCallback(async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    setInstallError(null);
+    setInstallProgress(null);
+    try {
+      await installUpdate();
+      try {
+        await relaunch();
+      } catch {
+        setInstallError('更新已安装，但自动重启失败，请手动重启 HASHITA。');
+        setInstallingUpdate(false);
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : String(err));
+      setInstallingUpdate(false);
+    }
+  }, [installingUpdate]);
+
   const reloadAccount = useCallback(() => {
     bangumiAccount()
       .then((info) => {
@@ -128,6 +178,20 @@ export default function App() {
 
   useEffect(() => {
     reloadAccount();
+  }, [reloadAccount]);
+
+  // 回到窗口 / 切回前台时重读账号：开代理后不必重启，切一下窗口卡片就会更新。
+  useEffect(() => {
+    const onFocus = () => reloadAccount();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') reloadAccount();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [reloadAccount]);
 
   /** 真正执行导入：落到用户选定的根目录。 */
@@ -300,6 +364,9 @@ export default function App() {
         updateNotice={updateNotice}
         onOpenRelease={(url) => void openExternal(url)}
         onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
+        onInstallUpdate={() => void handleInstallUpdate()}
+        installingUpdate={installingUpdate}
+        updateProgress={installProgress}
         onDismissUpdate={() => setUpdateNotice(null)}
       />
 
@@ -314,6 +381,8 @@ export default function App() {
           activeShortcut={
             shortcutState ? { kind: shortcutState.kind, status: shortcutState.status } : null
           }
+          collapsed={navCollapsed}
+          onToggleCollapsed={() => setNavCollapsed((value) => !value)}
         />
 
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">
@@ -341,7 +410,15 @@ export default function App() {
               />
             )}
             {view.name === 'sync' && <SyncPage />}
-            {view.name === 'account' && <AccountPage onChanged={reloadAccount} />}
+            {view.name === 'account' && (
+              <AccountPage
+                onChanged={reloadAccount}
+                onAccountLoaded={(info) => {
+                  setAccount(info);
+                  setAvatarFailed(false);
+                }}
+              />
+            )}
             {view.name === 'settings' && (
               <SettingsPage
                 activeThemeId={themeId}
@@ -382,6 +459,10 @@ export default function App() {
         update={updatePrompt}
         onClose={() => setUpdatePrompt(null)}
         onOpenRelease={(url) => void openExternal(url)}
+        onInstall={() => void handleInstallUpdate()}
+        installing={installingUpdate}
+        progress={installProgress}
+        error={installError}
       />
 
       {/* 拖入时有多个候选目录：先选落点 */}
