@@ -25,7 +25,8 @@ pub const EMBEDDED_PID: u32 = 0;
 
 /// 内嵌 libmpv 播放后端：按需初始化引擎（外部播放器模式下不会加载 DLL）。
 pub struct EmbeddedMpvAdapter {
-    config: MpvConfig,
+    /// 启动配置；`configure` 可在引擎首次初始化前替换（加载已保存的播放器设置）。
+    config: Mutex<MpvConfig>,
     engine: Mutex<Option<Arc<MpvEngine>>>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
     events: broadcast::Sender<MpvEvent>,
@@ -38,7 +39,7 @@ impl EmbeddedMpvAdapter {
         let (events, _) = broadcast::channel(256);
         let (states, _) = broadcast::channel(16);
         Self {
-            config,
+            config: Mutex::new(config),
             engine: Mutex::new(None),
             forwarder: Mutex::new(None),
             events,
@@ -52,6 +53,21 @@ impl EmbeddedMpvAdapter {
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false)
+    }
+
+    /// 替换引擎启动配置；只在引擎尚未初始化时生效（已运行的引擎通过属性即时更新设置）。
+    ///
+    /// 锁顺序与 `ensure_engine` 保持一致（先 engine 再 config），避免并发初始化/保存设置死锁。
+    pub fn configure(&self, config: MpvConfig) {
+        let Ok(engine_guard) = self.engine.lock() else {
+            return;
+        };
+        if engine_guard.is_some() {
+            return;
+        }
+        if let Ok(mut config_guard) = self.config.lock() {
+            *config_guard = config;
+        }
     }
 
     /// 当前引擎句柄（供后续宿主挂载渲染器；未初始化时为 None）。
@@ -75,7 +91,12 @@ impl EmbeddedMpvAdapter {
         if let Some(engine) = guard.as_ref() {
             return Ok(Arc::clone(engine));
         }
-        let engine = Arc::new(MpvEngine::new(self.config.clone())?);
+        let config = self
+            .config
+            .lock()
+            .map_err(|_| PlayerError::LockPoisoned)?
+            .clone();
+        let engine = Arc::new(MpvEngine::new(config)?);
         let mut receiver = engine.subscribe();
         let events = self.events.clone();
         let states = self.states.clone();

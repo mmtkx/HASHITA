@@ -442,6 +442,85 @@ export function playerFullscreen(enabled: boolean): Promise<PlayerState> {
   return call<PlayerState>('player_fullscreen', { enabled });
 }
 
+export type PlayerQualityPreset = 'standard' | 'high' | 'performance' | 'custom';
+export type PlayerScaleAlgorithm =
+  | 'bilinear'
+  | 'bicubic'
+  | 'lanczos'
+  | 'spline36'
+  | 'mitchell'
+  | 'catmull_rom'
+  | 'ewa_lanczos'
+  | 'ewa_lanczossharp';
+export type PlayerSubtitlePosition = 'bottom' | 'center' | 'top';
+export type PlayerHwdecMode = 'auto-safe' | 'd3d11va' | 'no';
+
+export interface PlayerSettings {
+  qualityPreset: PlayerQualityPreset;
+  scale: PlayerScaleAlgorithm;
+  deband: boolean;
+  fillWindow: boolean;
+  colorManagement: 'auto' | 'limited' | 'full';
+  hdr: 'auto' | 'off';
+  toneMapping: 'auto' | 'bt.2390' | 'hable' | 'mobius' | 'reinhard' | 'clip';
+  hwdec: PlayerHwdecMode;
+  subtitleFont: string;
+  subtitleFontSize: number;
+  subtitleColor: string;
+  subtitlePosition: PlayerSubtitlePosition;
+  audioLanguage: 'auto' | 'jpn' | 'chi' | 'eng';
+  defaultVolume: number;
+  audioOutput: 'auto' | 'wasapi';
+  defaultSpeed: number;
+  resumePlayback: boolean;
+  gpuShaderCache: boolean;
+  gpuDumbMode: boolean;
+  framedrop: 'no' | 'vo' | 'decoder';
+  demuxerMaxMb: number;
+  cacheSecs: number;
+  showPerfMonitor: boolean;
+  extraArgs: string;
+}
+
+export interface PlayerSettingsUpdate {
+  settings: PlayerSettings;
+  /** 需要重新初始化 / 重新打开视频 / 重启应用才能完全生效的提示。 */
+  hints: string[];
+}
+
+export interface PlayerStats {
+  fps: number | null;
+  containerFps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  width: number | null;
+  height: number | null;
+  pixelFormat: string | null;
+  hwdec: string | null;
+  cacheSpeedBytes: number | null;
+  cacheDurationSeconds: number | null;
+}
+
+export function getPlayerSettings(): Promise<PlayerSettings> {
+  return call<PlayerSettings>('get_player_settings');
+}
+
+export function savePlayerSettings(settings: PlayerSettings): Promise<PlayerSettingsUpdate> {
+  return call<PlayerSettingsUpdate>('save_player_settings', { settings });
+}
+
+export function resetPlayerSettings(): Promise<PlayerSettingsUpdate> {
+  return call<PlayerSettingsUpdate>('reset_player_settings');
+}
+
+export function playerGetStats(): Promise<PlayerStats> {
+  return call<PlayerStats>('player_get_stats');
+}
+
+export function listSystemFonts(): Promise<string[]> {
+  return call<string[]>('list_system_fonts');
+}
+
 /** 批量取已缓存的封面（key = itemId）；缺的会在后台补齐并发事件。 */
 export function itemCovers(ids: string[]): Promise<Record<string, string>> {
   return call<Record<string, string>>('item_covers', { ids });

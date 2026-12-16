@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use player_adapter::{
-    EmbeddedMpvAdapter, MpvEngine, MpvEvent, MpvState, PlayerBackend, Result as PlayerResult,
-    TrackInfo, TrackKind,
+    EmbeddedMpvAdapter, MpvConfig, MpvEngine, MpvEvent, MpvState, PlayerBackend,
+    Result as PlayerResult, TrackInfo, TrackKind,
 };
 use tokio::sync::broadcast;
 
@@ -32,6 +32,8 @@ pub trait EmbeddedPlayer: PlayerBackend + Send + Sync {
     fn list_tracks(&self) -> PlayerResult<Vec<TrackInfo>>;
     fn select_track_kind(&self, kind: TrackKind, track_id: Option<i64>) -> PlayerResult<()>;
     fn add_subtitle_file(&self, path: &Path) -> PlayerResult<()>;
+    /// 在引擎初始化前注入启动配置（播放器设置中心持久化的选项）；已初始化后为空操作。
+    fn configure(&self, _config: MpvConfig) {}
     fn shutdown(&self);
 }
 
@@ -98,6 +100,10 @@ impl EmbeddedPlayer for EmbeddedMpvAdapter {
 
     fn add_subtitle_file(&self, path: &Path) -> PlayerResult<()> {
         EmbeddedMpvAdapter::add_subtitle_file(self, path)
+    }
+
+    fn configure(&self, config: MpvConfig) {
+        EmbeddedMpvAdapter::configure(self, config);
     }
 
     fn shutdown(&self) {

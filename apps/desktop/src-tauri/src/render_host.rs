@@ -12,7 +12,7 @@
 //!
 //! 线程模型：这里所有状态都在 UI 线程（thread_local）；`wake` 闭包只做线程安全的 `PostMessageW`。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,8 @@ use player_adapter::{CompositionHost, MpvEngine, MpvRenderer, RenderWake};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostMessageW, WM_APP, WM_DPICHANGED, WM_SIZE,
+    GetClientRect, KillTimer, PostMessageW, SetTimer, WM_APP, WM_DPICHANGED, WM_EXITSIZEMOVE,
+    WM_SIZE, WM_TIMER,
 };
 
 /// 自定义唤醒消息（避免与 wry 的 WM_USER+0x64..0x68 / 其它窗口逻辑冲突）。
@@ -30,11 +31,20 @@ const WM_APP_RENDER: u32 = WM_APP + 0x4c;
 const RENDER_SUBCLASS_ID: usize = 0x0E4A;
 /// `SIZE_MINIMIZED`（最小化时客户区为 0，不要拿它去 ResizeBuffers）。
 const SIZE_MINIMIZED_VALUE: usize = 1;
+/// 拖动缩放窗口时合并 ResizeBuffers 的定时器（约 20Hz，而不是每个 WM_SIZE 都重建交换链）。
+const RESIZE_TIMER_ID: usize = 0x0E4B;
+const RESIZE_COALESCE_MS: u32 = 50;
 
 /// mpv 更新回调可能连续触发多次，合并为一条 `WM_APP_RENDER`。
 static RENDER_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static RENDER_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 待应用的客户区尺寸（拖动缩放期间由定时器合并消费）。
+    static PENDING_RESIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static RESIZE_TIMER_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
 
 struct RenderHost {
     hwnd: isize,
@@ -55,6 +65,84 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     let width = (rect.right - rect.left).max(0) as u32;
     let height = (rect.bottom - rect.top).max(0) as u32;
     (width > 0 && height > 0).then_some((width, height))
+}
+
+/// 合并窗口拖动期间的 WM_SIZE：只登记最新尺寸并确保一个 50ms 定时器在跑。
+fn queue_resize(hwnd: isize, width: u32, height: u32) {
+    PENDING_RESIZE.with(|pending| pending.set(Some((width, height))));
+    let active = RESIZE_TIMER_ACTIVE.with(Cell::get);
+    if active {
+        return;
+    }
+    RESIZE_TIMER_ACTIVE.with(|flag| flag.set(true));
+    let timer = unsafe {
+        SetTimer(
+            Some(native_hwnd(hwnd)),
+            RESIZE_TIMER_ID,
+            RESIZE_COALESCE_MS,
+            None,
+        )
+    };
+    if timer == 0 {
+        // 定时器创建失败时退回立即处理，保证画面不会停在旧尺寸。
+        RESIZE_TIMER_ACTIVE.with(|flag| flag.set(false));
+        apply_pending_resize();
+    }
+}
+
+fn cancel_resize_timer(hwnd: isize) {
+    if RESIZE_TIMER_ACTIVE.with(|flag| flag.replace(false)) {
+        let _ = unsafe { KillTimer(Some(native_hwnd(hwnd)), RESIZE_TIMER_ID) };
+    }
+}
+
+/// 消费最近一次登记的尺寸：调整 SwapChain 并补绘当前帧。
+fn apply_pending_resize() {
+    let Some((width, height)) = PENDING_RESIZE.with(|pending| pending.replace(None)) else {
+        return;
+    };
+    let result = RENDER_HOST.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return Ok(());
+        };
+        host.renderer.resize(width, height)
+    });
+    if let Err(err) = result {
+        let failures = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures <= 3 || failures.is_multiple_of(300) {
+            tracing::warn!(error = %err, width, height, "内嵌视频渲染器 resize 失败");
+        }
+        return;
+    }
+    tracing::debug!(width, height, "内嵌视频渲染器 resize 完成");
+    // ResizeBuffers 会丢弃旧 backbuffer：已出过画面时强制重绘当前帧
+    // （暂停 / 播完时 mpv 不会发新帧，单纯等更新通知画面会停在旧尺寸），
+    // 尚未出过画面时仍走普通更新通知路径。
+    let has_frame = FRAMES_PRESENTED.load(Ordering::Relaxed) > 0;
+    let rendered = RENDER_HOST.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return Ok(0);
+        };
+        if has_frame {
+            host.renderer.redraw()
+        } else {
+            host.renderer.render()
+        }
+    });
+    match rendered {
+        Ok(frames) if frames > 0 => {
+            FRAMES_PRESENTED.fetch_add(frames as u64, Ordering::Relaxed);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let failures = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures <= 3 || failures.is_multiple_of(300) {
+                tracing::warn!(error = %err, "resize 后渲染补帧失败");
+            }
+        }
+    }
 }
 
 fn wake_for(hwnd: isize) -> RenderWake {
@@ -133,6 +221,8 @@ pub fn detach() {
         );
     }
     RENDER_SCHEDULED.store(false, Ordering::Release);
+    PENDING_RESIZE.with(|pending| pending.set(None));
+    RESIZE_TIMER_ACTIVE.with(|flag| flag.set(false));
 }
 
 unsafe extern "system" fn render_subclass_proc(
@@ -177,54 +267,25 @@ unsafe extern "system" fn render_subclass_proc(
         }
         WM_SIZE | WM_DPICHANGED => {
             if msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED_VALUE {
+                // 最小化时客户区为 0：跳过本次 ResizeBuffers，等恢复后再按实际尺寸调整。
+                cancel_resize_timer(hwnd.0 as isize);
+                PENDING_RESIZE.with(|pending| pending.set(None));
                 return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
-            let hwnd_raw = hwnd.0 as isize;
-            if let Some((width, height)) = client_size(hwnd_raw) {
+            if let Some((width, height)) = client_size(hwnd.0 as isize) {
                 tracing::debug!(msg, width, height, "内嵌视频渲染宿主收到尺寸变化");
-                let result = RENDER_HOST.with(|cell| {
-                    let borrow = cell.borrow();
-                    let Some(host) = borrow.as_ref() else {
-                        return Ok(());
-                    };
-                    host.renderer.resize(width, height)
-                });
-                if let Err(err) = result {
-                    let failures = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                    if failures <= 3 || failures.is_multiple_of(300) {
-                        tracing::warn!(error = %err, width, height, "内嵌视频渲染器 resize 失败");
-                    }
-                } else {
-                    tracing::debug!(width, height, "内嵌视频渲染器 resize 完成");
-                    // ResizeBuffers 会丢弃旧 backbuffer：已出过画面时要强制重绘当前帧
-                    // （暂停 / 播完时 mpv 不会发新帧，单纯等更新通知画面会停在旧尺寸），
-                    // 尚未出过画面时仍走普通更新通知路径。
-                    let has_frame = FRAMES_PRESENTED.load(Ordering::Relaxed) > 0;
-                    let rendered = RENDER_HOST.with(|cell| {
-                        let borrow = cell.borrow();
-                        let Some(host) = borrow.as_ref() else {
-                            return Ok(0);
-                        };
-                        if has_frame {
-                            host.renderer.redraw()
-                        } else {
-                            host.renderer.render()
-                        }
-                    });
-                    match rendered {
-                        Ok(frames) if frames > 0 => {
-                            FRAMES_PRESENTED.fetch_add(frames as u64, Ordering::Relaxed);
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            let failures = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                            if failures <= 3 || failures.is_multiple_of(300) {
-                                tracing::warn!(error = %err, "resize 后渲染补帧失败");
-                            }
-                        }
-                    }
-                }
+                queue_resize(hwnd.0 as isize, width, height);
             }
+        }
+        WM_TIMER if wparam.0 == RESIZE_TIMER_ID => {
+            cancel_resize_timer(hwnd.0 as isize);
+            apply_pending_resize();
+            return LRESULT(0);
+        }
+        // 拖动结束立即应用最终尺寸，避免等待定时器造成最后一帧延迟。
+        WM_EXITSIZEMOVE if PENDING_RESIZE.with(|pending| pending.get()).is_some() => {
+            cancel_resize_timer(hwnd.0 as isize);
+            apply_pending_resize();
         }
         _ => {}
     }

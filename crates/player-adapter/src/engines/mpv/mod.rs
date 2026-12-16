@@ -17,7 +17,7 @@ mod properties;
 mod render;
 mod tracks;
 
-pub use engine::{resolve_libmpv_path, MpvConfig, MpvEngine, MpvState, MpvStatus};
+pub use engine::{resolve_libmpv_path, MpvConfig, MpvEngine, MpvState, MpvStats, MpvStatus};
 pub use events::{MpvEvent, PlaybackEndReason};
 pub use render::{CompositionHost, MpvRenderer, RenderWake};
 pub use tracks::{TrackInfo, TrackKind};

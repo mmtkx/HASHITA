@@ -16,6 +16,7 @@ pub mod error;
 pub mod import;
 pub mod logs;
 pub mod playback;
+pub mod player_settings;
 pub mod services;
 pub mod settings;
 pub mod update;
@@ -39,5 +40,6 @@ pub use commands::{
 pub use delete::DeleteMode;
 pub use error::{ApiResult, AppError};
 pub use logs::{default_log_dir, LOG_FILE_NAME, LOG_KEEP_FILES, LOG_MAX_BYTES};
+pub use player_settings::{PlayerSettings, PlayerSettingsUpdate};
 pub use services::Services;
 pub use settings::{default_metadata_dir, SettingsInput};

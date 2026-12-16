@@ -7,10 +7,9 @@ import {
   FolderOpen,
   Play,
   RefreshCw,
-  Save,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   appFolders,
@@ -46,10 +45,12 @@ import {
   type PluginOverview,
   type ResourceRoot,
   type Settings,
+  type SettingsInput,
   type UpdateCheck,
   type UpdateProgress,
 } from '../api';
 import ExePicker from '../components/ExePicker';
+import PlayerSettingsCenter from '../components/player/PlayerSettingsCenter';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
 import ChamferBox from '../components/ui/ChamferBox';
@@ -69,7 +70,13 @@ const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[
       { key: 'folders', label: '文件夹一览' },
     ],
   },
-  { group: '播放', items: [{ key: 'player', label: '播放器' }] },
+  {
+    group: '播放',
+    items: [
+      { key: 'player', label: '播放器' },
+      { key: 'player-settings', label: '播放器设置' },
+    ],
+  },
   { group: '扩展', items: [{ key: 'plugins', label: '插件' }] },
   {
     group: '界面与内容',
@@ -107,6 +114,47 @@ const PICKER_TITLE: Record<PickerTarget, string> = {
   plugin: '选择插件目录（含 manifest.json）',
   plugins: '选择插件根目录',
 };
+
+interface SettingsDraft {
+  roots: ResourceRoot[];
+  cacheDir: string;
+  pluginsDir: string;
+  playerPath: string;
+  playerArgs: string;
+  playbackMode: 'embedded' | 'external';
+  closeToTray: boolean;
+  hideNsfw: boolean;
+}
+
+function draftFromSettings(data: Settings): SettingsDraft {
+  return {
+    roots: data.resourceRoots ?? [],
+    cacheDir: data.metadataCacheDirIsDefault ? '' : data.metadataCacheDir,
+    pluginsDir: data.pluginsDir ?? '',
+    playerPath: data.playerPath ?? '',
+    playerArgs: data.playerArgs,
+    playbackMode: data.playbackMode ?? 'external',
+    closeToTray: data.closeToTray,
+    hideNsfw: data.hideNsfw,
+  };
+}
+
+function buildSettingsInput(draft: SettingsDraft): SettingsInput {
+  return {
+    animeRoot: null,
+    gameRoot: null,
+    resourceRoots: draft.roots,
+    metadataCacheDir: draft.cacheDir.trim() === '' ? null : draft.cacheDir.trim(),
+    playerPath: draft.playerPath.trim() === '' ? null : draft.playerPath.trim(),
+    playerArgs: draft.playerArgs.trim() === '' ? null : draft.playerArgs.trim(),
+    playbackMode: draft.playbackMode,
+    pluginsDir: draft.pluginsDir.trim() === '' ? null : draft.pluginsDir.trim(),
+    closeToTray: draft.closeToTray,
+    hideNsfw: draft.hideNsfw,
+  };
+}
+
+const ROOTS_SCAN_NOTICE = '目录已自动保存。正在后台扫描新增目录并自动匹配，稍后回条目库查看。';
 
 const ARGS_PRESETS: { label: string; value: string }[] = [
   { label: 'PotPlayer', value: '/new "{file}" /seek={seconds}' },
@@ -163,15 +211,28 @@ export default function SettingsPage({
   const [foldersError, setFoldersError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [autoSaved, setAutoSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const message: MessageContent | null = error
-    ? { kind: 'error', text: error }
-    : notice
-      ? { kind: 'info', text: notice }
-      : null;
+  // 自动保存：所有设置字段的本地草稿与确认值分离；文本输入防抖/失焦即保存。
+  const draftRef = useRef<SettingsDraft | null>(null);
+  const confirmedSettingsRef = useRef<Settings | null>(null);
+  const draftVersionRef = useRef(0);
+  const saveTimerRef = useRef<number | null>(null);
+  const savingRef = useRef(false);
+  const pendingSaveRef = useRef(false);
+
+  const message: MessageContent | null = saveError
+    ? { kind: 'error', text: saveError }
+    : error
+      ? { kind: 'error', text: error }
+      : notice
+        ? { kind: 'info', text: notice }
+        : null;
   const dismissMessage = useCallback(() => {
+    setSaveError(null);
     setError(null);
     setNotice(null);
   }, []);
@@ -188,15 +249,20 @@ export default function SettingsPage({
     getSettings()
       .then((data) => {
         if (cancelled) return;
+        confirmedSettingsRef.current = data;
+        const draft = draftFromSettings(data);
+        draftRef.current = draft;
+        draftVersionRef.current = 0;
         setSettings(data);
-        setRoots(data.resourceRoots ?? []);
-        setCacheDir(data.metadataCacheDirIsDefault ? '' : data.metadataCacheDir);
-        setPluginsDir(data.pluginsDir ?? '');
-        setPlayerPath(data.playerPath ?? '');
-        setPlayerArgs(data.playerArgs);
-        setPlaybackMode(data.playbackMode ?? 'external');
-        setCloseToTray(data.closeToTray);
-        setHideNsfw(data.hideNsfw);
+        setRoots(draft.roots);
+        setCacheDir(draft.cacheDir);
+        setPluginsDir(draft.pluginsDir);
+        setPlayerPath(draft.playerPath);
+        setPlayerArgs(draft.playerArgs);
+        setPlaybackMode(draft.playbackMode);
+        setCloseToTray(draft.closeToTray);
+        setHideNsfw(draft.hideNsfw);
+        setSaveError(null);
         setError(null);
       })
       .catch((err: unknown) => {
@@ -207,6 +273,15 @@ export default function SettingsPage({
       });
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -266,46 +341,128 @@ export default function SettingsPage({
     void refreshFolders();
   }, []);
 
-  async function handleSave() {
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const saved = await saveSettings({
-        animeRoot: null,
-        gameRoot: null,
-        resourceRoots: roots,
-        metadataCacheDir: cacheDir.trim() === '' ? null : cacheDir.trim(),
-        playerPath: playerPath.trim() === '' ? null : playerPath.trim(),
-        playerArgs: playerArgs.trim() === '' ? null : playerArgs.trim(),
-        playbackMode,
-        pluginsDir: pluginsDir.trim() === '' ? null : pluginsDir.trim(),
-        closeToTray,
-        hideNsfw,
-      });
-      setSettings(saved);
-      setRoots(saved.resourceRoots ?? []);
-      setCacheDir(saved.metadataCacheDirIsDefault ? '' : saved.metadataCacheDir);
-      setPluginsDir(saved.pluginsDir ?? '');
-      setPlayerPath(saved.playerPath ?? '');
-      setPlayerArgs(saved.playerArgs);
-      setPlaybackMode(saved.playbackMode ?? 'external');
-      setCloseToTray(saved.closeToTray);
-      setHideNsfw(saved.hideNsfw);
-      const rootsChanged =
-        JSON.stringify(settings?.resourceRoots ?? []) !== JSON.stringify(saved.resourceRoots ?? []);
-      setNotice(
-        rootsChanged
-          ? '设置已保存。正在后台扫描新增目录并自动匹配，稍后回条目库查看。'
-          : '设置已保存。',
-      );
-      void refreshPlugins();
-      void refreshFolders();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
+  function patchDraft(patch: Partial<SettingsDraft>) {
+    const current = draftRef.current;
+    if (!current) return;
+    draftRef.current = { ...current, ...patch };
+    draftVersionRef.current += 1;
+  }
+
+  function scheduleSave(delay = 0) {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
+    if (delay > 0) {
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        void performSave();
+      }, delay);
+      return;
+    }
+    void performSave();
+  }
+
+  async function performSave() {
+    const draft = draftRef.current;
+    if (!draft) return;
+    if (savingRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    const version = draftVersionRef.current;
+    const beforeRoots = confirmedSettingsRef.current?.resourceRoots ?? [];
+    try {
+      const saved = await saveSettings(buildSettingsInput(draft));
+      confirmedSettingsRef.current = saved;
+      setSettings(saved);
+      setSaveError(null);
+      setAutoSaved(true);
+      const rootsChanged =
+        JSON.stringify(beforeRoots) !== JSON.stringify(saved.resourceRoots ?? []);
+      if (draftVersionRef.current === version) {
+        // 期间没有新的本地编辑：用后端规范化后的值回填，保持「当前生效」与输入一致。
+        const normalized = draftFromSettings(saved);
+        draftRef.current = normalized;
+        setRoots(normalized.roots);
+        setCacheDir(normalized.cacheDir);
+        setPluginsDir(normalized.pluginsDir);
+        setPlayerPath(normalized.playerPath);
+        setPlayerArgs(normalized.playerArgs);
+        setPlaybackMode(normalized.playbackMode);
+        setCloseToTray(normalized.closeToTray);
+        setHideNsfw(normalized.hideNsfw);
+      }
+      if (rootsChanged) setNotice(ROOTS_SCAN_NOTICE);
+      pluginList()
+        .then(setPlugins)
+        .catch(() => undefined);
+      appFolders()
+        .then((rows) => {
+          setFolders(rows);
+          setFoldersError(null);
+        })
+        .catch((err: unknown) => {
+          setFoldersError(err instanceof Error ? err.message : String(err));
+        });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+      setAutoSaved(false);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+      if (pendingSaveRef.current) {
+        pendingSaveRef.current = false;
+        void performSave();
+      }
+    }
+  }
+
+  function updateRoots(nextRoots: ResourceRoot[]) {
+    setRoots(nextRoots);
+    patchDraft({ roots: nextRoots });
+    scheduleSave(0);
+  }
+
+  function handleCacheDirChange(value: string) {
+    setCacheDir(value);
+    patchDraft({ cacheDir: value });
+  }
+
+  function handlePluginsDirChange(value: string) {
+    setPluginsDir(value);
+    patchDraft({ pluginsDir: value });
+  }
+
+  function handlePlayerPathChange(value: string) {
+    setPlayerPath(value);
+    patchDraft({ playerPath: value });
+  }
+
+  function handlePlayerArgsChange(value: string, immediate = false) {
+    setPlayerArgs(value);
+    patchDraft({ playerArgs: value });
+    scheduleSave(immediate ? 0 : 450);
+  }
+
+  function handlePlaybackModeChange(next: 'embedded' | 'external') {
+    setPlaybackMode(next);
+    patchDraft({ playbackMode: next });
+    scheduleSave(0);
+  }
+
+  function handleCloseToTrayChange(next: boolean) {
+    setCloseToTray(next);
+    patchDraft({ closeToTray: next });
+    scheduleSave(0);
+  }
+
+  function handleHideNsfwChange(next: boolean) {
+    setHideNsfw(next);
+    patchDraft({ hideNsfw: next });
+    scheduleSave(0);
   }
 
   async function refreshCache() {
@@ -578,12 +735,13 @@ export default function SettingsPage({
       });
       if (typeof picked !== 'string' || picked.trim() === '') return;
       const path = picked.trim();
-      if (roots.some((root) => root.path === path)) {
+      const currentRoots = draftRef.current?.roots ?? roots;
+      if (currentRoots.some((root) => root.path === path)) {
         setError('这个目录已经在列表里了');
         return;
       }
       const label = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-      setRoots((prev) => [...prev, { path, kind, label }]);
+      updateRoots([...currentRoots, { path, kind, label }]);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -598,8 +756,14 @@ export default function SettingsPage({
     try {
       const removed = await pruneResourceRoots();
       const data = await getSettings();
+      confirmedSettingsRef.current = data;
       setSettings(data);
-      setRoots(data.resourceRoots ?? []);
+      const nextRoots = data.resourceRoots ?? [];
+      setRoots(nextRoots);
+      if (draftRef.current) {
+        draftRef.current = { ...draftRef.current, roots: nextRoots };
+        draftVersionRef.current += 1;
+      }
       setNotice(
         removed.length > 0 ? `已移除 ${removed.length} 个不存在的目录。` : '没有发现不存在的目录。',
       );
@@ -611,10 +775,18 @@ export default function SettingsPage({
   }
 
   function handlePick(target: PickerTarget, path: string) {
-    if (target === 'player') setPlayerPath(path);
-    else if (target === 'cache') setCacheDir(path);
-    else if (target === 'plugins') setPluginsDir(path);
-    else void handleInstallPlugin(path);
+    if (target === 'player') {
+      handlePlayerPathChange(path);
+      scheduleSave(0);
+    } else if (target === 'cache') {
+      handleCacheDirChange(path);
+      scheduleSave(0);
+    } else if (target === 'plugins') {
+      handlePluginsDirChange(path);
+      scheduleSave(0);
+    } else {
+      void handleInstallPlugin(path);
+    }
     setPicker(null);
   }
 
@@ -638,7 +810,19 @@ export default function SettingsPage({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3">
+          <span
+            role="status"
+            className="font-mono-tech text-[10px] font-bold tracking-wider text-[var(--text-muted)]"
+          >
+            {saving
+              ? '正在自动保存…'
+              : saveError
+                ? '自动保存失败'
+                : autoSaved
+                  ? '已自动保存'
+                  : '更改自动保存'}
+          </span>
           <button
             type="button"
             onClick={onSaved}
@@ -646,15 +830,6 @@ export default function SettingsPage({
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             返回条目库
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" />
-            {saving ? '保存中…' : '保存设置'}
           </button>
         </div>
       </header>
@@ -712,7 +887,7 @@ export default function SettingsPage({
 
               {roots.length === 0 ? (
                 <div className="clip-chamfer-sm border border-dashed border-[var(--border-subtle)] px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                  还没有资源目录。点下方按钮添加，改动需要保存才生效。
+                  还没有资源目录。点下方按钮添加，会自动保存并生效。
                 </div>
               ) : (
                 <ul className="space-y-2">
@@ -742,7 +917,11 @@ export default function SettingsPage({
                         type="button"
                         title="移除这个目录"
                         onClick={() =>
-                          setRoots((prev) => prev.filter((item) => item.path !== root.path))
+                          updateRoots(
+                            (draftRef.current?.roots ?? roots).filter(
+                              (item) => item.path !== root.path,
+                            ),
+                          )
                         }
                         className="text-[var(--text-muted)] hover:text-[var(--danger)]"
                       >
@@ -802,7 +981,11 @@ export default function SettingsPage({
                     className="clip-chamfer-sm min-w-[200px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                     placeholder={settings?.defaultMetadataCacheDir ?? ''}
                     value={cacheDir}
-                    onChange={(event) => setCacheDir(event.target.value)}
+                    onChange={(event) => handleCacheDirChange(event.target.value)}
+                    onBlur={() => scheduleSave(0)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                    }}
                   />
                   <button
                     type="button"
@@ -813,7 +996,10 @@ export default function SettingsPage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCacheDir('')}
+                    onClick={() => {
+                      handleCacheDirChange('');
+                      scheduleSave(0);
+                    }}
                     className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
                     恢复默认
@@ -896,6 +1082,8 @@ export default function SettingsPage({
             </ChamferBox>
           )}
 
+          {activeSection === 'player-settings' && <PlayerSettingsCenter mode="page" />}
+
           {activeSection === 'player' && (
             <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
               <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
@@ -911,7 +1099,7 @@ export default function SettingsPage({
                   <button
                     key={option.value}
                     type="button"
-                    onClick={() => setPlaybackMode(option.value)}
+                    onClick={() => handlePlaybackModeChange(option.value)}
                     className={`clip-chamfer-sm border px-3.5 py-2 text-xs font-bold transition ${
                       playbackMode === option.value
                         ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
@@ -924,7 +1112,7 @@ export default function SettingsPage({
               </div>
               <p className="text-xs leading-relaxed text-[var(--text-muted)]">
                 内嵌播放器使用应用内置的 libmpv
-                引擎，在窗口内播放并支持进度、音轨与字幕控制；外部播放器继续使用下方配置（留空即系统默认关联程序）。保存设置后下次播放生效。
+                引擎，在窗口内播放并支持进度、音轨与字幕控制；外部播放器继续使用下方配置（留空即系统默认关联程序）。修改后自动保存，下次播放生效。
               </p>
 
               <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
@@ -943,7 +1131,11 @@ export default function SettingsPage({
                     className="clip-chamfer-sm min-w-[220px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                     placeholder="例如 C:\Program Files\mpv\mpv.exe"
                     value={playerPath}
-                    onChange={(event) => setPlayerPath(event.target.value)}
+                    onChange={(event) => handlePlayerPathChange(event.target.value)}
+                    onBlur={() => scheduleSave(0)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                    }}
                   />
                   <button
                     type="button"
@@ -954,7 +1146,10 @@ export default function SettingsPage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPlayerPath('')}
+                    onClick={() => {
+                      handlePlayerPathChange('');
+                      scheduleSave(0);
+                    }}
                     className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
                     清除
@@ -973,7 +1168,8 @@ export default function SettingsPage({
                   className="font-mono-tech clip-chamfer-sm w-full border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                   placeholder='例如 "{file}" /seek={seconds} /new'
                   value={playerArgs}
-                  onChange={(event) => setPlayerArgs(event.target.value)}
+                  onChange={(event) => handlePlayerArgsChange(event.target.value)}
+                  onBlur={() => scheduleSave(0)}
                 />
               </label>
 
@@ -982,7 +1178,7 @@ export default function SettingsPage({
                   <button
                     key={preset.label}
                     type="button"
-                    onClick={() => setPlayerArgs(preset.value)}
+                    onClick={() => handlePlayerArgsChange(preset.value, true)}
                     className={`clip-skew-badge border px-3 py-1 text-xs font-bold transition ${
                       playerArgs === preset.value
                         ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
@@ -1044,7 +1240,11 @@ export default function SettingsPage({
                     className="clip-chamfer-sm min-w-[200px] flex-1 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
                     placeholder={settings?.defaultPluginsDir ?? ''}
                     value={pluginsDir}
-                    onChange={(event) => setPluginsDir(event.target.value)}
+                    onChange={(event) => handlePluginsDirChange(event.target.value)}
+                    onBlur={() => scheduleSave(0)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                    }}
                   />
                   <button
                     type="button"
@@ -1055,7 +1255,10 @@ export default function SettingsPage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPluginsDir('')}
+                    onClick={() => {
+                      handlePluginsDirChange('');
+                      scheduleSave(0);
+                    }}
                     className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold text-[var(--text-muted)]"
                   >
                     恢复默认
@@ -1064,7 +1267,7 @@ export default function SettingsPage({
               </label>
               <p className="text-xs text-[var(--text-muted)]">
                 当前生效：<span className="font-mono-tech">{plugins?.root ?? ''}</span>
-                （修改根目录后需点右上角「保存设置」生效）
+                （修改后自动保存并生效）
               </p>
 
               {!plugins || plugins.plugins.length === 0 ? (
@@ -1237,7 +1440,11 @@ export default function SettingsPage({
                 <span className="text-xs font-bold text-[var(--text-primary)]">
                   隐藏标记为成人内容的条目（条目库与分类页右上角 H 钮可随时切换）
                 </span>
-                <TechSwitch checked={hideNsfw} onCheckedChange={setHideNsfw} label="隐藏成人内容" />
+                <TechSwitch
+                  checked={hideNsfw}
+                  onCheckedChange={handleHideNsfwChange}
+                  label="隐藏成人内容"
+                />
               </div>
 
               <div className="flex items-center justify-between pt-2">
@@ -1325,7 +1532,7 @@ export default function SettingsPage({
                 </span>
                 <TechSwitch
                   checked={closeToTray}
-                  onCheckedChange={setCloseToTray}
+                  onCheckedChange={handleCloseToTrayChange}
                   label="关闭主窗口时留驻托盘"
                 />
               </div>

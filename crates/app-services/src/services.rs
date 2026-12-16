@@ -52,9 +52,13 @@ use crate::dto::{
     ResolveReportDto, ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
     SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
-use crate::dto::{PlayerStateDto, PlayerTrackDto};
+use crate::dto::{PlayerStateDto, PlayerStatsDto, PlayerTrackDto};
 use crate::error::{ApiResult, AppError};
 use crate::playback::{EmbeddedPlayer, EmbeddedSessionInfo};
+use crate::player_settings::{
+    base_mpv_options, diff_extra_args, mpv_config, normalize_player_settings, parse_extra_args,
+    PlayerSettings, PlayerSettingsUpdate,
+};
 use crate::settings::{
     AppSettings, BangumiConfigInput, PlaybackMode, ResourceRoot, SettingsInput, SettingsService,
     DEFAULT_BANGUMI_REDIRECT_URI,
@@ -293,6 +297,15 @@ impl Services {
             Arc::new(SqliteGameBindingRepository::new(Arc::clone(&db)));
         let store = Arc::new(SqliteSettingsStore::new(Arc::clone(&db)));
         let settings = SettingsService::new(store, cache_root.join("metadata"));
+        // 播放器设置中心：首次初始化引擎前先注入持久化配置（音频输出 / 解码 / 默认倍速 / 选项）。
+        let saved_player_settings = match settings.load_player_settings() {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(error = %err, "读取播放器设置失败，使用默认配置");
+                PlayerSettings::default()
+            }
+        };
+        embedded.configure(mpv_config(&saved_player_settings));
         // 内置应用构建下清掉旧版本残留的用户凭据（不会有任何界面入口再改它）。
         match settings.purge_saved_bangumi_credentials() {
             Ok(true) => tracing::info!("已清理旧版本保存的 Bangumi 应用凭据（当前使用内置应用）"),
@@ -1494,6 +1507,7 @@ impl Services {
         // 先确认文件真实存在，再解析播放器：文件找不到时不该先报播放器的问题。
         // 播放方式由设置决定：内嵌 libmpv；外部模式下 player_path 为空则交给系统默认关联程序。
         let settings = self.settings.load()?;
+        let player_settings = self.settings.load_player_settings()?;
         let choice = PlayerBackendChoice::from_settings(&settings);
 
         // 断点续播：取本集已有进度作为起点，进度写入时按「起点 + 本次时长」累加。
@@ -1502,11 +1516,15 @@ impl Services {
             .progress
             .get(&item.id, episode, ProgressSource::Local)?;
         let completed = saved.as_ref().map(|row| row.completed).unwrap_or(false);
-        let start_seconds = saved
-            .as_ref()
-            .filter(|row| !row.completed)
-            .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
-            .unwrap_or(0);
+        let start_seconds = if !player_settings.resume_playback {
+            0
+        } else {
+            saved
+                .as_ref()
+                .filter(|row| !row.completed)
+                .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
+                .unwrap_or(0)
+        };
         if completed {
             tracing::info!(item = %item.id, episode, "该集已看完，从头开始播放");
         }
@@ -2009,6 +2027,139 @@ impl Services {
         let state = self.player_state_dto()?;
         self.publish_player_state_event(&state);
         Ok(state)
+    }
+
+    /// 读取独立播放器设置中心配置。
+    pub fn get_player_settings(&self) -> ApiResult<PlayerSettings> {
+        self.settings.load_player_settings()
+    }
+
+    /// 保存播放器设置：校验 → 校验高级参数 → 持久化 → 即时应用。
+    ///
+    /// 返回规范化后的设置与需要重新初始化才能完全生效的提示；
+    /// 音频输出等启动期参数已写入持久化配置，引擎下次创建时生效。
+    pub fn save_player_settings(&self, input: PlayerSettings) -> ApiResult<PlayerSettingsUpdate> {
+        let previous = self.settings.load_player_settings()?;
+        let next = normalize_player_settings(input)?;
+        let extra_options = parse_extra_args(&next.extra_args).map_err(AppError::Validation)?;
+        if let Some(engine) = self.embedded.engine_handle() {
+            engine
+                .validate_options(&extra_options)
+                .map_err(AppError::Player)?;
+        }
+        self.settings.store_player_settings(&next)?;
+        self.embedded.configure(mpv_config(&next));
+        let hints = self.apply_player_settings_runtime(&previous, &next, &extra_options);
+        Ok(PlayerSettingsUpdate {
+            settings: next,
+            hints,
+        })
+    }
+
+    /// 恢复播放器设置默认值，并即时应用可运行时调整的参数。
+    pub fn reset_player_settings(&self) -> ApiResult<PlayerSettingsUpdate> {
+        let previous = self.settings.load_player_settings()?;
+        let next = PlayerSettings::default();
+        self.settings.clear_player_settings()?;
+        self.embedded.configure(mpv_config(&next));
+        let hints = self.apply_player_settings_runtime(&previous, &next, &[]);
+        Ok(PlayerSettingsUpdate {
+            settings: next,
+            hints,
+        })
+    }
+
+    /// 把变更的播放器设置即时应用到已初始化的内嵌引擎；启动期参数只累计提示。
+    fn apply_player_settings_runtime(
+        &self,
+        previous: &PlayerSettings,
+        next: &PlayerSettings,
+        extra_options: &[(String, String)],
+    ) -> Vec<String> {
+        let mut hints = Vec::new();
+        let Some(engine) = self.embedded.engine_handle() else {
+            return hints;
+        };
+
+        let previous_options: std::collections::HashMap<String, String> =
+            base_mpv_options(previous).into_iter().collect();
+        for (name, value) in base_mpv_options(next) {
+            if previous_options.get(&name) == Some(&value) {
+                continue;
+            }
+            let applied = if name == "volume" {
+                engine.set_volume(f64::from(next.default_volume))
+            } else {
+                engine.set_property_string(&name, &value)
+            };
+            if let Err(err) = applied {
+                tracing::warn!(option = %name, error = %err, "运行时应用播放器参数失败");
+                hints.push(format!("设置「{name}」已保存，将在下次启动播放器时生效"));
+            }
+        }
+
+        if previous.hwdec != next.hwdec {
+            if let Err(err) = engine.set_property_string("hwdec", &next.hwdec) {
+                tracing::warn!(error = %err, "运行时应用硬件解码设置失败");
+            }
+            hints.push("硬件解码模式已切换，重新打开视频后生效".to_owned());
+        }
+
+        if previous.audio_output != next.audio_output {
+            let label = if next.audio_output == "wasapi" {
+                "WASAPI"
+            } else {
+                "自动"
+            };
+            hints.push(format!("音频输出已切换为「{label}」，重启应用后生效"));
+        }
+        if previous.audio_language != next.audio_language {
+            hints.push("默认音轨偏好将在下次打开视频时生效".to_owned());
+        }
+        if (previous.default_speed - next.default_speed).abs() > f64::EPSILON {
+            if let Err(err) = engine.set_default_speed(next.default_speed) {
+                tracing::warn!(error = %err, "更新引擎默认倍速失败");
+            }
+            if let Err(err) = engine.set_speed(next.default_speed) {
+                tracing::warn!(error = %err, "运行时应用默认倍速失败");
+            }
+        }
+
+        let (changed_extra, removed_extra) = diff_extra_args(previous, next);
+        for (name, value) in extra_options {
+            if !changed_extra
+                .iter()
+                .any(|(changed_name, changed_value)| changed_name == name && changed_value == value)
+            {
+                continue;
+            }
+            if let Err(err) = engine.set_property_string(name, value) {
+                tracing::warn!(option = %name, error = %err, "运行时应用高级参数失败");
+                hints.push(format!(
+                    "高级参数「{name}」已保存，将在下次启动播放器时生效"
+                ));
+            }
+        }
+        if !removed_extra.is_empty() {
+            hints.push(format!(
+                "已移除的高级参数（{}）将在下次启动播放器后失效",
+                removed_extra.join("、")
+            ));
+        }
+
+        self.publish_current_player_state();
+        hints
+    }
+
+    /// 读取当前内嵌引擎的性能监控快照；引擎未初始化时返回空字段。
+    pub fn player_get_stats(&self) -> ApiResult<PlayerStatsDto> {
+        let Some(engine) = self.embedded.engine_handle() else {
+            return Ok(PlayerStatsDto::default());
+        };
+        engine
+            .stats()
+            .map(PlayerStatsDto::from)
+            .map_err(AppError::Player)
     }
 
     fn wait_track_selection(&self, kind: TrackKind, track_id: Option<i64>) {
@@ -7437,6 +7588,79 @@ hello
         assert_eq!(history[0].episode, 2);
         assert_eq!(history[0].file_name, "second cut.mkv");
         assert!(!history[0].special);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn player_settings_persist_validate_and_control_resume() {
+        let base = temp_root("player-settings");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services.set_progress(&id, 1, 30).expect("seed progress");
+
+        // 关闭断点续播：即使已有进度也从 0 开始；其余字段规范化后持久化。
+        let input = PlayerSettings {
+            resume_playback: false,
+            default_speed: 1.25,
+            subtitle_font: "  Noto Sans CJK SC  ".to_owned(),
+            subtitle_color: "#ff0000".to_owned(),
+            subtitle_position: "top".to_owned(),
+            audio_language: "jpn".to_owned(),
+            ..PlayerSettings::default()
+        };
+        let saved = services.save_player_settings(input).expect("save settings");
+        assert!(saved.hints.is_empty(), "无引擎时只持久化，不产生运行时提示");
+        assert_eq!(saved.settings.subtitle_font, "Noto Sans CJK SC");
+        assert_eq!(saved.settings.subtitle_color, "#FF0000");
+        let stored = services.get_player_settings().expect("get settings");
+        assert!(!stored.resume_playback);
+        assert_eq!(stored.default_speed, 1.25);
+        assert_eq!(stored.audio_language, "jpn");
+
+        let session = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        assert_eq!(session.start_seconds, 0, "关闭断点续播后应从 0 开始");
+        assert!(!session.resume_applied);
+
+        // 非法值与保留的高级参数必须拒绝，且不覆盖已保存配置。
+        let mut bad = stored.clone();
+        bad.subtitle_font_size = 500;
+        assert_eq!(
+            services
+                .save_player_settings(bad)
+                .expect_err("bad size")
+                .code(),
+            "validation_error"
+        );
+        let mut reserved = stored.clone();
+        reserved.extra_args = "vo=libmpv".to_owned();
+        assert_eq!(
+            services
+                .save_player_settings(reserved)
+                .expect_err("reserved extra arg")
+                .code(),
+            "validation_error"
+        );
+        assert_eq!(services.get_player_settings().expect("still saved"), stored);
+
+        // 恢复默认清除持久化键，回到默认值；引擎未初始化时统计返回空快照。
+        let reset = services.reset_player_settings().expect("reset");
+        assert_eq!(reset.settings, PlayerSettings::default());
+        assert_eq!(
+            services.get_player_settings().expect("default"),
+            PlayerSettings::default()
+        );
+        let stats = services.player_get_stats().expect("stats");
+        assert!(stats.fps.is_none() && stats.video_codec.is_none());
 
         fs::remove_dir_all(base).ok();
     }

@@ -106,8 +106,8 @@ export default function VideoSurface({
       {/* 暂停时中央的轻量播放提示 */}
       {live && paused && !loading && !ended && !error && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="flex h-16 w-16 items-center justify-center rounded-full border border-white/15 bg-black/35 text-white/85 backdrop-blur-md">
-            <Play className="ml-1 h-6 w-6 fill-current" />
+          <div className="clip-chamfer-md flex h-16 w-16 items-center justify-center border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_76%,transparent)] text-[var(--text-primary)]">
+            <Play className="ml-1 h-6 w-6 fill-current text-[var(--accent-primary)]" />
           </div>
         </div>
       )}
@@ -116,17 +116,16 @@ export default function VideoSurface({
         <div
           role="status"
           aria-live="polite"
-          className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/35"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[color-mix(in_oklch,var(--bg-void)_72%,transparent)]"
         >
-          <div className="relative flex h-14 w-14 items-center justify-center">
-            <span className="absolute inset-0 rounded-full border border-white/10" />
-            <Loader2 className="h-8 w-8 animate-spin text-[var(--accent-primary)]" />
+          <div className="clip-chamfer-sm relative flex h-14 w-14 items-center justify-center border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_86%,transparent)]">
+            <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-primary)]" />
           </div>
           <div className="text-center">
-            <div className="font-display text-sm font-extrabold tracking-wide text-white">
+            <div className="font-display text-sm font-extrabold tracking-wide text-[var(--text-primary)]">
               正在载入媒体…
             </div>
-            <div className="font-mono-tech mt-1 max-w-[70vw] truncate text-[11px] text-white/55">
+            <div className="font-mono-tech mt-1 max-w-[70vw] truncate text-[11px] text-[var(--text-muted)]">
               {fileName ?? '准备播放引擎'}
             </div>
           </div>
@@ -134,22 +133,24 @@ export default function VideoSurface({
       )}
 
       {error && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/55 px-4">
+        <div className="absolute inset-0 flex items-center justify-center bg-[color-mix(in_oklch,var(--bg-void)_78%,transparent)] px-4">
           <PlayerGlassPanel className="w-[min(460px,92vw)]" role="alert">
             <div className="flex flex-col items-center gap-4 px-6 py-7 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger-fg)]">
+              <div className="clip-chamfer-sm flex h-12 w-12 items-center justify-center border border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger-fg)]">
                 <AlertTriangle className="h-5 w-5" />
               </div>
               <div>
                 <div className="font-mono-tech text-[9px] font-bold tracking-[0.22em] text-[var(--danger-fg)] uppercase">
                   PLAYBACK ERROR
                 </div>
-                <div className="font-display mt-1 text-lg font-black tracking-wide text-white">
+                <div className="font-display mt-1 text-lg font-black tracking-wide text-[var(--text-primary)]">
                   无法播放此文件
                 </div>
-                <p className="mt-2 text-xs leading-relaxed break-words text-white/65">{error}</p>
+                <p className="mt-2 text-xs leading-relaxed break-words text-[var(--text-muted)]">
+                  {error}
+                </p>
                 {fileName && (
-                  <p className="font-mono-tech mt-2 truncate text-[10px] text-white/40">
+                  <p className="font-mono-tech mt-2 truncate text-[10px] text-[var(--text-muted)]">
                     {fileName}
                   </p>
                 )}
@@ -158,14 +159,14 @@ export default function VideoSurface({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-full border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-bold text-white/85 transition hover:border-white/30 hover:bg-white/10 hover:text-white"
+                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[var(--accent-secondary)]"
                 >
                   返回详情
                 </button>
                 <button
                   type="button"
                   onClick={onRetry}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] transition hover:brightness-110"
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] transition hover:brightness-110"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   重新加载
@@ -177,21 +178,23 @@ export default function VideoSurface({
       )}
 
       {ended && !error && !loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/50 px-4 backdrop-blur-[2px]">
-          <div className="player-fade-in flex flex-col items-center gap-4 text-center">
-            <div className="font-mono-tech text-[10px] font-bold tracking-[0.26em] text-white/55 uppercase">
+        <div className="absolute inset-0 flex items-center justify-center bg-[color-mix(in_oklch,var(--bg-void)_78%,transparent)] px-4 -[2px]">
+          <div className="player-fade-in clip-chamfer-md flex flex-col items-center gap-4 border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_88%,transparent)] px-8 py-7 text-center">
+            <div className="font-mono-tech text-[10px] font-bold tracking-[0.26em] text-[var(--accent-secondary)] uppercase">
               PLAYBACK FINISHED
             </div>
-            <div className="font-display text-2xl font-black tracking-wide text-white drop-shadow">
+            <div className="font-display text-2xl font-black tracking-wide text-[var(--text-primary)]">
               本集播放结束
             </div>
-            {episodeLabel && <div className="text-xs font-bold text-white/55">{episodeLabel}</div>}
+            {episodeLabel && (
+              <div className="text-xs font-bold text-[var(--text-muted)]">{episodeLabel}</div>
+            )}
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
               {hasPrevious && (
                 <button
                   type="button"
                   onClick={onPrevious}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/35 px-4 py-2 text-xs font-bold text-white/85 backdrop-blur-md transition hover:border-white/30 hover:bg-black/50 hover:text-white"
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[var(--accent-secondary)]"
                 >
                   <SkipBack className="h-3.5 w-3.5 fill-current" />
                   上一集
@@ -200,7 +203,7 @@ export default function VideoSurface({
               <button
                 type="button"
                 onClick={onReplay}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/35 px-4 py-2 text-xs font-bold text-white/85 backdrop-blur-md transition hover:border-white/30 hover:bg-black/50 hover:text-white"
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[var(--accent-secondary)]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 重播本集
@@ -209,13 +212,15 @@ export default function VideoSurface({
                 <button
                   type="button"
                   onClick={onNext}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-primary)] px-5 py-2 text-xs font-extrabold text-[var(--text-on-primary)] transition hover:brightness-110"
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-5 py-2 text-xs font-extrabold text-[var(--text-on-primary)] transition hover:brightness-110"
                 >
                   下一集
                   <SkipForward className="h-3.5 w-3.5 fill-current" />
                 </button>
               ) : (
-                <span className="text-[11px] font-bold text-white/45">已经是最后一集</span>
+                <span className="text-[11px] font-bold text-[var(--text-muted)]">
+                  已经是最后一集
+                </span>
               )}
             </div>
           </div>

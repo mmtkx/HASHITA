@@ -14,7 +14,7 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   ApiError,
@@ -176,15 +176,6 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
   const [mineCategories, setMineCategories] = useState<Category[]>([]);
   const [categoryPick, setCategoryPick] = useState('');
   const [savingCategories, setSavingCategories] = useState(false);
-
-  const groups = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const file of detail?.files ?? []) {
-      const key = file.group ?? '主目录';
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    return Array.from(counts.entries());
-  }, [detail]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -827,8 +818,8 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
         </div>
       </ChamferBox>
 
-      {/* 游戏启动 or 动画播放提示 */}
-      {isGame ? (
+      {/* 游戏启动与可执行绑定 */}
+      {isGame && (
         <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
           <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
             游戏启动与可执行绑定
@@ -886,32 +877,6 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
           <p className="text-xs text-[var(--text-muted)]">
             运行状态由进程树轮询判定（每 2 秒）。退出游戏窗口后，状态会自动变为未运行。
           </p>
-        </ChamferBox>
-      ) : (
-        <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-2.5">
-          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
-            播放进度与压制组来源
-          </h2>
-          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-            进度优先读取播放器上报的真实位置（目前支持
-            PotPlayer，拖动进度条也会同步）；其他播放器退化为按进程时长估算，可用「校正」修正。
-            {activeSession && (
-              <span className="ml-2 font-bold text-[var(--accent-secondary)]">
-                正在播放第 {activeSession.episode} 集 · 已{' '}
-                {formatDuration(activeSession.positionSeconds)}
-              </span>
-            )}
-          </p>
-          {groups.length > 1 && (
-            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-              <span className="text-[var(--text-muted)]">来源目录：</span>
-              {groups.map(([group, count]) => (
-                <StatusBadge key={group} tone="neutral">
-                  {group} · {count}
-                </StatusBadge>
-              ))}
-            </div>
-          )}
         </ChamferBox>
       )}
 

@@ -7,6 +7,7 @@ use library_core::settings::{keys, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiResult, AppError};
+use crate::player_settings::{normalize_player_settings, PlayerSettings};
 
 /// ADR-009 中的 `<AppName>`。
 pub const APP_NAME: &str = "HASHITA";
@@ -346,6 +347,44 @@ impl SettingsService {
         })
     }
 
+    /// 读取独立播放器设置；未保存或存储内容损坏时回退默认值。
+    pub fn load_player_settings(&self) -> ApiResult<PlayerSettings> {
+        let Some(raw) = self.store.get(keys::PLAYER_SETTINGS)? else {
+            return Ok(PlayerSettings::default());
+        };
+        if raw.trim().is_empty() {
+            return Ok(PlayerSettings::default());
+        }
+        let parsed: PlayerSettings = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(error = %err, "解析播放器设置失败，回退默认值");
+                return Ok(PlayerSettings::default());
+            }
+        };
+        match normalize_player_settings(parsed) {
+            Ok(settings) => Ok(settings),
+            Err(err) => {
+                tracing::warn!(error = %err, "播放器设置内容无效，回退默认值");
+                Ok(PlayerSettings::default())
+            }
+        }
+    }
+
+    /// 持久化已校验的播放器设置（整份 JSON 覆盖写入）。
+    pub fn store_player_settings(&self, settings: &PlayerSettings) -> ApiResult<()> {
+        let json = serde_json::to_string(settings)
+            .map_err(|err| AppError::Internal(format!("序列化播放器设置失败：{err}")))?;
+        self.store.set(keys::PLAYER_SETTINGS, &json)?;
+        Ok(())
+    }
+
+    /// 清除播放器设置（恢复默认时调用，下次读取得到默认值）。
+    pub fn clear_player_settings(&self) -> ApiResult<()> {
+        self.store.remove(keys::PLAYER_SETTINGS)?;
+        Ok(())
+    }
+
     /// 快速切换「隐藏成人内容」。设置页整表单保存那条路径仍然照旧。
     pub fn set_hide_nsfw(&self, hide: bool) -> ApiResult<()> {
         self.store
@@ -524,7 +563,7 @@ impl SettingsService {
 
     /// 保存设置。全部校验通过后才落库，避免出现「一半新一半旧」的配置。
     pub fn save(&self, input: &SettingsInput) -> ApiResult<AppSettings> {
-        // 先校验播放方式，避免其他配置已经落库后才报错导致半保存。
+        // ---- 第一阶段：只做校验，不写库也不建目录（自动保存时可能收到暂时无效的输入） ----
         let playback_mode = match input.playback_mode.as_deref() {
             Some(raw) => Some(PlaybackMode::parse(raw)?),
             None => None,
@@ -550,50 +589,8 @@ impl SettingsService {
             }
         };
 
-        let cache_dir = match non_empty(input.metadata_cache_dir.clone()) {
-            Some(raw) => {
-                let path = PathBuf::from(raw);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    return Err(AppError::Core(library_core::CoreError::PathUnavailable {
-                        path,
-                        reason: err.to_string(),
-                    }));
-                }
-                Some(path)
-            }
-            None => None,
-        };
-
-        let plugins_dir = match non_empty(input.plugins_dir.clone()) {
-            Some(raw) => {
-                let path = PathBuf::from(raw);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    return Err(AppError::Core(library_core::CoreError::PathUnavailable {
-                        path,
-                        reason: err.to_string(),
-                    }));
-                }
-                Some(path)
-            }
-            None => None,
-        };
-
-        // 多根列表落库；同时把两种类型的第一条写回旧键，保持老调用方可读。
-        let roots_json = serde_json::to_string(&resource_roots)
-            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
-        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
-        let first_anime = resource_roots
-            .iter()
-            .find(|root| root.kind == ItemKind::Anime)
-            .map(|root| root.path.clone());
-        let first_game = resource_roots
-            .iter()
-            .find(|root| root.kind == ItemKind::Game)
-            .map(|root| root.path.clone());
-        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
-        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
-        write_optional(&*self.store, keys::METADATA_CACHE_DIR, cache_dir.as_deref())?;
-        write_optional(&*self.store, keys::PLUGINS_DIR, plugins_dir.as_deref())?;
+        let cache_dir = non_empty(input.metadata_cache_dir.clone()).map(PathBuf::from);
+        let plugins_dir = non_empty(input.plugins_dir.clone()).map(PathBuf::from);
 
         let player_path = match non_empty(input.player_path.clone()) {
             Some(raw) => {
@@ -613,6 +610,36 @@ impl SettingsService {
             }
             None => None,
         };
+
+        // 自定义目录在写入前创建；创建失败同样不落库。
+        for dir in [cache_dir.as_ref(), plugins_dir.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                return Err(AppError::Core(library_core::CoreError::PathUnavailable {
+                    path: dir.clone(),
+                    reason: err.to_string(),
+                }));
+            }
+        }
+
+        // ---- 第二阶段：校验全部通过后再落库 ----
+        let roots_json = serde_json::to_string(&resource_roots)
+            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
+        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
+        let first_anime = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let first_game = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
+        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
+        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
+        write_optional(&*self.store, keys::METADATA_CACHE_DIR, cache_dir.as_deref())?;
+        write_optional(&*self.store, keys::PLUGINS_DIR, plugins_dir.as_deref())?;
         write_optional(&*self.store, keys::PLAYER_PATH, player_path.as_deref())?;
 
         // 参数模板：trim 后为空表示「恢复默认」，此时不下发占位符替换，由上层用默认模板。

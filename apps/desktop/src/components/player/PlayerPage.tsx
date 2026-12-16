@@ -1,17 +1,30 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ChevronLeft } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 
-import { getItem, listProgress, type ItemDetail } from '../../api';
+import {
+  getItem,
+  getPlayerSettings,
+  listSystemFonts,
+  playerGetStats,
+  savePlayerSettings,
+  type ItemDetail,
+  type PlayerSettings,
+  type PlayerStats,
+} from '../../api';
 import { readAutoNext, writeAutoNext } from '../../playerPrefs';
+import { SHORTCUTS_UPDATED_EVENT, actionFromEvent, loadShortcuts } from '../../playerShortcuts';
 import AudioTrackPanel from './AudioTrackPanel';
 import PlayerControls, { type PlayerMenu } from './PlayerControls';
 import { PlayerIconButton } from './PlayerPrimitives';
-import PlayerSettings from './PlayerSettings';
+import PlayerContextMenu from './PlayerContextMenu';
+import PlayerSettingsCenter, { type TabKey } from './PlayerSettingsCenter';
 import PlaylistPanel from './PlaylistPanel';
 import SpeedSelector from './SpeedSelector';
 import SubtitlePanel from './SubtitlePanel';
 import VideoSurface from './VideoSurface';
-import { buildPlaylist, fileNameFromPath, type PlaylistEntry } from './labels';
+import { buildPlaylist, fileNameFromPath, formatSpeed, type PlaylistEntry } from './labels';
 import { usePlayerState, type PlaybackFinishedInfo } from './usePlayerState';
 
 type ActivePanel = PlayerMenu | 'playlist' | null;
@@ -29,7 +42,6 @@ const POPOVER_CLASS =
 
 export default function PlayerPage({ itemId, onClose }: Props) {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
-  const [watched, setWatched] = useState<Map<number, number>>(new Map());
   const [filesLoading, setFilesLoading] = useState(true);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [autoNext, setAutoNext] = useState(() => readAutoNext());
@@ -37,15 +49,26 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const [previewPosition, setPreviewPosition] = useState<number | null>(null);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hoveringChrome, setHoveringChrome] = useState(false);
+  const [showPerfMonitor, setShowPerfMonitor] = useState(false);
+  const [perfStats, setPerfStats] = useState<PlayerStats | null>(null);
+  const [playerSettings, setPlayerSettings] = useState<PlayerSettings | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<TabKey>('video');
+  const [systemFonts, setSystemFonts] = useState<string[]>([]);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   const noticeTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const closingRef = useRef(false);
+  const stageDragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const suppressStageClickRef = useRef(false);
   const finishedRef = useRef<(info: PlaybackFinishedInfo) => void>(() => undefined);
   const playlistRef = useRef<PlaylistEntry[]>([]);
   const autoNextRef = useRef(autoNext);
 
   const lastFinishedRef = useRef<{ itemId: string; episode: number; at: number } | null>(null);
+  const playerSettingsRef = useRef<PlayerSettings | null>(null);
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const shortcutsRef = useRef(loadShortcuts());
 
   const flashNotice = useCallback((text: string) => {
     setNotice(text);
@@ -56,6 +79,42 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     }, NOTICE_MS);
   }, []);
 
+  // 右键菜单 / 设置中心共用的设置保存：乐观更新 + 串行落库，失败时回读后端配置。
+  const applyPlayerSettings = useCallback(
+    (updater: (prev: PlayerSettings) => PlayerSettings) => {
+      const prev = playerSettingsRef.current;
+      if (!prev) return;
+      const next = updater(prev);
+      playerSettingsRef.current = next;
+      setPlayerSettings(next);
+      setShowPerfMonitor(next.showPerfMonitor);
+      settingsQueueRef.current = settingsQueueRef.current.then(async () => {
+        try {
+          const result = await savePlayerSettings(next);
+          if (playerSettingsRef.current === next) {
+            playerSettingsRef.current = result.settings;
+            setPlayerSettings(result.settings);
+            setShowPerfMonitor(result.settings.showPerfMonitor);
+          }
+          if (result.hints.length > 0) flashNotice(result.hints.join('；'));
+        } catch (err) {
+          if (playerSettingsRef.current === next) {
+            flashNotice(`保存设置失败：${err instanceof Error ? err.message : String(err)}`);
+            try {
+              const fresh = await getPlayerSettings();
+              playerSettingsRef.current = fresh;
+              setPlayerSettings(fresh);
+              setShowPerfMonitor(fresh.showPerfMonitor);
+            } catch {
+              // 回读失败时保留乐观值，等待下次打开设置中心时刷新
+            }
+          }
+        }
+      });
+    },
+    [flashNotice],
+  );
+
   const handleFinished = useCallback((info: PlaybackFinishedInfo) => {
     finishedRef.current(info);
   }, []);
@@ -63,35 +122,14 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const player = usePlayerState({ itemId, onPlaybackFinished: handleFinished });
   const { openNext, shutdown } = player;
 
-  const refreshWatched = useCallback(() => {
-    listProgress(itemId)
-      .then((rows) => {
-        setWatched(
-          new Map(
-            rows
-              .filter((row) => row.watchedSeconds > 0)
-              .map((row) => [row.episode, row.watchedSeconds] as const),
-          ),
-        );
-      })
-      .catch(() => undefined);
-  }, [itemId]);
-
-  // 剧集列表与已看进度只加载一次；播放状态全部由事件驱动。
+  // 剧集列表只加载一次；播放状态全部由事件驱动。
   useEffect(() => {
     let cancelled = false;
     setFilesLoading(true);
-    Promise.all([getItem(itemId), listProgress(itemId).catch(() => [])])
-      .then(([data, rows]) => {
+    getItem(itemId)
+      .then((data) => {
         if (cancelled) return;
         setDetail(data);
-        setWatched(
-          new Map(
-            rows
-              .filter((row) => row.watchedSeconds > 0)
-              .map((row) => [row.episode, row.watchedSeconds] as const),
-          ),
-        );
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -172,7 +210,6 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       return; // 同一集重复结束事件不重复触发下一集
     }
     lastFinishedRef.current = { itemId: info.itemId, episode: info.episode, at: now };
-    refreshWatched();
     if (!autoNextRef.current) {
       flashNotice('本集播放结束');
       return;
@@ -197,7 +234,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       hideTimerRef.current = null;
     }
     setChromeVisible(true);
-    if (!playingNow || activePanel !== null || hoveringChrome) return;
+    if (!playingNow || activePanel !== null || contextMenu !== null || hoveringChrome) return;
     hideTimerRef.current = window.setTimeout(() => {
       hideTimerRef.current = null;
       setChromeVisible(false);
@@ -208,7 +245,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         hideTimerRef.current = null;
       }
     };
-  }, [playingNow, activePanel, hoveringChrome]);
+  }, [playingNow, activePanel, contextMenu, hoveringChrome]);
 
   function handlePointerMove() {
     if (!playingNow) {
@@ -220,12 +257,52 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       hideTimerRef.current = null;
     }
     if (!chromeVisible) setChromeVisible(true);
-    if (activePanel === null && !hoveringChrome) {
+    if (activePanel === null && contextMenu === null && !hoveringChrome) {
       hideTimerRef.current = window.setTimeout(() => {
         hideTimerRef.current = null;
         setChromeVisible(false);
       }, CHROME_HIDE_MS);
     }
+  }
+
+  // 在视频画面空白处按住并拖动超过阈值 -> 拖动整个窗口（不吞掉普通点击播放 / 双击全屏）。
+  function handleRootPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    suppressStageClickRef.current = false;
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || !target.closest('[data-player-stage]')) return;
+    if (
+      target.closest(
+        'button, a, input, select, textarea, label, [role="dialog"], [data-player-controls]',
+      )
+    ) {
+      return;
+    }
+    stageDragRef.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+    };
+  }
+
+  function handleRootPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    handlePointerMove();
+    const drag = stageDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (dx * dx + dy * dy < 36) return;
+    stageDragRef.current = null;
+    suppressStageClickRef.current = true;
+    void getCurrentWindow()
+      .startDragging()
+      .catch(() => {
+        suppressStageClickRef.current = false;
+      });
+  }
+
+  function handleRootPointerEnd() {
+    stageDragRef.current = null;
   }
 
   const handleClose = useCallback(async () => {
@@ -276,10 +353,13 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   }, [currentIndex, player]);
 
   const handleToggleMenu = useCallback((menu: PlayerMenu) => {
+    setContextMenu(null);
+    if (menu === 'settings') setSettingsInitialTab('video');
     setActivePanel((current) => (current === menu ? null : menu));
   }, []);
 
   const handleTogglePlaylist = useCallback(() => {
+    setContextMenu(null);
     setActivePanel((current) => (current === 'playlist' ? null : 'playlist'));
   }, []);
 
@@ -290,6 +370,18 @@ export default function PlayerPage({ itemId, onClose }: Props) {
 
   const handleToggleAutoNext = useCallback((checked: boolean) => {
     setAutoNext(checked);
+  }, []);
+
+  const handlePlayerSettingsChange = useCallback((next: PlayerSettings) => {
+    playerSettingsRef.current = next;
+    setPlayerSettings(next);
+    setShowPerfMonitor(next.showPerfMonitor);
+  }, []);
+
+  const handleOpenSettingsCenter = useCallback((tab?: TabKey) => {
+    setContextMenu(null);
+    setSettingsInitialTab(tab ?? 'video');
+    setActivePanel('settings');
   }, []);
 
   const handleSelectSubtitle = useCallback(
@@ -321,7 +413,31 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     [player],
   );
 
-  // 键盘快捷键；通过 ref 读最新闭包，避免 200ms 时间事件反复重绑监听。
+  // 当前集内小数级微调倍速；切换集数/条目时引擎 open 会恢复默认倍速。
+  const adjustSpeed = useCallback(
+    (delta: number) => {
+      const current = player.state?.speed ?? 1;
+      const next = Math.min(4, Math.max(0.25, Math.round((current + delta) * 100) / 100));
+      if (Math.abs(next - current) < 0.0001) return;
+      void player.setSpeed(next);
+      flashNotice(`倍速 ${formatSpeed(next)}`);
+    },
+    [flashNotice, player],
+  );
+
+  const seekRelative = useCallback(
+    (step: number) => {
+      const max = player.duration;
+      const targetTime =
+        max > 0
+          ? Math.min(Math.max(displayPosition + step, 0), max)
+          : Math.max(displayPosition + step, 0);
+      void player.seek(targetTime);
+    },
+    [displayPosition, player],
+  );
+
+  // 键盘快捷键：绑定来自可自定义配置（playerShortcuts），通过 ref 读最新闭包。
   const keyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => undefined);
   keyHandlerRef.current = (event: KeyboardEvent) => {
     const target = event.target as HTMLElement | null;
@@ -331,49 +447,71 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         return;
       }
     }
+    if (event.code === 'Escape') {
+      event.preventDefault();
+      if (contextMenu !== null) {
+        setContextMenu(null);
+      } else if (activePanel !== null) {
+        setActivePanel(null);
+      } else if (player.state?.fullscreen) {
+        void player.setFullscreen(false);
+      } else {
+        void handleClose();
+      }
+      return;
+    }
+    if (contextMenu !== null) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
 
-    switch (event.code) {
-      case 'Space':
-      case 'KeyK':
+    const action = actionFromEvent(event, shortcutsRef.current);
+    if (!action) {
+      // 兼容原有 Shift + 方向键 ±30 秒（组合键未被自定义占用时）。
+      if (
+        event.shiftKey &&
+        status !== 'idle' &&
+        (event.code === 'ArrowLeft' || event.code === 'ArrowRight')
+      ) {
+        event.preventDefault();
+        seekRelative((event.code === 'ArrowLeft' ? -1 : 1) * 30);
+      }
+      return;
+    }
+
+    switch (action) {
+      case 'togglePlay':
         event.preventDefault();
         if (!event.repeat) handleTogglePlay();
         break;
-      case 'ArrowLeft':
-      case 'ArrowRight': {
+      case 'seekBack':
+      case 'seekForward': {
         if (status === 'idle') return;
         event.preventDefault();
-        const step = (event.shiftKey ? 30 : 5) * (event.code === 'ArrowLeft' ? -1 : 1);
-        const max = player.duration;
-        const targetTime =
-          max > 0
-            ? Math.min(Math.max(displayPosition + step, 0), max)
-            : Math.max(displayPosition + step, 0);
-        void player.seek(targetTime);
+        seekRelative((action === 'seekBack' ? -1 : 1) * 5);
         break;
       }
-      case 'ArrowUp':
-      case 'ArrowDown': {
+      case 'volumeUp':
+      case 'volumeDown': {
         if (status === 'idle') return;
         event.preventDefault();
         const base = player.state?.volume ?? 100;
-        player.setVolume(Math.min(100, Math.max(0, base + (event.code === 'ArrowUp' ? 5 : -5))));
+        player.setVolume(Math.min(100, Math.max(0, base + (action === 'volumeUp' ? 5 : -5))));
         break;
       }
-      case 'KeyM':
+      case 'mute':
+        event.preventDefault();
         if (!event.repeat) player.toggleMute();
         break;
-      case 'KeyF':
+      case 'fullscreen':
+        event.preventDefault();
         if (!event.repeat) handleToggleFullscreen();
         break;
-      case 'Escape':
-        if (activePanel !== null) {
-          setActivePanel(null);
-        } else if (player.state?.fullscreen) {
-          void player.setFullscreen(false);
-        } else {
-          void handleClose();
-        }
+      case 'speedDown':
+        event.preventDefault();
+        if (!event.repeat && status !== 'idle') adjustSpeed(-0.1);
+        break;
+      case 'speedUp':
+        event.preventDefault();
+        if (!event.repeat && status !== 'idle') adjustSpeed(0.1);
         break;
       default:
         break;
@@ -386,6 +524,66 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     return () => window.removeEventListener('keydown', listener);
   }, []);
 
+  // 设置中心修改快捷键后同步播放页内存表。
+  useEffect(() => {
+    const sync = () => {
+      shortcutsRef.current = loadShortcuts();
+    };
+    window.addEventListener(SHORTCUTS_UPDATED_EVENT, sync);
+    return () => window.removeEventListener(SHORTCUTS_UPDATED_EVENT, sync);
+  }, []);
+
+  // 右键菜单打开时懒加载系统字体，供字幕字体子菜单选择。
+  useEffect(() => {
+    if (contextMenu === null || systemFonts.length > 0) return;
+    let cancelled = false;
+    listSystemFonts()
+      .then((fonts) => {
+        if (!cancelled) setSystemFonts(fonts);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [contextMenu, systemFonts.length]);
+
+  // 性能监控：打开播放器时读取持久化偏好；设置中心变更时同步。
+  useEffect(() => {
+    let cancelled = false;
+    getPlayerSettings()
+      .then((data) => {
+        if (cancelled) return;
+        playerSettingsRef.current = data;
+        setPlayerSettings(data);
+        setShowPerfMonitor(data.showPerfMonitor);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showPerfMonitor || !live) {
+      setPerfStats(null);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      playerGetStats()
+        .then((stats) => {
+          if (!cancelled) setPerfStats(stats);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [showPerfMonitor, live]);
+
   const toast = notice ?? player.actionError;
   const chromeShown = chromeVisible;
   const headerInteractive = chromeShown ? 'opacity-100' : 'pointer-events-none opacity-0';
@@ -395,10 +593,25 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     <div
       data-player-root
       data-player-live={live ? 'true' : 'false'}
-      className={`fixed inset-0 z-[70] overflow-hidden text-white select-none ${
+      className={`fixed inset-0 z-[70] overflow-hidden text-[var(--text-primary)] select-none ${
         cursorHidden ? 'cursor-none' : ''
       }`}
-      onPointerMove={handlePointerMove}
+      onPointerDown={handleRootPointerDown}
+      onPointerMove={handleRootPointerMove}
+      onPointerUp={handleRootPointerEnd}
+      onPointerCancel={handleRootPointerEnd}
+      onContextMenu={(event) => {
+        if (activePanel !== null) return;
+        const target = event.target as HTMLElement | null;
+        if (target && target.closest('input, textarea, select')) return;
+        event.preventDefault();
+        setContextMenu({ x: event.clientX, y: event.clientY });
+      }}
+      onClickCapture={(event) => {
+        if (!suppressStageClickRef.current) return;
+        suppressStageClickRef.current = false;
+        event.stopPropagation();
+      }}
     >
       <VideoSurface
         live={live}
@@ -422,7 +635,8 @@ export default function PlayerPage({ itemId, onClose }: Props) {
 
       {/* 顶栏：返回、作品与当前集信息 */}
       <header
-        className={`absolute inset-x-0 top-0 z-40 flex items-start gap-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-4 pt-4 pb-16 transition-opacity duration-300 sm:px-6 sm:pt-5 ${headerInteractive}`}
+        data-tauri-drag-region
+        className={`absolute inset-x-0 top-0 z-40 flex items-start gap-4 bg-gradient-to-b from-[color-mix(in_oklch,var(--bg-void)_92%,transparent)] via-[color-mix(in_oklch,var(--bg-void)_52%,transparent)] to-transparent px-[clamp(16px,3.2vw,56px)] pt-4 pb-16 transition-opacity duration-300 sm:pt-5 ${headerInteractive}`}
         onPointerEnter={() => setHoveringChrome(true)}
         onPointerLeave={() => setHoveringChrome(false)}
       >
@@ -434,20 +648,22 @@ export default function PlayerPage({ itemId, onClose }: Props) {
           <ChevronLeft className="h-5 w-5" />
         </PlayerIconButton>
 
-        <div className="min-w-0">
-          <div className="font-mono-tech flex items-center gap-2 text-[10px] font-bold tracking-[0.2em] text-white/55 uppercase">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
+        <div className="pointer-events-none min-w-0">
+          <div className="font-mono-tech flex items-center gap-1.5 text-[10px] font-bold tracking-[0.2em] text-[var(--text-muted)] uppercase">
+            <span className="h-1.5 w-1.5 rotate-45 bg-[var(--accent-primary)]" />
             NOW PLAYING // 内嵌播放器
           </div>
           <h1
-            className="font-display mt-0.5 max-w-[46vw] truncate text-base font-extrabold tracking-wide text-white drop-shadow sm:text-lg"
+            className="font-display mt-0.5 max-w-[46vw] truncate text-base font-extrabold tracking-wide text-[var(--text-primary)] sm:text-lg"
             title={title}
           >
             {title || '正在播放'}
           </h1>
-          <div className="mt-0.5 flex items-center gap-2 truncate text-[11px] text-white/55">
-            {currentEntry && <span className="font-bold text-white/80">{currentEntry.label}</span>}
-            {currentEntry && currentFileName && <span className="text-white/25">·</span>}
+          <div className="mt-0.5 flex items-center gap-2 truncate text-[11px] text-[var(--text-muted)]">
+            {currentEntry && (
+              <span className="font-bold text-[var(--text-primary)]">{currentEntry.label}</span>
+            )}
+            {currentEntry && currentFileName && <span className="opacity-50">·</span>}
             <span className="truncate">
               {currentFileName ? fileNameFromPath(currentFileName) : ' '}
             </span>
@@ -459,23 +675,75 @@ export default function PlayerPage({ itemId, onClose }: Props) {
 
         <div className="flex shrink-0 items-center gap-2">
           {autoNext && (
-            <span className="clip-chamfer-sm hidden items-center gap-1.5 border border-white/10 bg-black/30 px-2.5 py-1 font-mono-tech text-[10px] font-bold tracking-wider text-white/60 backdrop-blur-md lg:inline-flex">
+            <span className="clip-chamfer-sm font-mono-tech hidden items-center gap-1.5 border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_82%,transparent)] px-2.5 py-1 text-[10px] font-bold tracking-wider text-[var(--text-muted)] lg:inline-flex">
               自动连播
             </span>
           )}
           {state?.hwdec && state.hwdec !== 'no' && (
-            <span className="clip-chamfer-sm hidden items-center gap-1.5 border border-white/10 bg-black/30 px-2.5 py-1 font-mono-tech text-[10px] font-bold tracking-wider text-white/60 backdrop-blur-md md:inline-flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
+            <span className="clip-chamfer-sm font-mono-tech hidden items-center gap-1.5 border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_82%,transparent)] px-2.5 py-1 text-[10px] font-bold tracking-wider text-[var(--text-muted)] md:inline-flex">
+              <span className="h-1.5 w-1.5 rotate-45 bg-[var(--ok)]" />
               {state.hwdec.toUpperCase()}
             </span>
           )}
         </div>
       </header>
 
+      {/* 性能监控浮层（可在播放器设置中心 → 性能设置里开关） */}
+      {showPerfMonitor && live && perfStats && (
+        <aside
+          className="clip-chamfer-sm font-mono-tech pointer-events-none absolute top-24 right-4 z-30 hidden min-w-[190px] border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_90%,transparent)] px-3 py-2.5 text-[10px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-float)] sm:block"
+          aria-label="播放性能监控"
+        >
+          <div className="mb-1 flex items-center gap-1.5 text-[9px] font-bold tracking-[0.18em] text-[var(--accent-secondary)] uppercase">
+            <span className="h-1.5 w-1.5 rotate-45 bg-[var(--ok)]" />
+            PERF // MONITOR
+          </div>
+          <div className="flex justify-between gap-4">
+            <span className="text-[var(--text-muted)]">FPS</span>
+            <span className="font-bold text-[var(--text-primary)]">
+              {(() => {
+                const fps = perfStats.fps ?? perfStats.containerFps;
+                return fps != null ? fps.toFixed(1) : '—';
+              })()}
+            </span>
+          </div>
+          <div className="flex justify-between gap-4">
+            <span className="text-[var(--text-muted)]">分辨率</span>
+            <span className="font-bold text-[var(--text-primary)]">
+              {perfStats.width && perfStats.height ? `${perfStats.width}×${perfStats.height}` : '—'}
+              {perfStats.pixelFormat ? ` · ${perfStats.pixelFormat}` : ''}
+            </span>
+          </div>
+          <div className="flex justify-between gap-4">
+            <span className="text-[var(--text-muted)]">视频编码</span>
+            <span className="max-w-[150px] truncate font-bold text-[var(--text-primary)]">
+              {perfStats.videoCodec ? perfStats.videoCodec.split(' ')[0] : '—'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-4">
+            <span className="text-[var(--text-muted)]">硬件解码</span>
+            <span className="font-bold text-[var(--text-primary)]">
+              {perfStats.hwdec && perfStats.hwdec !== 'no' ? perfStats.hwdec.toUpperCase() : '软件'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-4">
+            <span className="text-[var(--text-muted)]">缓存</span>
+            <span className="font-bold text-[var(--text-primary)]">
+              {perfStats.cacheDurationSeconds != null
+                ? `${perfStats.cacheDurationSeconds.toFixed(1)}s`
+                : '—'}
+              {perfStats.cacheSpeedBytes != null && perfStats.cacheSpeedBytes > 0
+                ? ` · ${(perfStats.cacheSpeedBytes / (1024 * 1024)).toFixed(1)}MB/s`
+                : ''}
+            </span>
+          </div>
+        </aside>
+      )}
+
       {/* 轻量提示 */}
       {toast && !stageError && (
         <div className="pointer-events-none absolute top-24 left-1/2 z-50 -translate-x-1/2 px-4">
-          <div className="player-fade-in clip-chamfer-sm border border-white/15 bg-black/80 px-4 py-2 text-xs font-bold text-white shadow-xl backdrop-blur-md">
+          <div className="player-fade-in clip-chamfer-sm border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_92%,transparent)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] shadow-[var(--shadow-float)]">
             {toast}
           </div>
         </div>
@@ -523,12 +791,12 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       )}
 
       {activePanel === 'settings' && (
-        <PlayerSettings
-          className={`${POPOVER_CLASS} w-[380px]`}
-          state={state}
-          fileName={currentFileName}
+        <PlayerSettingsCenter
+          mode="overlay"
+          initialTab={settingsInitialTab}
           autoNext={autoNext}
-          onToggleAutoNext={handleToggleAutoNext}
+          onAutoNextChange={handleToggleAutoNext}
+          onSettingsChange={handlePlayerSettingsChange}
           onClose={() => setActivePanel(null)}
         />
       )}
@@ -540,12 +808,58 @@ export default function PlayerPage({ itemId, onClose }: Props) {
           entries={playlist}
           currentFileName={currentFileName}
           currentEpisode={currentEpisode}
-          watchedByEpisode={watched}
           loading={filesLoading}
-          autoNext={autoNext}
           onSelect={handleSelectEntry}
           onClose={() => setActivePanel(null)}
         />
+      )}
+
+      {contextMenu && activePanel === null && (
+        <>
+          <div
+            className="absolute inset-0 z-[80]"
+            aria-hidden="true"
+            onPointerDown={(event) => {
+              event.stopPropagation();
+              setContextMenu(null);
+            }}
+            onClick={(event) => event.stopPropagation()}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setContextMenu(null);
+            }}
+          />
+          <PlayerContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            state={state}
+            tracks={player.tracks}
+            settings={playerSettings}
+            systemFonts={systemFonts}
+            autoNext={autoNext}
+            playlistOpen={activePanel === 'playlist'}
+            hasPrevious={hasPrevious}
+            hasNext={hasNext}
+            onClose={() => setContextMenu(null)}
+            onTogglePlay={handleTogglePlay}
+            onPrevious={handlePrevious}
+            onNext={handleNext}
+            onToggleFullscreen={handleToggleFullscreen}
+            onTogglePlaylist={handleTogglePlaylist}
+            onToggleAutoNext={handleToggleAutoNext}
+            onSelectTrack={(kind, trackId) => {
+              if (kind === 'subtitle') handleSelectSubtitle(trackId);
+              else handleSelectAudio(trackId);
+            }}
+            onSelectSpeed={handleSpeedSelect}
+            onAdjustSpeed={adjustSpeed}
+            onSetVolume={player.setVolume}
+            onToggleMute={player.toggleMute}
+            onApplySettings={applyPlayerSettings}
+            onOpenSettingsCenter={handleOpenSettingsCenter}
+          />
+        </>
       )}
 
       <PlayerControls

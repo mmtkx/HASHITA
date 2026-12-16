@@ -96,6 +96,7 @@ dependencies = [
  "trash",
  "url",
  "uuid",
+ "winreg",
  "zip 2.6.1",
 ]
 

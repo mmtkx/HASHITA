@@ -430,11 +430,10 @@ html.player-live #root {
 
 .player-volume::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: 999px;
   background: linear-gradient(
     to right,
-    rgba(255, 255, 255, 0.9) var(--fill, 100%),
-    rgba(255, 255, 255, 0.22) var(--fill, 100%)
+    var(--accent-primary) var(--fill, 100%),
+    color-mix(in oklch, var(--text-primary) 22%, transparent) var(--fill, 100%)
   );
 }
 
@@ -442,11 +441,18 @@ html.player-live #root {
   -webkit-appearance: none;
   appearance: none;
   margin-top: -4px;
-  height: 12px;
-  width: 12px;
-  border-radius: 999px;
-  background: #ffffff;
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+  height: 11px;
+  width: 11px;
+  clip-path: polygon(
+    3px 0%,
+    100% 0%,
+    100% calc(100% - 3px),
+    calc(100% - 3px) 100%,
+    0% 100%,
+    0% 3px
+  );
+  background: var(--text-primary);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent-primary) 55%, transparent);
   transition: transform 120ms ease;
 }
 

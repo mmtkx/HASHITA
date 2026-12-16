@@ -23,10 +23,10 @@ export default function SpeedSelector({ speed, onSelect, onClose, className = ''
               type="button"
               aria-pressed={active}
               onClick={() => onSelect(option)}
-              className={`relative flex h-9 items-center justify-center rounded-lg border transition ${
+              className={`clip-chamfer-sm relative flex h-9 items-center justify-center border transition ${
                 active
-                  ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-white'
-                  : 'border-white/10 bg-white/[0.04] text-white/70 hover:border-white/25 hover:bg-white/[0.08] hover:text-white'
+                  ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-deep)] text-[var(--text-muted)] hover:border-[var(--accent-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="font-mono-tech text-xs font-bold">{formatSpeed(option)}</span>
@@ -37,7 +37,7 @@ export default function SpeedSelector({ speed, onSelect, onClose, className = ''
           );
         })}
       </div>
-      <div className="border-t border-white/10 px-4 py-2.5 text-[11px] leading-relaxed text-white/45">
+      <div className="font-mono-tech border-t border-[var(--border-subtle)] px-4 py-2.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
         支持 0.25× – 4.0× 连续区间 · 当前 {formatSpeed(speed)}
       </div>
     </PlayerGlassPanel>

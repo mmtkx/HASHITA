@@ -116,28 +116,28 @@ export default function ProgressBar({
       onPointerCancel={handlePointerCancel}
       onPointerLeave={() => setHoverValue(null)}
       onKeyDown={handleKeyDown}
-      className={`group/progress relative flex h-8 touch-none items-center rounded focus-visible:outline-none ${
+      className={`group/progress relative flex h-8 touch-none items-center focus-visible:outline-none ${
         canSeek ? 'cursor-pointer' : 'cursor-default'
       }`}
     >
       <div
         ref={trackRef}
-        className="relative h-1.5 w-full rounded-full bg-white/20 transition-[height] duration-150 group-hover/progress:h-2"
+        className="clip-chamfer-sm relative h-1.5 w-full bg-[color-mix(in_oklch,var(--text-primary)_22%,transparent)] transition-[height] duration-150 group-hover/progress:h-2"
       >
         {/* 已播放比例 */}
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-[var(--accent-primary)]"
+          className="clip-chamfer-sm absolute inset-y-0 left-0 bg-[var(--accent-primary)]"
           style={{ width: `${ratio * 100}%` }}
         />
         {/* 拖拽 / 悬停时的目标位置提示 */}
         {tooltipRatio !== null && (
           <div
-            className="pointer-events-none absolute inset-y-0 w-px bg-white/50"
+            className="pointer-events-none absolute inset-y-0 w-px bg-[color-mix(in_oklch,var(--text-primary)_55%,transparent)]"
             style={{ left: `${tooltipRatio * 100}%` }}
           />
         )}
         <div
-          className={`absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_0_3px_rgba(0,0,0,0.35)] transition-transform duration-150 ${
+          className={`clip-chamfer-sm absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 border border-[var(--accent-primary)] bg-[var(--text-primary)] transition-transform duration-150 ${
             dragValue !== null ? 'scale-110' : 'scale-0 group-hover/progress:scale-100'
           }`}
           style={{ left: `${ratio * 100}%` }}
@@ -146,7 +146,7 @@ export default function ProgressBar({
 
       {tooltipRatio !== null && tooltipValue !== null && canSeek && (
         <div
-          className="font-mono-tech pointer-events-none absolute -top-6 z-10 -translate-x-1/2 rounded-md border border-white/10 bg-black/85 px-2 py-0.5 text-[11px] font-bold text-white shadow-lg"
+          className="font-mono-tech clip-chamfer-sm pointer-events-none absolute -top-7 z-10 -translate-x-1/2 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] font-bold text-[var(--text-primary)] shadow-[var(--shadow-float)]"
           style={{ left: `${tooltipRatio * 100}%` }}
         >
           {formatDuration(tooltipValue)}

@@ -18,6 +18,9 @@ pub mod keys {
     /// 播放方式：`embedded`（内嵌 libmpv）/ `external`（外部或系统默认播放器）。
     pub const PLAYBACK_MODE: &str = "playback_mode";
 
+    /// 独立播放器设置中心（JSON，字段见 `app_services::player_settings`）。
+    pub const PLAYER_SETTINGS: &str = "player_settings";
+
     /// Bangumi OAuth App ID（`client_id`）。
     pub const BANGUMI_CLIENT_ID: &str = "bangumi_client_id";
     /// Bangumi OAuth App Secret（`client_secret`），仅存本机数据库。

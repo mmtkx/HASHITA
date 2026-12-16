@@ -553,6 +553,7 @@ mod probe {
             dll_path: Some(args.dll.clone()),
             audio_output: args.ao.clone(),
             hwdec: "auto-safe".to_owned(),
+            ..MpvConfig::default()
         }
     }
 
@@ -937,6 +938,7 @@ mod probe {
             dll_path: Some(temp.path.join("missing-libmpv.dll")),
             audio_output: Some("null".to_owned()),
             hwdec: "auto-safe".to_owned(),
+            ..MpvConfig::default()
         })
         .err();
         check(
@@ -955,6 +957,7 @@ mod probe {
             dll_path: Some(bad_dll_path),
             audio_output: Some("null".to_owned()),
             hwdec: "auto-safe".to_owned(),
+            ..MpvConfig::default()
         })
         .err();
         check(

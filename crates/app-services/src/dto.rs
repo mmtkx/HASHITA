@@ -1,4 +1,5 @@
 use library_core::model::{ItemKind, MediaFile, NsfwState, ScanReport};
+use player_adapter::MpvStats;
 use serde::Serialize;
 
 /// 设置页数据。`defaultMetadataCacheDir` 让前端能展示「恢复默认」。
@@ -664,4 +665,37 @@ pub struct PlayerStateDto {
     pub hwdec: Option<String>,
     pub error: Option<String>,
     pub tracks: Vec<PlayerTrackDto>,
+}
+
+/// 播放性能监控快照（播放器设置中心「性能监控」浮层使用）。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStatsDto {
+    pub fps: Option<f64>,
+    pub container_fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub pixel_format: Option<String>,
+    pub hwdec: Option<String>,
+    pub cache_speed_bytes: Option<f64>,
+    pub cache_duration_seconds: Option<f64>,
+}
+
+impl From<MpvStats> for PlayerStatsDto {
+    fn from(stats: MpvStats) -> Self {
+        Self {
+            fps: stats.fps,
+            container_fps: stats.container_fps,
+            video_codec: stats.video_codec,
+            audio_codec: stats.audio_codec,
+            width: stats.width,
+            height: stats.height,
+            pixel_format: stats.pixel_format,
+            hwdec: stats.hwdec,
+            cache_speed_bytes: stats.cache_speed_bytes,
+            cache_duration_seconds: stats.cache_duration_seconds,
+        }
+    }
 }

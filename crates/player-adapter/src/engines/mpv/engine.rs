@@ -11,7 +11,7 @@
 //! 否则 `MpvRenderer` 持有的 `mpv_render_context` 会晚于 `mpv_terminate_destroy` 释放。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -103,6 +103,10 @@ pub struct MpvConfig {
     pub audio_output: Option<String>,
     /// 硬件解码模式，默认 `auto-safe`（不可用时自动回退软解）。
     pub hwdec: String,
+    /// 每次打开新文件时恢复的默认倍速（0.25..=4.0）。
+    pub default_speed: f64,
+    /// 其余启动前选项（名称 / 值），由播放器设置中心映射而来；未知选项只告警不阻断启动。
+    pub options: Vec<(String, String)>,
 }
 
 impl Default for MpvConfig {
@@ -111,8 +115,30 @@ impl Default for MpvConfig {
             dll_path: None,
             audio_output: None,
             hwdec: "auto-safe".to_owned(),
+            default_speed: 1.0,
+            options: Vec::new(),
         }
     }
+}
+
+/// 播放性能监控快照（只读属性；无对应值时字段为 None）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvStats {
+    /// 当前估算的视频帧率。
+    pub fps: Option<f64>,
+    /// 容器帧率。
+    pub container_fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub pixel_format: Option<String>,
+    pub hwdec: Option<String>,
+    /// 缓存读取速度（字节/秒）。
+    pub cache_speed_bytes: Option<f64>,
+    /// 解复用缓存可播放时长（秒）。
+    pub cache_duration_seconds: Option<f64>,
 }
 
 enum Command {
@@ -129,6 +155,8 @@ enum Command {
     SelectSubtitle(Option<i64>),
     SelectVideo(Option<i64>),
     AddSubtitle(PathBuf),
+    SetProperty { name: String, value: String },
+    ValidateOptions(Vec<(String, String)>),
 }
 
 enum ControlMessage {
@@ -138,6 +166,10 @@ enum ControlMessage {
     },
     /// 事件线程触发的内部命令（续播 seek），不需要回执。
     Internal(Command),
+    /// 读取性能监控快照（只在控制线程访问 libmpv 属性）。
+    Stats {
+        reply: SyncSender<Result<MpvStats>>,
+    },
     Shutdown {
         reply: SyncSender<()>,
     },
@@ -159,6 +191,7 @@ pub(crate) struct EngineShared {
     current_path: Mutex<Option<String>>,
     switching: AtomicBool,
     active_entry_id: AtomicI64,
+    default_speed: AtomicU64,
     event_stop: AtomicBool,
     notices: Sender<EngineNotice>,
     events: broadcast::Sender<MpvEvent>,
@@ -268,6 +301,11 @@ impl MpvEngine {
         let (events_tx, _) = broadcast::channel::<MpvEvent>(128);
         let (notices_tx, notices_rx) = events::notice_channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControlMessage>();
+        let default_speed = if config.default_speed.is_finite() {
+            config.default_speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
 
         let shared = Arc::new(EngineShared {
             api: Arc::clone(&api),
@@ -282,6 +320,7 @@ impl MpvEngine {
             current_path: Mutex::new(None),
             switching: AtomicBool::new(false),
             active_entry_id: AtomicI64::new(0),
+            default_speed: AtomicU64::new(default_speed.to_bits()),
             event_stop: AtomicBool::new(false),
             notices: notices_tx,
             events: events_tx,
@@ -400,6 +439,19 @@ impl MpvEngine {
         self.send_command(Command::SetSpeed(speed))
     }
 
+    /// 更新「打开新文件时恢复的默认倍速」（不改变当前会话正在使用的倍速）。
+    pub fn set_default_speed(&self, speed: f64) -> Result<()> {
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            return Err(PlayerError::MpvInvalidArgument(
+                "默认倍速必须在 0.25 到 4.0 之间".to_owned(),
+            ));
+        }
+        self.shared
+            .default_speed
+            .store(speed.to_bits(), Ordering::Release);
+        Ok(())
+    }
+
     /// 记录全屏标记（窗口全屏由宿主控制；引擎将其纳入状态快照）。
     pub fn set_fullscreen(&self, enabled: bool) -> Result<()> {
         self.send_command(Command::SetFullscreen(enabled))
@@ -503,6 +555,38 @@ impl MpvEngine {
         Ok(())
     }
 
+    /// 运行时设置一个 mpv 属性（`mpv_set_property_string` 语义，只在控制线程执行）。
+    pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
+        self.send_command(Command::SetProperty {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+
+    /// 用一次性 mpv 句柄校验选项名与取值是否被当前 libmpv 构建接受（不触碰播放中的句柄）。
+    pub fn validate_options(&self, options: &[(String, String)]) -> Result<()> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        self.send_command(Command::ValidateOptions(options.to_vec()))
+    }
+
+    /// 读取当前播放性能监控快照（无媒体/属性不可用时对应字段为 None）。
+    pub fn stats(&self) -> Result<MpvStats> {
+        let tx = {
+            let guard = self
+                .shared
+                .control_tx
+                .lock()
+                .map_err(|_| PlayerError::LockPoisoned)?;
+            guard.clone().ok_or(PlayerError::MpvShutdown)?
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<MpvStats>>(1);
+        tx.send(ControlMessage::Stats { reply: reply_tx })
+            .map_err(|_| PlayerError::MpvShutdown)?;
+        reply_rx.recv().map_err(|_| PlayerError::MpvShutdown)?
+    }
+
     fn send_command(&self, command: Command) -> Result<()> {
         let tx = {
             let guard = self
@@ -580,6 +664,9 @@ fn control_main(
                     tracing::debug!(error = %err, "内部播放命令失败");
                 }
             }
+            Ok(ControlMessage::Stats { reply }) => {
+                let _ = reply.send(collect_stats(&api, handle));
+            }
             Ok(ControlMessage::Shutdown { reply }) => {
                 shutdown_control(&api, &shared, handle, event_join);
                 let _ = reply.send(());
@@ -630,6 +717,18 @@ fn init_player(
         ("input-default-bindings", "no".to_owned()),
         ("input-vo-keyboard", "no".to_owned()),
         ("input-cursor", "no".to_owned()),
+        // 外挂字幕：同目录同名（含 .sc / .chs / .chs&jpn / .简体 等前后缀，fuzzy 前缀匹配）
+        // 与常见字幕子目录（Windows 上路径列表分隔符为 `;`）；默认优先简体中文。
+        ("sub-auto", "fuzzy".to_owned()),
+        (
+            "sub-file-paths",
+            "sub;subs;subtitles;subtitle;caption;captions;chs;cht;sc;tc;中文字幕;字幕;字幕组;外挂字幕"
+                .to_owned(),
+        ),
+        (
+            "slang",
+            "chs,sc,chi,zh,zh-cn,zh-hans,cht,tc,zh-hant,zh-tw,eng,en,jpn,ja".to_owned(),
+        ),
     ];
     if let Some(ao) = &config.audio_output {
         options.push(("ao", ao.clone()));
@@ -639,10 +738,21 @@ fn init_player(
             tracing::warn!(option = name, value = %value, error = %err.message, "设置 libmpv 选项失败");
         }
     }
+    for (name, value) in &config.options {
+        if let Err(err) = api.set_option(handle, name, value) {
+            tracing::warn!(option = name, value = %value, error = %err.message, "设置播放器设置选项失败");
+        }
+    }
 
     if let Err(err) = api.initialize_handle(handle) {
         api.terminate_destroy(handle);
         return Err(PlayerError::MpvInit(err.message));
+    }
+
+    if config.default_speed.is_finite() && (0.25..=4.0).contains(&config.default_speed) {
+        if let Err(err) = properties::set_double(api, handle, "speed", config.default_speed) {
+            tracing::warn!(error = %err.message, "设置默认倍速失败");
+        }
     }
 
     for (name, format, id) in OBSERVED_PROPERTIES {
@@ -814,6 +924,9 @@ fn execute_command(
             select_track_property(api, shared, handle, "vid", TrackKind::Video, id, "no")
         }
         Command::AddSubtitle(path) => cmd_add_subtitle(api, handle, path),
+        Command::SetProperty { name, value } => properties::set_string(api, handle, &name, &value)
+            .map_err(|err| map_call(&format!("设置属性 {name}"), err)),
+        Command::ValidateOptions(entries) => cmd_validate_options(api, &entries),
     }
 }
 
@@ -854,6 +967,10 @@ fn cmd_open(
     }
     shared.switching.store(true, Ordering::Release);
     shared.active_entry_id.store(0, Ordering::Release);
+    let default_speed = f64::from_bits(shared.default_speed.load(Ordering::Acquire));
+    if let Err(err) = properties::set_double(api, handle, "speed", default_speed) {
+        tracing::debug!(error = %err.message, "loadfile 前重置默认倍速失败");
+    }
 
     let was_paused = {
         let mut state = shared
@@ -862,6 +979,7 @@ fn cmd_open(
             .map_err(|_| PlayerError::LockPoisoned)?;
         let was_paused = state.paused;
         state.status = MpvStatus::Opening;
+        state.speed = default_speed;
         state.error = None;
         state.last_end_reason = None;
         state.position_seconds = Some(0.0);
@@ -1100,6 +1218,78 @@ fn cmd_add_subtitle(api: &MpvApi, handle: RawMpvHandle, path: PathBuf) -> Result
     let mpv_path = path_to_player_string(&path);
     api.command(handle, &["sub-add", &mpv_path, "select"])
         .map_err(|err| map_call("加载外挂字幕", err))
+}
+
+fn cmd_validate_options(api: &MpvApi, entries: &[(String, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let temp = api.create_handle()?;
+    let mut failure: Option<(String, String, i32)> = None;
+    for (name, value) in entries {
+        if let Err(err) = api.set_option(temp, name, value) {
+            failure = Some((name.clone(), err.message, err.code));
+            break;
+        }
+    }
+    api.terminate_destroy(temp);
+    match failure {
+        Some((name, message, code)) => Err(PlayerError::MpvInvalidArgument(format!(
+            "当前 libmpv 不接受参数「{name}」：{message}（错误码 {code}）"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn collect_stats(api: &MpvApi, handle: RawMpvHandle) -> Result<MpvStats> {
+    let fps = properties::get_double(api, handle, "estimated-vf-fps")
+        .ok()
+        .flatten();
+    let container_fps = properties::get_double(api, handle, "container-fps")
+        .ok()
+        .flatten();
+    let video_codec = properties::get_string(api, handle, "video-codec")
+        .ok()
+        .flatten();
+    let audio_codec = properties::get_string(api, handle, "audio-codec")
+        .ok()
+        .flatten();
+    let (mut width, mut height, mut pixel_format) = (None, None, None);
+    if let Ok(node) = properties::get_node(api, handle, "video-params") {
+        width = node
+            .get("w")
+            .and_then(|value| value.as_i64())
+            .map(|value| value.max(0) as u32);
+        height = node
+            .get("h")
+            .and_then(|value| value.as_i64())
+            .map(|value| value.max(0) as u32);
+        pixel_format = node
+            .get("pixelformat")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+    }
+    let hwdec = properties::get_string(api, handle, "hwdec-current")
+        .ok()
+        .flatten();
+    let cache_speed_bytes = properties::get_double(api, handle, "cache-speed")
+        .ok()
+        .flatten();
+    let cache_duration_seconds = properties::get_double(api, handle, "demuxer-cache-duration")
+        .ok()
+        .flatten();
+    Ok(MpvStats {
+        fps,
+        container_fps,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        pixel_format,
+        hwdec,
+        cache_speed_bytes,
+        cache_duration_seconds,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -12,13 +12,14 @@ use crate::dto::{
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
     DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
-    PlayHistoryDto, PlayerStateDto, PlayerTrackDto, PluginEntryDto, PluginInvocationDto,
-    PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto,
-    SettingsDto, SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto, SyncStatsDto,
-    UpdateCheckDto,
+    PlayHistoryDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto, PluginEntryDto,
+    PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto,
+    ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
+    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
+use crate::player_settings::{PlayerSettings, PlayerSettingsUpdate};
 use crate::services::Services;
 use crate::settings::{BangumiConfigInput, SettingsInput};
 
@@ -324,6 +325,45 @@ pub async fn player_fullscreen(
             .map_err(|err| AppError::Internal(format!("切换窗口全屏失败：{err}")))?;
     }
     Ok(state)
+}
+
+/// 读取独立播放器设置中心配置（播放器设置持久化在 app_settings）。
+#[tauri::command]
+pub async fn get_player_settings(services: State<'_, Arc<Services>>) -> ApiResult<PlayerSettings> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_player_settings()).await
+}
+
+/// 保存播放器设置并即时应用到内嵌播放器（返回需要重新初始化才生效的提示）。
+#[tauri::command]
+pub async fn save_player_settings(
+    services: State<'_, Arc<Services>>,
+    settings: PlayerSettings,
+) -> ApiResult<PlayerSettingsUpdate> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.save_player_settings(settings)).await
+}
+
+/// 恢复播放器设置默认值。
+#[tauri::command]
+pub async fn reset_player_settings(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<PlayerSettingsUpdate> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.reset_player_settings()).await
+}
+
+/// 播放性能监控快照（FPS / 分辨率 / 编码 / 缓存）。
+#[tauri::command]
+pub async fn player_get_stats(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStatsDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_stats()).await
+}
+
+/// 扫描系统已安装字体列表（播放器设置中心「字幕字体」下拉选择）。
+#[tauri::command]
+pub async fn list_system_fonts() -> ApiResult<Vec<String>> {
+    run_blocking(|| Ok(crate::player_settings::list_system_fonts())).await
 }
 
 /// 批量取已缓存的封面（data URL，key = itemId），并触发后台补齐缺失项。

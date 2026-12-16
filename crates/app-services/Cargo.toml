@@ -31,5 +31,9 @@ zip = { workspace = true }
 # 且工作区配置已开启 system-proxy（与 Bangumi 同步共用同一套代理行为）。
 reqwest = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# 扫描已安装字体（播放器设置中心「字幕字体」下拉选择）。
+winreg = { workspace = true }
+
 [dev-dependencies]
 uuid = { workspace = true }
