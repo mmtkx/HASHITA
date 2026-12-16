@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "PlayerBackend 抽象、外部播放器适配与播放会话进度估算"
+description = "PlayerBackend 抽象、外部播放器适配、libmpv 内嵌引擎与播放会话进度估算"
 
 [dependencies]
 library-core = { workspace = true }
@@ -16,3 +16,13 @@ thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = { workspace = true }
+# 与 Tauri / Wry 同版本（0.62.2），避免引入第二份 windows crate。
+# 仅内嵌播放器的 D3D11 Render API / DXGI Composition SwapChain / DirectComposition 需要。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

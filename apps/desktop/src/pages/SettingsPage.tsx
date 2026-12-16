@@ -133,6 +133,7 @@ export default function SettingsPage({
   const [pluginsDir, setPluginsDir] = useState('');
   const [playerPath, setPlayerPath] = useState('');
   const [playerArgs, setPlayerArgs] = useState('');
+  const [playbackMode, setPlaybackMode] = useState<'embedded' | 'external'>('external');
   const [closeToTray, setCloseToTray] = useState(true);
   const [hideNsfw, setHideNsfw] = useState(true);
   const [nsfwPending, setNsfwPending] = useState<ItemSummary[]>([]);
@@ -193,6 +194,7 @@ export default function SettingsPage({
         setPluginsDir(data.pluginsDir ?? '');
         setPlayerPath(data.playerPath ?? '');
         setPlayerArgs(data.playerArgs);
+        setPlaybackMode(data.playbackMode ?? 'external');
         setCloseToTray(data.closeToTray);
         setHideNsfw(data.hideNsfw);
         setError(null);
@@ -276,6 +278,7 @@ export default function SettingsPage({
         metadataCacheDir: cacheDir.trim() === '' ? null : cacheDir.trim(),
         playerPath: playerPath.trim() === '' ? null : playerPath.trim(),
         playerArgs: playerArgs.trim() === '' ? null : playerArgs.trim(),
+        playbackMode,
         pluginsDir: pluginsDir.trim() === '' ? null : pluginsDir.trim(),
         closeToTray,
         hideNsfw,
@@ -286,6 +289,7 @@ export default function SettingsPage({
       setPluginsDir(saved.pluginsDir ?? '');
       setPlayerPath(saved.playerPath ?? '');
       setPlayerArgs(saved.playerArgs);
+      setPlaybackMode(saved.playbackMode ?? 'external');
       setCloseToTray(saved.closeToTray);
       setHideNsfw(saved.hideNsfw);
       const rootsChanged =
@@ -894,6 +898,35 @@ export default function SettingsPage({
 
           {activeSection === 'player' && (
             <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                播放方式
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { value: 'embedded', label: '内嵌播放器（libmpv）' },
+                    { value: 'external', label: '外部 / 系统默认播放器' },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => setPlaybackMode(option.value)}
+                    className={`clip-chamfer-sm border px-3.5 py-2 text-xs font-bold transition ${
+                      playbackMode === option.value
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                内嵌播放器使用应用内置的 libmpv
+                引擎，在窗口内播放并支持进度、音轨与字幕控制；外部播放器继续使用下方配置（留空即系统默认关联程序）。保存设置后下次播放生效。
+              </p>
+
               <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
                 外部播放器配置
               </h2>

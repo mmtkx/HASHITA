@@ -111,7 +111,7 @@ fn main() {
         "应用启动"
     );
 
-    let result = tauri::Builder::default()
+    let app_result = tauri::Builder::default()
         // 单实例插件必须是第一个注册的：第二次启动时它会在已有实例里回调，
         // 然后把新进程关掉。没有它，留驻托盘期间双击 exe 就会开出第二个进程抢同一个库。
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -194,6 +194,21 @@ fn main() {
             commands::active_sessions,
             commands::play_episode,
             commands::play_next_episode,
+            commands::player_open,
+            commands::player_play,
+            commands::player_pause,
+            commands::player_stop,
+            commands::player_seek,
+            commands::player_set_volume,
+            commands::player_set_mute,
+            commands::player_set_speed,
+            commands::player_get_state,
+            commands::player_get_tracks,
+            commands::player_select_track,
+            commands::player_add_subtitle,
+            commands::player_next,
+            commands::player_previous,
+            commands::player_fullscreen,
             commands::item_cover,
             commands::item_covers,
             commands::import_drop,
@@ -272,10 +287,20 @@ fn main() {
             commands::category_cover_preview,
             commands::ui_ready,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = result {
-        tracing::error!(error = %err, "应用退出（异常）");
-        eprintln!("应用启动失败：{err}");
+    match app_result {
+        Ok(app) => app.run(|handle, event| {
+            // 所有退出路径（托盘退出、直接关窗且未留驻、系统退出）统一落盘进度并释放内嵌播放器。
+            if let tauri::RunEvent::Exit = event {
+                if let Some(services) = handle.try_state::<Arc<Services>>() {
+                    services.flush_before_exit();
+                }
+            }
+        }),
+        Err(err) => {
+            tracing::error!(error = %err, "应用启动失败");
+            eprintln!("应用启动失败：{err}");
+        }
     }
 }

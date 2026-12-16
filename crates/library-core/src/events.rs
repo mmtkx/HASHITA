@@ -29,6 +29,21 @@ pub mod topic {
     /// plan.md 3.3 未列出：会话结束需要独立主题，否则前端无法区分「进度更新」与「已停止」。
     pub const PLAYER_SESSION_FINISHED: &str = "player:session:finished";
 
+    /// 内嵌播放器统一事件：状态属性变化。
+    pub const PLAYER_STATE_CHANGED: &str = "player:state:changed";
+    /// 播放时间更新（约 200ms 节流）。
+    pub const PLAYER_TIME_UPDATED: &str = "player:time:updated";
+    /// 轨道列表 / 选中轨道变化。
+    pub const PLAYER_TRACK_CHANGED: &str = "player:track:changed";
+    /// 视频轨 / 视频输出变化。
+    pub const PLAYER_VIDEO_CHANGED: &str = "player:video:changed";
+    /// 播放结束（EOF / 停止 / 错误 / 切集等，带结束原因）。
+    pub const PLAYER_PLAYBACK_FINISHED: &str = "player:playback:finished";
+    /// 播放错误。
+    pub const PLAYER_ERROR_OCCURRED: &str = "player:error:occurred";
+    /// 内嵌播放资源就绪（供前端挂载播放器界面 / 渲染层）。
+    pub const PLAYER_RENDER_READY: &str = "player:render:ready";
+
     /// 批量刷新元数据的进度（plan.md 3.3 未列出：批量操作需要可见的进度反馈）。
     pub const METADATA_BATCH_PROGRESS: &str = "metadata:batch:progress";
     /// 某个条目的封面已下载并缓存，前端可重新取图。
@@ -90,6 +105,23 @@ impl TryFrom<&str> for Topic {
     fn try_from(value: &str) -> Result<Self> {
         Self::parse(value)
     }
+}
+
+/// 播放器轨道事件载荷（嵌套字段自带 camelCase）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerTrackPayload {
+    pub id: i64,
+    /// `video` / `audio` / `subtitle` / `unknown`。
+    pub kind: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub default: bool,
+    pub forced: bool,
+    pub external: bool,
+    pub external_filename: Option<String>,
 }
 
 /// 主干道事件。每个变体对应一个固定主题，禁止运行时拼主题名。
@@ -160,6 +192,8 @@ pub enum AppEvent {
         episode: u32,
         file_name: String,
         pid: u32,
+        /// 是否内嵌 libmpv 会话（pid 固定为 0）。外部播放器为 false，旧字段语义不变。
+        embedded: bool,
     },
 
     #[serde(rename = "player:session:progress")]
@@ -167,6 +201,7 @@ pub enum AppEvent {
         item_id: String,
         episode: u32,
         watched_seconds: u64,
+        embedded: bool,
     },
 
     #[serde(rename = "player:session:finished")]
@@ -174,6 +209,75 @@ pub enum AppEvent {
         item_id: String,
         episode: u32,
         watched_seconds: u64,
+        embedded: bool,
+    },
+
+    #[serde(rename = "player:state:changed")]
+    PlayerStateChanged {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        file_name: Option<String>,
+        status: String,
+        paused: bool,
+        volume: f64,
+        muted: bool,
+        speed: f64,
+        fullscreen: bool,
+        audio_track_id: Option<i64>,
+        subtitle_track_id: Option<i64>,
+        video_track_id: Option<i64>,
+        position_seconds: Option<f64>,
+        duration_seconds: Option<f64>,
+    },
+
+    #[serde(rename = "player:time:updated")]
+    PlayerTimeUpdated {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        position_seconds: f64,
+        duration_seconds: Option<f64>,
+    },
+
+    #[serde(rename = "player:track:changed")]
+    PlayerTrackChanged {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        audio_track_id: Option<i64>,
+        subtitle_track_id: Option<i64>,
+        video_track_id: Option<i64>,
+        tracks: Vec<PlayerTrackPayload>,
+    },
+
+    #[serde(rename = "player:video:changed")]
+    PlayerVideoChanged {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        video_track_id: Option<i64>,
+        codec: Option<String>,
+    },
+
+    #[serde(rename = "player:playback:finished")]
+    PlayerPlaybackFinished {
+        item_id: String,
+        episode: u32,
+        watched_seconds: u64,
+        reason: String,
+        embedded: bool,
+    },
+
+    #[serde(rename = "player:error:occurred")]
+    PlayerErrorOccurred {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        message: String,
+        path: Option<String>,
+    },
+
+    #[serde(rename = "player:render:ready")]
+    PlayerRenderReady {
+        item_id: Option<String>,
+        episode: Option<u32>,
+        file_name: Option<String>,
     },
 
     /// 批量刷新元数据时逐条推进的进度。
@@ -233,6 +337,13 @@ impl AppEvent {
             Self::PlayerSessionStarted { .. } => topic::PLAYER_SESSION_STARTED,
             Self::PlayerSessionProgress { .. } => topic::PLAYER_SESSION_PROGRESS,
             Self::PlayerSessionFinished { .. } => topic::PLAYER_SESSION_FINISHED,
+            Self::PlayerStateChanged { .. } => topic::PLAYER_STATE_CHANGED,
+            Self::PlayerTimeUpdated { .. } => topic::PLAYER_TIME_UPDATED,
+            Self::PlayerTrackChanged { .. } => topic::PLAYER_TRACK_CHANGED,
+            Self::PlayerVideoChanged { .. } => topic::PLAYER_VIDEO_CHANGED,
+            Self::PlayerPlaybackFinished { .. } => topic::PLAYER_PLAYBACK_FINISHED,
+            Self::PlayerErrorOccurred { .. } => topic::PLAYER_ERROR_OCCURRED,
+            Self::PlayerRenderReady { .. } => topic::PLAYER_RENDER_READY,
             Self::MetadataBatchProgress { .. } => topic::METADATA_BATCH_PROGRESS,
             Self::MetadataCoverReady { .. } => topic::METADATA_COVER_READY,
             Self::SyncQueueEnqueued { .. } => topic::SYNC_QUEUE_ENQUEUED,
@@ -420,16 +531,84 @@ mod tests {
                 episode: 1,
                 file_name: "01.mkv".into(),
                 pid: 99,
+                embedded: false,
             },
             AppEvent::PlayerSessionProgress {
                 item_id: "2".into(),
                 episode: 1,
                 watched_seconds: 30,
+                embedded: false,
             },
             AppEvent::PlayerSessionFinished {
                 item_id: "2".into(),
                 episode: 1,
                 watched_seconds: 60,
+                embedded: false,
+            },
+            AppEvent::PlayerStateChanged {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                file_name: Some("01.mkv".into()),
+                status: "playing".into(),
+                paused: false,
+                volume: 100.0,
+                muted: false,
+                speed: 1.0,
+                fullscreen: false,
+                audio_track_id: Some(1),
+                subtitle_track_id: None,
+                video_track_id: Some(1),
+                position_seconds: Some(1.0),
+                duration_seconds: Some(60.0),
+            },
+            AppEvent::PlayerTimeUpdated {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                position_seconds: 1.0,
+                duration_seconds: Some(60.0),
+            },
+            AppEvent::PlayerTrackChanged {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                audio_track_id: Some(1),
+                subtitle_track_id: None,
+                video_track_id: Some(1),
+                tracks: vec![PlayerTrackPayload {
+                    id: 1,
+                    kind: "audio".into(),
+                    title: None,
+                    lang: Some("jpn".into()),
+                    codec: Some("aac".into()),
+                    selected: true,
+                    default: true,
+                    forced: false,
+                    external: false,
+                    external_filename: None,
+                }],
+            },
+            AppEvent::PlayerVideoChanged {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                video_track_id: Some(1),
+                codec: Some("h264".into()),
+            },
+            AppEvent::PlayerPlaybackFinished {
+                item_id: "2".into(),
+                episode: 1,
+                watched_seconds: 60,
+                reason: "eof".into(),
+                embedded: true,
+            },
+            AppEvent::PlayerErrorOccurred {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                message: "boom".into(),
+                path: None,
+            },
+            AppEvent::PlayerRenderReady {
+                item_id: Some("2".into()),
+                episode: Some(1),
+                file_name: Some("01.mkv".into()),
             },
             AppEvent::MetadataBatchProgress {
                 done: 1,

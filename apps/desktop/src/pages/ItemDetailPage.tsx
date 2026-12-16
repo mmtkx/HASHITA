@@ -87,6 +87,8 @@ interface Props {
   id: string;
   onBack: () => void;
   onChanged: () => void;
+  /** 内嵌播放：打开全窗口播放器浮层（真正的播放已由 playEpisode 启动）。 */
+  onOpenPlayer: (itemId: string) => void;
 }
 
 function payloadString(payload: Record<string, unknown>, key: string): string | null {
@@ -110,7 +112,7 @@ function parseDuration(input: string): number | null {
   return Math.floor(minutes) * 60 + Math.floor(seconds);
 }
 
-export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
+export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: Props) {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
   const [game, setGame] = useState<GameStatus | null>(null);
   const [progress, setProgress] = useState<ProgressRow[]>([]);
@@ -507,6 +509,14 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
     setNotice(null);
     try {
       const session = await playEpisode(id, fileName);
+      if (session.pid === 0) {
+        // 内嵌 libmpv 会话（pid 固定为 0）：播放已由后端启动，交给全窗口播放器界面接管。
+        setNotice(null);
+        setActiveEpisode(session.episode);
+        onOpenPlayer(id);
+        await refreshPlayback();
+        return;
+      }
       let resumeHint = '';
       if (session.startSeconds > 0) {
         resumeHint = session.resumeApplied

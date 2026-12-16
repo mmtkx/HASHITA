@@ -382,3 +382,83 @@
 .animate-pulse-bar {
   animation: hashita-pulse-bar 2s ease-in-out infinite;
 }
+
+/* ---- 内嵌播放器（全窗口透明浮层） ---- */
+/* 播放中整页透明，让 DirectComposition 里的 libmpv 视频层透上来；非播放页仍由 App 根节点铺不透明底。 */
+html.player-live,
+html.player-live body,
+html.player-live #root {
+  background-color: transparent !important;
+}
+
+.player-stage-backdrop {
+  background-color: #04060b;
+  background-image:
+    radial-gradient(
+      circle at 50% 38%,
+      color-mix(in oklch, var(--accent-primary) 12%, transparent) 0%,
+      transparent 46%
+    ),
+    radial-gradient(color-mix(in oklch, white 4%, transparent) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    26px 26px;
+}
+
+.player-fade-in {
+  animation: player-fade-in 180ms ease-out both;
+}
+
+@keyframes player-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.player-volume {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.player-volume::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    rgba(255, 255, 255, 0.9) var(--fill, 100%),
+    rgba(255, 255, 255, 0.22) var(--fill, 100%)
+  );
+}
+
+.player-volume::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -4px;
+  height: 12px;
+  width: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+  transition: transform 120ms ease;
+}
+
+.player-volume:hover::-webkit-slider-thumb,
+.player-volume:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+.player-volume:focus-visible {
+  outline: none;
+}
+
+.player-volume:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent-primary) 65%, transparent);
+}

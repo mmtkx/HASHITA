@@ -17,6 +17,8 @@ pub struct SettingsDto {
     pub player_path: Option<String>,
     /// 生效中的播放器参数模板（已应用默认值）。
     pub player_args: String,
+    /// 播放方式：`embedded`（内嵌 libmpv）/ `external`（外部或系统默认播放器）。
+    pub playback_mode: String,
     /// Bangumi App ID（`client_id`），未配置为 None。
     pub bangumi_client_id: Option<String>,
     /// OAuth 回调地址，未配置为 None。
@@ -596,4 +598,49 @@ pub struct AppFolderDto {
     /// app（软件自身用） / resource（资源根目录）。
     pub kind: String,
     pub exists: bool,
+}
+
+/// 播放器轨道 DTO。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerTrackDto {
+    pub id: i64,
+    /// `video` / `audio` / `subtitle` / `unknown`。
+    pub kind: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub default: bool,
+    pub forced: bool,
+    pub external: bool,
+    pub external_file_name: Option<String>,
+}
+
+/// 统一播放器状态 DTO：内嵌引擎状态 + 当前会话信息；外部模式返回活动会话概览。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStateDto {
+    /// 当前设置选择的播放方式：`embedded` / `external`。
+    pub mode: String,
+    /// 是否有正在播放/加载/暂停中的会话。
+    pub active: bool,
+    /// `idle` / `opening` / `playing` / `paused` / `stopped` / `ended` / `error`。
+    pub status: String,
+    pub item_id: Option<String>,
+    pub episode: Option<u32>,
+    pub file_name: Option<String>,
+    pub position_seconds: Option<f64>,
+    pub duration_seconds: Option<f64>,
+    pub paused: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub fullscreen: bool,
+    pub audio_track_id: Option<i64>,
+    pub subtitle_track_id: Option<i64>,
+    pub video_track_id: Option<i64>,
+    pub hwdec: Option<String>,
+    pub error: Option<String>,
+    pub tracks: Vec<PlayerTrackDto>,
 }

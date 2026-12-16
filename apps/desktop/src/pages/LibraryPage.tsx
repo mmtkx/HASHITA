@@ -52,6 +52,8 @@ interface Props {
   presetShortcut?: (LibraryPresetShortcut & { nonce: number }) | null;
   onOpen: (id: string) => void;
   onConfigure: () => void;
+  /** 内嵌 libmpv 播放时打开全窗口播放器浮层。 */
+  onOpenPlayer: (itemId: string) => void;
 }
 
 const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
@@ -101,7 +103,13 @@ function describeMedia(item: ItemSummary): string {
   return episodeHint ? `${fileCount} ${unit} · ${episodeHint}` : `${fileCount} ${unit}`;
 }
 
-export default function LibraryPage({ version, presetShortcut, onOpen, onConfigure }: Props) {
+export default function LibraryPage({
+  version,
+  presetShortcut,
+  onOpen,
+  onConfigure,
+  onOpenPlayer,
+}: Props) {
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [kind, setKind] = useState<ItemKind | null>(presetShortcut?.kind ?? null);
   const [keyword, setKeyword] = useState('');
@@ -468,6 +476,11 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         .filter((row) => row.watchedSeconds > 0)
         .reduce((max, row) => Math.max(max, row.episode), 0);
       const session = await playNextEpisode(item.id, lastWatched);
+      if (session && session.pid === 0) {
+        setNotice(null);
+        onOpenPlayer(item.id);
+        return;
+      }
       setNotice(
         session
           ? `已开始播放《${item.title}》第 ${session.episode} 集`
@@ -972,6 +985,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
           title={picking.title}
           onClose={() => setPicking(null)}
           onPlayed={() => setNotice(`已开始播放《${picking.title}》`)}
+          onPlayEmbedded={(id) => onOpenPlayer(id)}
         />
       )}
 

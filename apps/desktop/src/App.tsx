@@ -19,6 +19,7 @@ import type { AccountInfo, ImportTargets, UpdateCheck, UpdateProgress } from './
 import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
 import UpdatePrompt from './components/UpdatePrompt';
+import PlayerPage from './components/player/PlayerPage';
 import AppNav, { type LibraryPresetShortcut, type NavTarget } from './components/ui/AppNav';
 import WindowChrome from './components/ui/WindowChrome';
 import AccountPage from './pages/AccountPage';
@@ -41,6 +42,8 @@ type View = { name: NavTarget } | { name: 'detail'; id: string; from: 'library' 
 
 export default function App() {
   const [view, setView] = useState<View>({ name: 'library' });
+  // 内嵌播放器以全窗口透明浮层呈现：视频由 libmpv 渲染在 WebView2 下方。
+  const [playerItemId, setPlayerItemId] = useState<string | null>(null);
   const [libraryVersion, setLibraryVersion] = useState(0);
   const [themeId, setThemeId] = useState<string>(() => loadSavedThemeId());
   // 侧栏收起状态：跟着用户走，下次启动保持。
@@ -302,8 +305,11 @@ export default function App() {
       if (envelope.topic === 'bangumi:auth:changed') {
         reloadAccount();
       }
-      // 连播放在 App 层：切换页面也继续播放下一集。
+      // 外部播放器的连播放在 App 层：切换页面也继续播放下一集。
+      // 内嵌播放器（embedded=true）的自动连播由播放器浮层按本地播放列表驱动，
+      // 不使用外部轮询会话的 legacy player:session:finished 事件。
       if (envelope.topic === 'player:session:finished') {
+        if (envelope.payload['embedded'] === true) return;
         if (localStorage.getItem('hashita.autoNext') !== '1') return;
         const itemId = String(envelope.payload['itemId'] ?? '');
         const episode = Number(envelope.payload['episode']);
@@ -350,89 +356,99 @@ export default function App() {
   }
 
   return (
-    <div className="hashita-grid-bg flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)]">
-      <WindowChrome
-        activeThemeId={themeId}
-        surfaceMode={surfaceMode}
-        hasCustomTokens={Boolean(customTokens && Object.keys(customTokens).length > 0)}
-        onSelectTheme={handleSelectTheme}
-        onToggleSurfaceMode={() =>
-          handleChangeSurfaceMode(surfaceMode === 'dark' ? 'light' : 'dark')
-        }
-        onResetCustomTokens={() => handleChangeCustomTokens(null)}
-        onOpenThemeSettings={handleOpenThemeSettings}
-        updateNotice={updateNotice}
-        onOpenRelease={(url) => void openExternal(url)}
-        onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
-        onInstallUpdate={() => void handleInstallUpdate()}
-        installingUpdate={installingUpdate}
-        updateProgress={installProgress}
-        onDismissUpdate={() => setUpdateNotice(null)}
-      />
-
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <AppNav
-          activeNav={activeNav}
-          account={account}
-          avatarFailed={avatarFailed}
-          onAvatarError={() => setAvatarFailed(true)}
-          onNavigate={handleNavigate}
-          onLibraryShortcut={handleLibraryShortcut}
-          activeShortcut={
-            shortcutState ? { kind: shortcutState.kind, status: shortcutState.status } : null
+    <div
+      className={`flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)] ${
+        playerItemId ? 'bg-transparent' : 'hashita-grid-bg'
+      }`}
+    >
+      <div className={playerItemId ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
+        <WindowChrome
+          activeThemeId={themeId}
+          surfaceMode={surfaceMode}
+          hasCustomTokens={Boolean(customTokens && Object.keys(customTokens).length > 0)}
+          onSelectTheme={handleSelectTheme}
+          onToggleSurfaceMode={() =>
+            handleChangeSurfaceMode(surfaceMode === 'dark' ? 'light' : 'dark')
           }
-          collapsed={navCollapsed}
-          onToggleCollapsed={() => setNavCollapsed((value) => !value)}
+          onResetCustomTokens={() => handleChangeCustomTokens(null)}
+          onOpenThemeSettings={handleOpenThemeSettings}
+          updateNotice={updateNotice}
+          onOpenRelease={(url) => void openExternal(url)}
+          onOpenUpdateDetails={() => setUpdatePrompt(updateNotice)}
+          onInstallUpdate={() => void handleInstallUpdate()}
+          installingUpdate={installingUpdate}
+          updateProgress={installProgress}
+          onDismissUpdate={() => setUpdateNotice(null)}
         />
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto max-w-[1440px]">
-            {view.name === 'library' && (
-              <LibraryPage
-                version={libraryVersion}
-                presetShortcut={shortcutState}
-                onOpen={(id) => setView({ name: 'detail', id, from: 'library' })}
-                onConfigure={() => setView({ name: 'settings' })}
-              />
-            )}
-            {view.name === 'detail' && (
-              <ItemDetailPage
-                id={view.id}
-                onBack={() =>
-                  setView(view.from === 'categories' ? { name: 'categories' } : { name: 'library' })
-                }
-                onChanged={bumpLibrary}
-              />
-            )}
-            {view.name === 'categories' && (
-              <CategoriesPage
-                onOpen={(id) => setView({ name: 'detail', id, from: 'categories' })}
-              />
-            )}
-            {view.name === 'sync' && <SyncPage />}
-            {view.name === 'account' && (
-              <AccountPage
-                onChanged={reloadAccount}
-                onAccountLoaded={(info) => {
-                  setAccount(info);
-                  setAvatarFailed(false);
-                }}
-              />
-            )}
-            {view.name === 'settings' && (
-              <SettingsPage
-                activeThemeId={themeId}
-                surfaceMode={surfaceMode}
-                customTokens={customTokens}
-                requestedSection={settingsSectionState}
-                onSelectTheme={handleSelectTheme}
-                onChangeSurfaceMode={handleChangeSurfaceMode}
-                onChangeCustomTokens={handleChangeCustomTokens}
-                onSaved={() => setView({ name: 'library' })}
-              />
-            )}
-          </div>
-        </main>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <AppNav
+            activeNav={activeNav}
+            account={account}
+            avatarFailed={avatarFailed}
+            onAvatarError={() => setAvatarFailed(true)}
+            onNavigate={handleNavigate}
+            onLibraryShortcut={handleLibraryShortcut}
+            activeShortcut={
+              shortcutState ? { kind: shortcutState.kind, status: shortcutState.status } : null
+            }
+            collapsed={navCollapsed}
+            onToggleCollapsed={() => setNavCollapsed((value) => !value)}
+          />
+
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">
+            <div className="mx-auto max-w-[1440px]">
+              {view.name === 'library' && (
+                <LibraryPage
+                  version={libraryVersion}
+                  presetShortcut={shortcutState}
+                  onOpen={(id) => setView({ name: 'detail', id, from: 'library' })}
+                  onConfigure={() => setView({ name: 'settings' })}
+                  onOpenPlayer={setPlayerItemId}
+                />
+              )}
+              {view.name === 'detail' && (
+                <ItemDetailPage
+                  id={view.id}
+                  onBack={() =>
+                    setView(
+                      view.from === 'categories' ? { name: 'categories' } : { name: 'library' },
+                    )
+                  }
+                  onChanged={bumpLibrary}
+                  onOpenPlayer={setPlayerItemId}
+                />
+              )}
+              {view.name === 'categories' && (
+                <CategoriesPage
+                  onOpen={(id) => setView({ name: 'detail', id, from: 'categories' })}
+                />
+              )}
+              {view.name === 'sync' && <SyncPage />}
+              {view.name === 'account' && (
+                <AccountPage
+                  onChanged={reloadAccount}
+                  onAccountLoaded={(info) => {
+                    setAccount(info);
+                    setAvatarFailed(false);
+                  }}
+                />
+              )}
+              {view.name === 'settings' && (
+                <SettingsPage
+                  activeThemeId={themeId}
+                  surfaceMode={surfaceMode}
+                  customTokens={customTokens}
+                  requestedSection={settingsSectionState}
+                  onSelectTheme={handleSelectTheme}
+                  onChangeSurfaceMode={handleChangeSurfaceMode}
+                  onChangeCustomTokens={handleChangeCustomTokens}
+                  onSaved={() => setView({ name: 'library' })}
+                />
+              )}
+            </div>
+          </main>
+        </div>
       </div>
 
       {/* 系统文件拖入导入遮罩 */}
@@ -464,6 +480,9 @@ export default function App() {
         progress={installProgress}
         error={installError}
       />
+
+      {/* 内嵌播放器：全窗口透明浮层，视频由后端 libmpv 渲染在 WebView2 下方 */}
+      {playerItemId && <PlayerPage itemId={playerItemId} onClose={() => setPlayerItemId(null)} />}
 
       {/* 拖入时有多个候选目录：先选落点 */}
       {importChoice && (

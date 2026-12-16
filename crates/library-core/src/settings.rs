@@ -15,6 +15,9 @@ pub mod keys {
     /// 播放器启动参数模板，占位符 `{file}` 与 `{seconds}`。
     pub const PLAYER_ARGS: &str = "player_args";
 
+    /// 播放方式：`embedded`（内嵌 libmpv）/ `external`（外部或系统默认播放器）。
+    pub const PLAYBACK_MODE: &str = "playback_mode";
+
     /// Bangumi OAuth App ID（`client_id`）。
     pub const BANGUMI_CLIENT_ID: &str = "bangumi_client_id";
     /// Bangumi OAuth App Secret（`client_secret`），仅存本机数据库。

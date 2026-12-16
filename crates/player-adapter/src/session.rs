@@ -16,6 +16,8 @@ use crate::error::{PlayerError, Result};
 const DEFAULT_TICK: Duration = Duration::from_secs(1);
 
 struct TrackedSession {
+    /// 创建会话时的后端快照：切换播放模式不影响仍在运行的旧会话收尾。
+    backend: Arc<dyn PlayerBackend>,
     item_id: String,
     episode: u32,
     file_name: String,
@@ -82,6 +84,7 @@ fn finalize_position(
 /// 轮询时对会话做的只读快照，避免持锁访问进程表。
 struct SessionSnapshot {
     pid: u32,
+    backend: Arc<dyn PlayerBackend>,
     item_id: String,
     episode: u32,
     file_name: String,
@@ -161,7 +164,43 @@ impl Player {
         start_seconds: u64,
     ) -> Result<PlayingSession> {
         let backend = self.current_backend()?;
-        let pid = backend.play(uri, start_seconds)?;
+        let embedded = backend.is_embedded();
+
+        // 单会话后端（内嵌引擎）开新文件会替换当前会话：先取出旧会话并在新文件加载前
+        // 用旧引擎状态算出最终进度，避免旧进度被新文件的 0 秒状态覆盖或残留成双会话。
+        let replaced = match backend.single_session_pid() {
+            Some(reserved_pid) => {
+                let removed = {
+                    let mut guard = self
+                        .sessions
+                        .lock()
+                        .map_err(|_| PlayerError::LockPoisoned)?;
+                    guard.remove(&reserved_pid)
+                };
+                removed.map(|old| {
+                    let elapsed = old.started.elapsed().as_secs();
+                    let reported = old.backend.get_position(reserved_pid).ok().flatten();
+                    let position = if old.backend.session_alive(reserved_pid) {
+                        resolve_position(old.start_seconds, elapsed, reported, old.last_reported)
+                    } else {
+                        finalize_position(old.start_seconds, elapsed, reported, old.last_reported)
+                    };
+                    (old, position)
+                })
+            }
+            None => None,
+        };
+
+        let pid = match backend.play(uri, start_seconds) {
+            Ok(pid) => pid,
+            Err(err) => {
+                if let Some((old, position)) = replaced {
+                    self.finalize_replaced_session(old, position, "error");
+                }
+                return Err(err);
+            }
+        };
+
         // 传了起点不代表播放器真的跳过去了（模板没 {seconds}、或系统默认播放器不支持）。
         let resume_applied = start_seconds > 0 && backend.resume_applied();
         let started_at = library_core::time::now_iso8601();
@@ -174,6 +213,7 @@ impl Player {
             guard.insert(
                 pid,
                 TrackedSession {
+                    backend: Arc::clone(&backend),
                     item_id: item_id.to_owned(),
                     episode,
                     file_name: file_name.to_owned(),
@@ -189,11 +229,16 @@ impl Player {
             );
         }
 
+        if let Some((old, position)) = replaced {
+            self.finalize_replaced_session(old, position, "switch");
+        }
+
         self.bus.publish(AppEvent::PlayerSessionStarted {
             item_id: item_id.to_owned(),
             episode,
             file_name: file_name.to_owned(),
             pid,
+            embedded,
         });
         // 写回起点：新集创建 0 秒记录，已有进度的集保持原值（不会被清零）。
         self.write_progress(item_id, episode, start_seconds);
@@ -204,6 +249,7 @@ impl Player {
             file = file_name,
             start_seconds,
             resume_applied,
+            embedded,
             "播放会话开始"
         );
 
@@ -217,6 +263,34 @@ impl Player {
             start_seconds,
             resume_applied,
         })
+    }
+
+    /// 收尾被替换掉的旧会话：写最终进度并广播结束事件（原因固定为 switch，前端不触发自动连播）。
+    fn finalize_replaced_session(&self, old: TrackedSession, position: u64, reason: &str) {
+        if progress_changed(old.last_written, position) {
+            self.write_progress(&old.item_id, old.episode, position);
+        }
+        let embedded = old.backend.is_embedded();
+        self.bus.publish(AppEvent::PlayerSessionFinished {
+            item_id: old.item_id.clone(),
+            episode: old.episode,
+            watched_seconds: position,
+            embedded,
+        });
+        self.bus.publish(AppEvent::PlayerPlaybackFinished {
+            item_id: old.item_id,
+            episode: old.episode,
+            watched_seconds: position,
+            reason: reason.to_owned(),
+            embedded,
+        });
+        tracing::info!(
+            episode = old.episode,
+            position,
+            reason,
+            embedded,
+            "旧播放会话已收尾"
+        );
     }
 
     /// 手动校正进度时调用：把运行中会话的起点重置为校正值。
@@ -237,7 +311,6 @@ impl Player {
     }
 
     pub fn active(&self) -> Result<Vec<ActiveSession>> {
-        let backend = self.current_backend()?;
         let snapshot: Vec<SessionSnapshot> = {
             let guard = self
                 .sessions
@@ -247,6 +320,7 @@ impl Player {
                 .iter()
                 .map(|(pid, session)| SessionSnapshot {
                     pid: *pid,
+                    backend: Arc::clone(&session.backend),
                     item_id: session.item_id.clone(),
                     episode: session.episode,
                     file_name: session.file_name.clone(),
@@ -264,7 +338,7 @@ impl Player {
         let mut sessions: Vec<ActiveSession> = snapshot
             .into_iter()
             .map(|session| {
-                let reported = backend.get_position(session.pid).ok().flatten();
+                let reported = session.backend.get_position(session.pid).ok().flatten();
                 ActiveSession {
                     item_id: session.item_id,
                     episode: session.episode,
@@ -287,12 +361,6 @@ impl Player {
 
     /// 轮询一次：存活会话推进进度，已退出的会话写最终进度并广播结束事件。
     pub fn check_once(&self) -> Result<Vec<PlayingSession>> {
-        let backend = self.current_backend()?;
-        let Some(table) = process_table() else {
-            tracing::warn!("无法获取进程表，跳过本轮播放会话检查");
-            return Ok(Vec::new());
-        };
-
         let snapshot: Vec<SessionSnapshot> = {
             let guard = self
                 .sessions
@@ -302,6 +370,7 @@ impl Player {
                 .iter()
                 .map(|(pid, session)| SessionSnapshot {
                     pid: *pid,
+                    backend: Arc::clone(&session.backend),
                     item_id: session.item_id.clone(),
                     episode: session.episode,
                     file_name: session.file_name.clone(),
@@ -316,10 +385,27 @@ impl Player {
                 .collect()
         };
 
+        // 只有存在外部进程后端会话时才需要进程表；纯内嵌会话不依赖系统进程表。
+        let needs_process_table = snapshot
+            .iter()
+            .any(|session| session.backend.uses_process_liveness());
+        let table = if needs_process_table {
+            match process_table() {
+                Some(table) => table,
+                None => {
+                    tracing::warn!("无法获取进程表，跳过本轮播放会话检查");
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+
         let mut finished = Vec::new();
         for session in snapshot {
             let SessionSnapshot {
                 pid,
+                backend,
                 item_id,
                 episode,
                 file_name,
@@ -331,7 +417,12 @@ impl Player {
                 last_reported,
                 last_written,
             } = session;
-            let alive = table.contains_key(&pid);
+            let alive = if backend.uses_process_liveness() {
+                table.contains_key(&pid)
+            } else {
+                backend.session_alive(pid)
+            };
+            let embedded = backend.is_embedded();
             let reported = backend.get_position(pid).ok().flatten();
             let position = if alive {
                 resolve_position(start_seconds, elapsed_seconds, reported, last_reported)
@@ -365,6 +456,7 @@ impl Player {
                         item_id: item_id.clone(),
                         episode,
                         watched_seconds: position,
+                        embedded,
                     });
                 }
                 continue;
@@ -377,16 +469,31 @@ impl Player {
                     .map_err(|_| PlayerError::LockPoisoned)?;
                 guard.remove(&pid);
             }
+            let reason = if embedded {
+                backend.finish_reason(pid).to_owned()
+            } else {
+                "process_exited".to_owned()
+            };
             self.bus.publish(AppEvent::PlayerSessionFinished {
                 item_id: item_id.clone(),
                 episode,
                 watched_seconds: position,
+                embedded,
+            });
+            self.bus.publish(AppEvent::PlayerPlaybackFinished {
+                item_id: item_id.clone(),
+                episode,
+                watched_seconds: position,
+                reason: reason.clone(),
+                embedded,
             });
             tracing::info!(
                 item = %item_id,
                 episode,
                 pid,
                 position,
+                reason = %reason,
+                embedded,
                 "播放会话结束"
             );
             finished.push(PlayingSession {

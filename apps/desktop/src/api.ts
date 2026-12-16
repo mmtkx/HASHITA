@@ -63,6 +63,9 @@ export interface ScanSummary {
   messages: string[];
 }
 
+/** 播放方式：内嵌 libmpv / 外部（或系统默认）播放器。 */
+export type PlaybackMode = 'embedded' | 'external';
+
 /** 一个资源根目录：扫描从它开始，拖入导入也落到它下面。路径本身就是标识。 */
 export interface ResourceRoot {
   path: string;
@@ -81,6 +84,8 @@ export interface Settings {
   playerPath: string | null;
   /** 生效中的播放器参数模板，含 {file} 与 {seconds} 占位符。 */
   playerArgs: string;
+  /** 播放方式：内嵌播放器 / 外部（系统默认）播放器。 */
+  playbackMode: PlaybackMode;
   bangumiClientId: string | null;
   bangumiHasSecret: boolean;
   /** 当前构建内置了 Bangumi 应用：凭据不可见、不可修改。 */
@@ -104,6 +109,8 @@ export interface SettingsInput {
   metadataCacheDir: string | null;
   playerPath: string | null;
   playerArgs: string | null;
+  /** 省略或 null 表示保留已保存的播放方式。 */
+  playbackMode?: PlaybackMode | null;
   pluginsDir: string | null;
   closeToTray: boolean;
   hideNsfw: boolean;
@@ -316,6 +323,121 @@ export function playEpisode(itemId: string, fileName: string): Promise<PlayingSe
 /** 播放指定集之后的下一集；已是最后一集时返回 null。 */
 export function playNextEpisode(itemId: string, episode: number): Promise<PlayingSession | null> {
   return call<PlayingSession | null>('play_next_episode', { itemId, episode });
+}
+
+// ---- 统一播放器命令（阶段三：内嵌 libmpv / 外部播放器兼容） ----
+
+export type PlayerTrackKind = 'video' | 'audio' | 'subtitle' | 'unknown';
+
+export interface PlayerTrack {
+  id: number;
+  kind: PlayerTrackKind;
+  title: string | null;
+  lang: string | null;
+  codec: string | null;
+  selected: boolean;
+  default: boolean;
+  forced: boolean;
+  external: boolean;
+  externalFileName: string | null;
+}
+
+export interface PlayerState {
+  mode: PlaybackMode;
+  active: boolean;
+  /** idle / opening / playing / paused / stopped / ended / error。 */
+  status: string;
+  itemId: string | null;
+  episode: number | null;
+  fileName: string | null;
+  positionSeconds: number | null;
+  durationSeconds: number | null;
+  paused: boolean;
+  volume: number;
+  muted: boolean;
+  speed: number;
+  fullscreen: boolean;
+  audioTrackId: number | null;
+  subtitleTrackId: number | null;
+  videoTrackId: number | null;
+  hwdec: string | null;
+  error: string | null;
+  tracks: PlayerTrack[];
+}
+
+export function playerOpen(itemId: string, fileName: string): Promise<PlayingSession> {
+  return call<PlayingSession>('player_open', { itemId, fileName });
+}
+
+export function playerPlay(): Promise<PlayerState> {
+  return call<PlayerState>('player_play');
+}
+
+export function playerPause(): Promise<PlayerState> {
+  return call<PlayerState>('player_pause');
+}
+
+export function playerStop(): Promise<PlayerState> {
+  return call<PlayerState>('player_stop');
+}
+
+export function playerSeek(seconds: number): Promise<PlayerState> {
+  return call<PlayerState>('player_seek', { seconds });
+}
+
+export function playerSetVolume(volume: number): Promise<PlayerState> {
+  return call<PlayerState>('player_set_volume', { volume });
+}
+
+export function playerSetMute(muted: boolean): Promise<PlayerState> {
+  return call<PlayerState>('player_set_mute', { muted });
+}
+
+export function playerSetSpeed(speed: number): Promise<PlayerState> {
+  return call<PlayerState>('player_set_speed', { speed });
+}
+
+export function playerGetState(): Promise<PlayerState> {
+  return call<PlayerState>('player_get_state');
+}
+
+export function playerGetTracks(): Promise<PlayerTrack[]> {
+  return call<PlayerTrack[]>('player_get_tracks');
+}
+
+export function playerSelectTrack(
+  kind: 'audio' | 'subtitle' | 'video',
+  trackId: number | null,
+): Promise<PlayerState> {
+  return call<PlayerState>('player_select_track', { kind, trackId });
+}
+
+export function playerAddSubtitle(path: string): Promise<PlayerState> {
+  return call<PlayerState>('player_add_subtitle', { path });
+}
+
+export function playerNext(
+  itemId?: string | null,
+  episode?: number | null,
+): Promise<PlayingSession | null> {
+  return call<PlayingSession | null>('player_next', {
+    itemId: itemId ?? null,
+    episode: episode ?? null,
+  });
+}
+
+export function playerPrevious(
+  itemId?: string | null,
+  episode?: number | null,
+): Promise<PlayingSession | null> {
+  return call<PlayingSession | null>('player_previous', {
+    itemId: itemId ?? null,
+    episode: episode ?? null,
+  });
+}
+
+export function playerFullscreen(enabled: boolean): Promise<PlayerState> {
+  return call<PlayerState>('player_fullscreen', { enabled });
 }
 
 /** 批量取已缓存的封面（key = itemId）；缺的会在后台补齐并发事件。 */

@@ -11,13 +11,15 @@ interface Props {
   onClose: () => void;
   /** 播放成功后通知列表刷新「运行中 / 正在播放」状态。 */
   onPlayed?: () => void;
+  /** 内嵌 libmpv 播放（pid 0）时打开全窗口播放器浮层。 */
+  onPlayEmbedded?: (itemId: string) => void;
 }
 
 /**
  * 选集面板：列出条目内的视频文件与已看状态，点一行直接播放。
  * 附属内容展示「特典 N」，读写进度主键仍是 episode；播放传 file.name。
  */
-export default function EpisodePicker({ itemId, title, onClose, onPlayed }: Props) {
+export default function EpisodePicker({ itemId, title, onClose, onPlayed, onPlayEmbedded }: Props) {
   const [files, setFiles] = useState<MediaFile[]>([]);
   const [watched, setWatched] = useState<Map<number, number>>(new Map());
   const [loading, setLoading] = useState(true);
@@ -53,8 +55,10 @@ export default function EpisodePicker({ itemId, title, onClose, onPlayed }: Prop
     setBusyFile(file.name);
     setError(null);
     try {
-      await playEpisode(itemId, file.name);
+      const session = await playEpisode(itemId, file.name);
       onPlayed?.();
+      // 内嵌 libmpv 会话 pid 固定为 0：交给全窗口播放器界面接管。
+      if (session.pid === 0) onPlayEmbedded?.(itemId);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -57,6 +57,35 @@ pub struct CachedAccount {
     pub avatar_url: Option<String>,
 }
 
+/// 播放方式。内部播放器用 `Embedded`；`External` 仍按 `player_path` 区分外部程序或系统默认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackMode {
+    External,
+    Embedded,
+}
+
+impl PlaybackMode {
+    /// 默认保持现有行为（外部/系统默认播放器），内嵌模式需显式启用。
+    pub const DEFAULT: Self = Self::External;
+
+    pub fn parse(raw: &str) -> ApiResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "embedded" => Ok(Self::Embedded),
+            "external" => Ok(Self::External),
+            other => Err(AppError::Validation(format!(
+                "播放方式只能是 embedded 或 external：{other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
 /// 设置页提交的输入。空字符串/null 表示「清除该配置」。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +98,9 @@ pub struct SettingsInput {
     pub metadata_cache_dir: Option<String>,
     pub player_path: Option<String>,
     pub player_args: Option<String>,
+    /// 播放方式：`embedded` / `external`；缺省/None 表示保留已保存值。
+    #[serde(default)]
+    pub playback_mode: Option<String>,
     pub plugins_dir: Option<String>,
     /// 关闭窗口时留驻托盘；缺省为 true（老前端不带该字段时保持默认行为）。
     #[serde(default = "default_close_to_tray")]
@@ -93,6 +125,7 @@ impl Default for SettingsInput {
             metadata_cache_dir: None,
             player_path: None,
             player_args: None,
+            playback_mode: None,
             plugins_dir: None,
             close_to_tray: default_close_to_tray(),
             hide_nsfw: default_close_to_tray(),
@@ -123,6 +156,8 @@ pub struct AppSettings {
     pub metadata_cache_dir_is_default: bool,
     pub player_path: Option<PathBuf>,
     pub player_args: Option<String>,
+    /// 播放方式；默认外部（兼容旧配置），设置里可切换为内嵌 libmpv。
+    pub playback_mode: PlaybackMode,
     pub bangumi_client_id: Option<String>,
     pub bangumi_client_secret: Option<String>,
     pub bangumi_redirect_uri: Option<String>,
@@ -274,6 +309,16 @@ impl SettingsService {
             non_empty(self.store.get(keys::PLAYER_ARGS)?),
             player_path.as_deref(),
         );
+        let playback_mode = match non_empty(self.store.get(keys::PLAYBACK_MODE)?) {
+            Some(raw) => match PlaybackMode::parse(&raw) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    tracing::warn!(error = %err, value = %raw, "播放方式配置无效，回退为 external");
+                    PlaybackMode::DEFAULT
+                }
+            },
+            None => PlaybackMode::DEFAULT,
+        };
 
         Ok(AppSettings {
             anime_root,
@@ -283,6 +328,7 @@ impl SettingsService {
             metadata_cache_dir_is_default: is_default,
             player_path,
             player_args,
+            playback_mode,
             bangumi_client_id: non_empty(self.store.get(keys::BANGUMI_CLIENT_ID)?),
             bangumi_client_secret: non_empty(self.store.get(keys::BANGUMI_CLIENT_SECRET)?),
             bangumi_redirect_uri: non_empty(self.store.get(keys::BANGUMI_REDIRECT_URI)?),
@@ -478,6 +524,11 @@ impl SettingsService {
 
     /// 保存设置。全部校验通过后才落库，避免出现「一半新一半旧」的配置。
     pub fn save(&self, input: &SettingsInput) -> ApiResult<AppSettings> {
+        // 先校验播放方式，避免其他配置已经落库后才报错导致半保存。
+        let playback_mode = match input.playback_mode.as_deref() {
+            Some(raw) => Some(PlaybackMode::parse(raw)?),
+            None => None,
+        };
         // 多根列表优先；老前端只传单根时按单根转换成列表（并允许两根本身嵌套）。
         let resource_roots = match &input.resource_roots {
             Some(list) => validate_roots(list)?,
@@ -569,6 +620,10 @@ impl SettingsService {
         match &player_args {
             Some(args) => self.store.set(keys::PLAYER_ARGS, args)?,
             None => self.store.remove(keys::PLAYER_ARGS)?,
+        }
+
+        if let Some(mode) = playback_mode {
+            self.store.set(keys::PLAYBACK_MODE, mode.as_str())?;
         }
 
         self.store.set(
