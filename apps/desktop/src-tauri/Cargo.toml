@@ -12,6 +12,7 @@ tauri-build = { workspace = true }
 [dependencies]
 app-services = { workspace = true }
 library-core = { workspace = true }
+player-adapter = { workspace = true }
 tauri = { workspace = true }
 tauri-plugin-single-instance = { workspace = true }
 tauri-plugin-updater = { workspace = true }
@@ -23,3 +24,18 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# 直接依赖 patched wry 仅用于读取窗口的 CompositionTreeView（与 Tauri 依赖同一 patch 版本）。
+wry = { version = "=0.57.1", default-features = false }
+# 渲染宿主：窗口 subclass / 消息循环与 DirectComposition 生命周期（与 player-adapter / wry 同一 windows 0.62）。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

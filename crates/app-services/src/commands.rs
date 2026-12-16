@@ -12,9 +12,10 @@ use crate::dto::{
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
     DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
-    PlayerStateDto, PlayerTrackDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto,
-    ProgressDto, PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto,
-    SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    PlayHistoryDto, PlayerStateDto, PlayerTrackDto, PluginEntryDto, PluginInvocationDto,
+    PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto,
+    SettingsDto, SubjectPreviewDto, SubjectSearchHitDto, SyncQueueDto, SyncStatsDto,
+    UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
@@ -377,6 +378,16 @@ pub async fn set_progress(
 ) -> ApiResult<ProgressDto> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.set_progress(&item_id, episode, watched_seconds)).await
+}
+
+/// 最近播放历史（每个条目每集一条，位置与完成状态取自进度）。
+#[tauri::command]
+pub async fn list_play_history(
+    services: State<'_, Arc<Services>>,
+    limit: Option<u32>,
+) -> ApiResult<Vec<PlayHistoryDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.list_play_history(limit)).await
 }
 
 // ---- M3 同步 ----

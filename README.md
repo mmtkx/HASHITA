@@ -101,16 +101,20 @@ pwsh -File scripts/build-release.ps1 -Bundled -Notes "本次修复 …；新增 
 
 软件只读媒体文件；「删除资源」是需要二次确认的显式操作，默认移入回收站。
 
-## 第三方数据
+## 第三方数据与运行时
 
 自动匹配用到的「罗马音 → 日文原名」对照表来自
 [anime-offline-database](https://github.com/manami-project/anime-offline-database)，
 以 **ODbL v1.0 + DbCL v1.0** 分发。衍生文件 `crates/bangumi-sync/data/titles.tsv`
 同样以 ODbL v1.0 提供，来源、快照日期与更新方式见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
+内嵌播放器使用 **libmpv v0.42.0**（LGPL-2.1-or-later，内嵌 FFmpeg 为 LGPL-3.0-or-later），
+以独立 DLL 动态加载，随安装包附带许可证正文与构建信息，详见
+[vendor/libmpv/README.md](vendor/libmpv/README.md) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
 ## 许可
 
-代码以 [MIT](LICENSE) 许可发布；第三方数据文件的许可见上节。
+代码以 [MIT](LICENSE) 许可发布；第三方数据文件与 libmpv 的许可见上节。
 
 内置 Bangumi 应用凭据的性质（属公开信息、不构成漏洞）与安全范围，见 [SECURITY.md](SECURITY.md)。
 

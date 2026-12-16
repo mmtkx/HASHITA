@@ -46,6 +46,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0007_item_order",
         sql: include_str!("../migrations/0007_item_order.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_progress_completed",
+        sql: include_str!("../migrations/0008_progress_completed.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "0009_play_history",
+        sql: include_str!("../migrations/0009_play_history.sql"),
+    },
 ];
 
 /// 读取当前 schema 版本（`PRAGMA user_version`）。
@@ -122,6 +132,7 @@ mod tests {
             "metadata_index",
             "plugin_registry",
             "app_settings",
+            "play_history",
         ];
         for table in expected {
             let count: i64 = db

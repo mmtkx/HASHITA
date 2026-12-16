@@ -23,6 +23,27 @@
   AniDB、Anime-Planet、AniSearch、SIMKL、AnimeCountdown、Anime News Network、
   LiveChart.me）汇集。
 
+## 内嵌播放器：libmpv 与 FFmpeg（LGPL）
+
+- 文件：安装目录下 `libmpv/libmpv-2.dll`（源码目录 `vendor/libmpv/libmpv-2.dll`）。
+- **mpv v0.42.0**：官方 LGPL 预构建包（DLL 内配置含 `-Dgpl=false`），许可证为
+  **GNU Lesser General Public License v2.1 or later**，正文见 `vendor/libmpv/LICENSE.LGPL`。
+  源码：<https://github.com/mpv-player/mpv/releases/tag/v0.42.0>。
+- **FFmpeg `git-2026-11-04-baa68e6`**：静态编入 `libmpv-2.dll`；构建参数
+  （`vendor/libmpv/ffmpeg-configuration.txt`，同时随安装包分发）未启用 `--enable-gpl`
+  或 `--enable-nonfree`，启用了 `--enable-version3`，因此许可证为
+  **GNU Lesser General Public License v3.0 or later**，正文见
+  `vendor/libmpv/LICENSE.LGPL-3.0`。源码：<https://git.ffmpeg.org/ffmpeg.git>
+  （镜像 <https://github.com/FFmpeg/FFmpeg>）。
+- 其他随 `libmpv-2.dll` 静态链接的第三方库（libass、dav1d、libplacebo、libbluray、
+  libwebp 等）均来自上述 LGPL 构建，未启用 GPL / nonfree 组件；DLL 的 PE 导入表只依赖
+  Windows 系统 DLL，无需额外 MinGW 运行时。
+- **动态链接与可替换性**：HASHITA 在运行时动态加载 `libmpv/libmpv-2.dll`，未静态链接进
+  主程序，用户可以自行替换为兼容的修改版本。许可证正文与构建信息随安装包放入
+  `licenses/` 目录。
+- **源码获取**：mpv 与 FFmpeg 的完整源码可从上述上游地址获取；如需与二进制完全对应的
+  构建脚本或补丁，请通过 HASHITA 仓库联系维护者。
+
 ## 更新方式
 
 数据快照会过期（新番不会出现在表里）。更新步骤：

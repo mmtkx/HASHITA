@@ -222,6 +222,27 @@ pub struct ProgressDto {
     pub watched_seconds: u64,
     pub source: String,
     pub updated_at: String,
+    /// 是否已播放到结尾（已完成的一集下次从头重播）。
+    pub completed: bool,
+}
+
+/// 播放历史一行：条目 + 剧集 + 观看状态（位置取自 progress）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryDto {
+    pub item_id: String,
+    pub item_title: String,
+    pub item_kind: ItemKind,
+    pub episode: u32,
+    pub file_name: String,
+    pub special: bool,
+    pub special_index: Option<u32>,
+    /// `watching`（观看中/已开始）或 `watched`（已看完）。
+    pub status: String,
+    pub watched_seconds: u64,
+    pub completed: bool,
+    pub started_at: String,
+    pub updated_at: String,
 }
 
 /// 收藏状态 / 评分（M3）。

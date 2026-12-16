@@ -166,10 +166,11 @@ return () => unlisten();
 | `start_game` | `itemId` | `RunningGame` | 未绑定报 `binding_missing` |
 | `running_games` | — | `RunningGame[]` | |
 | `active_sessions` | — | `ActiveSession[]` | 播放中会话（详情页高亮当前集） |
-| `play_episode` | `itemId`, `fileName` | `PlayingSession` | 返回值里 `resumeApplied` 表示是否真的续播了 |
+| `play_episode` | `itemId`, `fileName` | `PlayingSession` | 返回值里 `resumeApplied` 表示是否真的续播了；已完成（`completed`）的集从 0 重播 |
 | `play_next_episode` | `itemId`, `episode` | `PlayingSession \| null` | 已是最后一集返回 null（连播用） |
-| `list_progress` | `itemId` | `ProgressRow[]` | `{episode, watchedSeconds, source, updatedAt}` |
-| `set_progress` | `itemId`, `episode: number`, `watchedSeconds: number` | `ProgressRow` | `episode` 必须 > 0；0 秒 = 未看；账号已绑定时会入同步队列 |
+| `list_progress` | `itemId` | `ProgressRow[]` | `{episode, watchedSeconds, source, updatedAt, completed}` |
+| `set_progress` | `itemId`, `episode: number`, `watchedSeconds: number` | `ProgressRow` | `episode` 必须 > 0；0 秒 = 未看并移除播放历史；清除完成标记；账号已绑定时会入同步队列（特典除外） |
+| `list_play_history` | `limit?: number` | `PlayHistoryRow[]` | 最近播放历史，同一 `(itemId, episode)` 只保留一行；位置与完成状态取自 `progress`，特典带 `special/specialIndex` |
 | `set_collection` | `itemId`, `collectionStatus?: number \| null`, `rating?: number \| null` | `CollectionInfo` | 1–5 / 0–10；未绑定不入队 |
 
 ### 4.4 Bangumi 同步与授权
@@ -414,7 +415,9 @@ ItemSummary { id; kind; title; bangumiSubjectId; folderPath; createdAt; updatedA
 MediaFile { name /* 相对路径 */; sizeBytes; episode; group?; special; specialIndex? }
 
 PlayingSession { itemId; episode; fileName; uri; pid; startedAt; startSeconds; resumeApplied }
-ProgressRow    { episode; watchedSeconds; source; updatedAt }
+ProgressRow    { episode; watchedSeconds; source; updatedAt; completed }
+PlayHistoryRow { itemId; itemTitle; itemKind; episode; fileName; special; specialIndex;
+                 status /* watching|watched */; watchedSeconds; completed; startedAt; updatedAt }
 
 ConflictItem { id; itemId; itemTitle; field /* collection_status|rating|progress:N */;
                localValue; cloudValue; localTs; cloudTs }

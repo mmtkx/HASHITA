@@ -214,17 +214,31 @@ impl MpvRenderer {
     ///
     /// 返回本次调用 Present 的帧数；没有新帧时为 0。
     pub fn render(&self) -> Result<usize> {
+        self.render_inner(false)
+    }
+
+    /// 强制重绘当前帧一次（无视 mpv 的 UPDATE_FRAME 通知）。
+    ///
+    /// 暂停 / 播放结束后窗口尺寸变化时，mpv 不会产生新帧；必须显式把当前帧
+    /// 重新渲染到 ResizeBuffers 后的 backbuffer，否则 DirectComposition 仍显示旧尺寸画面。
+    pub fn redraw(&self) -> Result<usize> {
+        self.render_inner(true)
+    }
+
+    fn render_inner(&self, force_first: bool) -> Result<usize> {
         self.ensure_thread()?;
         let borrow = self.inner.borrow();
         let Some(inner) = borrow.as_ref() else {
             return Ok(0);
         };
+        let mut forced = force_first;
         let mut presented = 0usize;
         loop {
             let flags = inner.api.render_context_update(&inner.rctx);
-            if flags & MPV_RENDER_UPDATE_FRAME == 0 {
+            if flags & MPV_RENDER_UPDATE_FRAME == 0 && !forced {
                 break;
             }
+            forced = false;
             let backbuffer = unsafe { inner.swapchain.GetBuffer::<ID3D11Texture2D>(0) }
                 .map_err(|err| PlayerError::Render(format!("SwapChain.GetBuffer 失败：{err}")))?;
             let mut fbo = MpvD3d11Fbo {

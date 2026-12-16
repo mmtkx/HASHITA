@@ -12,7 +12,14 @@ members = [
     "crates/app-services",
 ]
 # plugins 下的示例插件是独立的 wasm 产物，不参与主工作区构建。
-exclude = ["plugins"]
+# vendor/wry 是打通的 WebView2 Composition Hosting 补丁源码，作为 path 依赖参与构建但不是工作区成员，
+# 避免 cargo fmt/clippy/test --workspace 把第三方 crate 一并纳入。
+exclude = ["plugins", "vendor/wry"]
+
+# WebView2 Composition Hosting 需要 patched wry（0.57.1，新增 webview2/composition.rs）；
+# Tauri 核心 crate 保持不变，仅替换 wry 依赖。
+[patch.crates-io]
+wry = { path = "vendor/wry" }
 
 [workspace.package]
 version = "0.0.8"

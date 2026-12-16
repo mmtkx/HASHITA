@@ -20,6 +20,7 @@ import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
 import UpdatePrompt from './components/UpdatePrompt';
 import PlayerPage from './components/player/PlayerPage';
+import { readAutoNext } from './playerPrefs';
 import AppNav, { type LibraryPresetShortcut, type NavTarget } from './components/ui/AppNav';
 import WindowChrome from './components/ui/WindowChrome';
 import AccountPage from './pages/AccountPage';
@@ -310,7 +311,7 @@ export default function App() {
       // 不使用外部轮询会话的 legacy player:session:finished 事件。
       if (envelope.topic === 'player:session:finished') {
         if (envelope.payload['embedded'] === true) return;
-        if (localStorage.getItem('hashita.autoNext') !== '1') return;
+        if (!readAutoNext()) return;
         const itemId = String(envelope.payload['itemId'] ?? '');
         const episode = Number(envelope.payload['episode']);
         if (itemId === '' || !Number.isFinite(episode)) return;

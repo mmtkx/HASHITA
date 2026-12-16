@@ -9,6 +9,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 mod logging;
+#[cfg(windows)]
+mod render_host;
 
 /// 把主窗口显示出来并置前。托盘左键、托盘菜单都走这里。
 fn show_main_window(app: &AppHandle) {
@@ -98,6 +100,11 @@ fn exe_dir() -> std::path::PathBuf {
 }
 
 fn main() {
+    // WebView2 Composition Hosting：必须在创建主窗口/WebView2 之前启用 patched wry 的 composition 路径。
+    // 透明窗口 + WebView2 RootVisualTarget + 视频 visual 同窗合成，见 render_host.rs。
+    #[cfg(windows)]
+    std::env::set_var("WRY_COMPOSITION", "1");
+
     // 日志在拿到 Tauri 路径之前就要可用，所以先按 exe 位置解析目录：
     // release 优先 `<exe>\data`（便携，整目录可搬走），不可写时回退用户目录。
     let dirs = app_services::app_dirs::AppDirs::resolve(&exe_dir());
@@ -155,6 +162,25 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| std::io::Error::other("找不到主窗口"))?;
+
+            // 内嵌播放器：在 UI 线程预先初始化 libmpv 并把渲染器挂到主窗口的 Composition 树上。
+            // DLL 缺失/初始化失败只告警不阻止启动：外部播放器模式仍可正常使用。
+            #[cfg(windows)]
+            match services.ensure_embedded_engine() {
+                Ok(engine) => match window.hwnd() {
+                    Ok(hwnd) => {
+                        if let Err(err) = render_host::attach(&engine, hwnd.0 as isize) {
+                            tracing::warn!(error = %err, "挂载内嵌视频渲染器失败");
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err, "读取主窗口句柄失败，跳过渲染器挂载"),
+                },
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "初始化内嵌 libmpv 引擎失败，内嵌模式将不可用（外部播放器不受影响）"
+                ),
+            }
+
             let closing_window = window.clone();
             let close_handle = app.handle().clone();
             window.on_window_event(move |event| {
@@ -218,6 +244,7 @@ fn main() {
             commands::prune_resource_roots,
             commands::list_progress,
             commands::set_progress,
+            commands::list_play_history,
             commands::set_collection,
             commands::list_sync_queue,
             commands::sync_stats,
@@ -293,6 +320,10 @@ fn main() {
         Ok(app) => app.run(|handle, event| {
             // 所有退出路径（托盘退出、直接关窗且未留驻、系统退出）统一落盘进度并释放内嵌播放器。
             if let tauri::RunEvent::Exit = event {
+                // 先释放 UI 线程上的渲染器（停止 mpv 输出并移除视频 visual），再收尾播放会话与引擎 shutdown；
+                // 顺序反了会让引擎因为 render context 仍挂载而拒绝销毁。
+                #[cfg(windows)]
+                render_host::detach();
                 if let Some(services) = handle.try_state::<Arc<Services>>() {
                     services.flush_before_exit();
                 }

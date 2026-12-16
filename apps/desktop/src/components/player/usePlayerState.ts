@@ -5,6 +5,7 @@ import {
   playerFullscreen,
   playerGetState,
   playerGetTracks,
+  playerNext,
   playerOpen,
   playerPause,
   playerPlay,
@@ -18,6 +19,8 @@ import {
   type PlayerState,
   type PlayerTrack,
 } from '../../api';
+
+export type OpenNextResult = 'opened' | 'end' | 'error';
 
 export interface PlaybackFinishedInfo {
   itemId: string;
@@ -417,6 +420,38 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     [itemId, applySnapshot, showActionError],
   );
 
+  /** 按 HASHITA 条目解析结果播放指定集之后的下一集；没有下一集返回 'end'。 */
+  const openNext = useCallback(
+    async (episode: number): Promise<OpenNextResult> => {
+      const seq = ++openSeqRef.current;
+      setSwitching(true);
+      setPlayerError(null);
+      setActionError(null);
+      setSeekOverride(null);
+      try {
+        const session = await playerNext(itemId, episode);
+        if (!aliveRef.current || seq !== openSeqRef.current) return 'error';
+        if (!session) {
+          setSwitching(false);
+          return 'end';
+        }
+        setRenderReady(false);
+        const snapshot = await playerGetState();
+        if (!aliveRef.current || seq !== openSeqRef.current) return 'error';
+        applySnapshot(snapshot);
+        setSwitching(false);
+        return 'opened';
+      } catch (err) {
+        if (aliveRef.current && seq === openSeqRef.current) {
+          setSwitching(false);
+          showActionError(errorMessage(err));
+        }
+        return 'error';
+      }
+    },
+    [itemId, applySnapshot, showActionError],
+  );
+
   /** 关闭播放器时收尾：先退全屏再停止会话（停止会写最终进度并广播结束事件）。 */
   const shutdown = useCallback(async () => {
     openSeqRef.current += 1;
@@ -451,6 +486,7 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     position,
     duration,
     openFile,
+    openNext,
     play,
     pause,
     togglePlay,

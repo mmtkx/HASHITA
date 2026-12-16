@@ -2,6 +2,7 @@ import { ChevronLeft } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { getItem, listProgress, type ItemDetail } from '../../api';
+import { readAutoNext, writeAutoNext } from '../../playerPrefs';
 import AudioTrackPanel from './AudioTrackPanel';
 import PlayerControls, { type PlayerMenu } from './PlayerControls';
 import { PlayerIconButton } from './PlayerPrimitives';
@@ -31,9 +32,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const [watched, setWatched] = useState<Map<number, number>>(new Map());
   const [filesLoading, setFilesLoading] = useState(true);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
-  const [autoNext, setAutoNext] = useState(
-    () => window.localStorage.getItem('hashita.player.autoNext') !== '0',
-  );
+  const [autoNext, setAutoNext] = useState(() => readAutoNext());
   const [notice, setNotice] = useState<string | null>(null);
   const [previewPosition, setPreviewPosition] = useState<number | null>(null);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -45,6 +44,8 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const finishedRef = useRef<(info: PlaybackFinishedInfo) => void>(() => undefined);
   const playlistRef = useRef<PlaylistEntry[]>([]);
   const autoNextRef = useRef(autoNext);
+
+  const lastFinishedRef = useRef<{ itemId: string; episode: number; at: number } | null>(null);
 
   const flashNotice = useCallback((text: string) => {
     setNotice(text);
@@ -60,7 +61,21 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   }, []);
 
   const player = usePlayerState({ itemId, onPlaybackFinished: handleFinished });
-  const { openFile, shutdown } = player;
+  const { openNext, shutdown } = player;
+
+  const refreshWatched = useCallback(() => {
+    listProgress(itemId)
+      .then((rows) => {
+        setWatched(
+          new Map(
+            rows
+              .filter((row) => row.watchedSeconds > 0)
+              .map((row) => [row.episode, row.watchedSeconds] as const),
+          ),
+        );
+      })
+      .catch(() => undefined);
+  }, [itemId]);
 
   // 剧集列表与已看进度只加载一次；播放状态全部由事件驱动。
   useEffect(() => {
@@ -92,7 +107,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   }, [itemId, flashNotice]);
 
   useEffect(() => {
-    window.localStorage.setItem('hashita.player.autoNext', autoNext ? '1' : '0');
+    writeAutoNext(autoNext);
     autoNextRef.current = autoNext;
   }, [autoNext]);
 
@@ -143,22 +158,29 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     (status === 'idle' && stageError === null);
   const ended = status === 'ended' && stageError === null;
 
-  // 播放中按播放列表自动切下一集；App 层的自动连播只负责外部播放器。
+  // 播放中由统一播放结束事件驱动自动连播；下一集由 HASHITA 条目解析结果决定（后端 player_next）。
   finishedRef.current = (info) => {
     if (info.reason !== 'eof') return;
-    const entries = playlistRef.current;
-    const index = entries.findIndex((entry) => entry.episode === info.episode);
-    const next = index >= 0 ? entries[index + 1] : undefined;
+    const now = Date.now();
+    const last = lastFinishedRef.current;
+    if (
+      last &&
+      last.itemId === info.itemId &&
+      last.episode === info.episode &&
+      now - last.at < 2000
+    ) {
+      return; // 同一集重复结束事件不重复触发下一集
+    }
+    lastFinishedRef.current = { itemId: info.itemId, episode: info.episode, at: now };
+    refreshWatched();
     if (!autoNextRef.current) {
       flashNotice('本集播放结束');
       return;
     }
-    if (!next) {
-      flashNotice('已经是最后一集');
-      return;
-    }
-    flashNotice(`自动播放下一集 · ${next.label}`);
-    void openFile(next.file.name);
+    void openNext(info.episode).then((result) => {
+      if (result === 'opened') flashNotice('自动播放下一集');
+      else if (result === 'end') flashNotice('已经是最后一集');
+    });
   };
 
   // 原生视频层透明时需要整页背景透明，视频才透得上来。

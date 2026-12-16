@@ -186,6 +186,8 @@ export interface ProgressRow {
   watchedSeconds: number;
   source: string;
   updatedAt: string;
+  /** 是否已播放到结尾；已完成的一集下次从头重播。 */
+  completed: boolean;
 }
 
 export interface AppEventEnvelope {
@@ -460,6 +462,27 @@ export function setProgress(
   watchedSeconds: number,
 ): Promise<ProgressRow> {
   return call<ProgressRow>('set_progress', { itemId, episode, watchedSeconds });
+}
+
+export interface PlayHistoryRow {
+  itemId: string;
+  itemTitle: string;
+  itemKind: ItemKind;
+  episode: number;
+  fileName: string;
+  special: boolean;
+  specialIndex: number | null;
+  /** `watching`（观看中）或 `watched`（已看完）。 */
+  status: 'watching' | 'watched';
+  watchedSeconds: number;
+  completed: boolean;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** 最近播放历史（每个条目每集一条，按最近播放时间倒序）。 */
+export function listPlayHistory(limit?: number): Promise<PlayHistoryRow[]> {
+  return call<PlayHistoryRow[]>('list_play_history', { limit: limit ?? null });
 }
 
 // ---- M3 同步 ----

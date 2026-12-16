@@ -32,6 +32,8 @@ struct TrackedSession {
     last_reported: Option<u64>,
     /// 上一次写进数据库的进度值，未变化时跳过写库与事件。
     last_written: Option<u64>,
+    /// 最近一次 seek / 手动校正的目标；引擎异步执行期间忽略旧的上报位置，避免写回旧值。
+    pending_seek: Option<(Instant, u64)>,
 }
 
 /// 决定这一轮写入的进度值（会话仍在运行）。
@@ -51,6 +53,27 @@ fn resolve_position(
         Some(position) if position < start_seconds && elapsed_seconds < 3 => start_seconds,
         Some(position) => position,
         None => start_seconds.saturating_add(elapsed_seconds),
+    }
+}
+
+/// 引擎的 seek 是异步的：目标生效前它可能仍上报旧位置。
+///
+/// 在目标附近（±2 秒）或 3 秒宽限期内忽略上报值，退回以目标为基线的估算，
+/// 避免手动校正 / seek 刚写入的值被旧位置覆盖；达到目标或超时后恢复正常读取。
+fn settle_pending_seek(
+    pending: Option<(Instant, u64)>,
+    reported: Option<u64>,
+) -> (Option<u64>, Option<(Instant, u64)>) {
+    let Some((at, target)) = pending else {
+        return (reported, None);
+    };
+    let reached = reported
+        .map(|position| position.abs_diff(target) <= 2)
+        .unwrap_or(false);
+    if reached || at.elapsed() >= Duration::from_secs(3) {
+        (reported, None)
+    } else {
+        (None, Some((at, target)))
     }
 }
 
@@ -96,6 +119,7 @@ struct SessionSnapshot {
     resume_applied: bool,
     last_reported: Option<u64>,
     last_written: Option<u64>,
+    pending_seek: Option<(Instant, u64)>,
 }
 
 /// 播放门面：启动播放器 → 会话计时 → 周期写入 progress → 结束时收尾并广播事件。
@@ -225,6 +249,7 @@ impl Player {
                     last_reported: None,
                     // play() 已经把起点写进库，这里同步记录，避免下一轮重复写。
                     last_written: Some(start_seconds),
+                    pending_seek: None,
                 },
             );
         }
@@ -293,10 +318,11 @@ impl Player {
         );
     }
 
-    /// 手动校正进度时调用：把运行中会话的起点重置为校正值。
+    /// 手动校正进度或显式 seek 后调用：把运行中会话的基线重置到目标位置。
     ///
-    /// 否则下一轮轮询会用「旧起点 + 时长」把用户刚改的值覆盖掉。
+    /// 否则下一轮轮询会用「旧起点 + 时长」或引擎里尚未刷新的旧位置把校正值覆盖掉。
     pub fn rebase(&self, item_id: &str, episode: u32, seconds: u64) -> Result<()> {
+        let now = Instant::now();
         let mut guard = self
             .sessions
             .lock()
@@ -304,7 +330,9 @@ impl Player {
         for session in guard.values_mut() {
             if session.item_id == item_id && session.episode == episode {
                 session.start_seconds = seconds;
-                session.started = Instant::now();
+                session.started = now;
+                session.last_reported = None;
+                session.pending_seek = Some((now, seconds));
             }
         }
         Ok(())
@@ -331,6 +359,7 @@ impl Player {
                     resume_applied: session.resume_applied,
                     last_reported: session.last_reported,
                     last_written: session.last_written,
+                    pending_seek: session.pending_seek,
                 })
                 .collect()
         };
@@ -381,6 +410,7 @@ impl Player {
                     resume_applied: session.resume_applied,
                     last_reported: session.last_reported,
                     last_written: session.last_written,
+                    pending_seek: session.pending_seek,
                 })
                 .collect()
         };
@@ -416,6 +446,7 @@ impl Player {
                 resume_applied,
                 last_reported,
                 last_written,
+                pending_seek,
             } = session;
             let alive = if backend.uses_process_liveness() {
                 table.contains_key(&pid)
@@ -423,7 +454,8 @@ impl Player {
                 backend.session_alive(pid)
             };
             let embedded = backend.is_embedded();
-            let reported = backend.get_position(pid).ok().flatten();
+            let raw_reported = backend.get_position(pid).ok().flatten();
+            let (reported, pending_seek) = settle_pending_seek(pending_seek, raw_reported);
             let position = if alive {
                 resolve_position(start_seconds, elapsed_seconds, reported, last_reported)
             } else {
@@ -437,12 +469,13 @@ impl Player {
             }
 
             if alive {
-                if reported.is_some() || changed {
+                if reported.is_some() || changed || pending_seek.is_none() {
                     let mut guard = self
                         .sessions
                         .lock()
                         .map_err(|_| PlayerError::LockPoisoned)?;
                     if let Some(tracked) = guard.get_mut(&pid) {
+                        tracked.pending_seek = pending_seek;
                         if let Some(reported) = reported {
                             tracked.last_reported = Some(reported);
                         }
@@ -474,6 +507,21 @@ impl Player {
             } else {
                 "process_exited".to_owned()
             };
+            // 真正播到结尾才算「完成」：已完成的一集下次从头重播，同时作为可同步的完成事件。
+            // 中途停止 / 切换 / 错误只保留进度，不置完成标记。
+            if reason == "eof" {
+                if let Err(err) =
+                    self.progress
+                        .mark_completed(&item_id, episode, ProgressSource::Local)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        item = %item_id,
+                        episode,
+                        "标记单集播放完成失败"
+                    );
+                }
+            }
             self.bus.publish(AppEvent::PlayerSessionFinished {
                 item_id: item_id.clone(),
                 episode,
@@ -797,6 +845,36 @@ mod tests {
         assert!(
             stored.watched_seconds >= 900,
             "播放中的校正不应被覆盖：{stored:?}"
+        );
+        std::fs::remove_file(media).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebase_ignores_stale_reported_position_until_target_applied() {
+        // 引擎异步 seek：手动校正到 100 秒后，引擎在生效前仍上报旧位置 300 秒。
+        let (player, progress, id, _backend) = setup_with(FakeBackend::new(5, Some(300)));
+        let media = temp_media("rebase-stale.mkv");
+        progress
+            .upsert(&id, 1, 300, ProgressSource::Local)
+            .expect("seed");
+        player.play(&id, 1, "01.mkv", &media, 300).expect("play");
+
+        progress
+            .upsert(&id, 1, 100, ProgressSource::Local)
+            .expect("manual");
+        player.rebase(&id, 1, 100).expect("rebase");
+        player.check_once().expect("tick");
+
+        let stored = progress
+            .list_by_item(&id)
+            .expect("list")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(
+            stored.watched_seconds, 100,
+            "旧上报位置不应在 seek 生效前覆盖手动校正：{stored:?}"
         );
         std::fs::remove_file(media).ok();
     }

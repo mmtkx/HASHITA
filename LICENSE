@@ -23,4 +23,5 @@ SOFTWARE.
 ---
 
 注意：随本软件分发的数据文件 `crates/bangumi-sync/data/titles.tsv` 采用
-ODbL v1.0 许可，不受上述 MIT 许可覆盖，详见 THIRD-PARTY-NOTICES.md。
+ODbL v1.0 许可，不受上述 MIT 许可覆盖；随程序分发的 `libmpv-2.dll` 及其内嵌
+FFmpeg 采用 LGPL 许可。详见 THIRD-PARTY-NOTICES.md。

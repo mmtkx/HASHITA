@@ -210,6 +210,24 @@ pub struct Progress {
     /// `local` 或 `cloud`。
     pub source: String,
     pub updated_at: String,
+    /// 是否已播放到结尾（EOF）；已完成的一集下次从 0 重新播放（0008 迁移新增）。
+    pub completed: bool,
+}
+
+/// `play_history` 一行（0009 迁移新增）。
+///
+/// 每个 `(item_id, episode)` 只保留一行：重复播放只刷新 `updated_at`，不新增记录。
+/// 播放位置与完成状态仍以 `progress` 为准，这里只记录播过哪一集、对应哪个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryEntry {
+    pub item_id: String,
+    pub episode: i64,
+    pub file_name: String,
+    pub special: bool,
+    pub special_index: Option<u32>,
+    pub started_at: String,
+    pub updated_at: String,
 }
 
 /// 进度来源，对应 `progress.source`。

@@ -58,6 +58,7 @@ import ChamferBox from '../components/ui/ChamferBox';
 import StatusBadge from '../components/ui/StatusBadge';
 import TechSwitch from '../components/ui/TechSwitch';
 import { mountUiPlugins, type MountedPlugin } from '../plugins/host';
+import { readAutoNext, writeAutoNext } from '../playerPrefs';
 
 const SUBJECT_TYPE_LABEL: Record<number, string> = {
   1: '书籍',
@@ -136,7 +137,7 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('hashita.autoNext') === '1');
+  const [autoNext, setAutoNext] = useState(() => readAutoNext());
   const [activeEpisode, setActiveEpisode] = useState<number | null>(null);
   const [cover, setCover] = useState<string | null>(null);
 
@@ -154,10 +155,6 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
       cancelled = true;
     };
   }, [id, detail?.item.bangumiSubjectId]);
-
-  useEffect(() => {
-    localStorage.setItem('hashita.autoNext', autoNext ? '1' : '0');
-  }, [autoNext]);
 
   const [editing, setEditing] = useState<{ episode: number; value: string } | null>(null);
   const [collectionStatus, setCollectionStatus] = useState('');
@@ -754,7 +751,14 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
                   title="播完自动播放下一集"
                 >
                   <span className="text-xs font-bold text-[var(--text-primary)]">自动连播</span>
-                  <TechSwitch checked={autoNext} onCheckedChange={setAutoNext} label="自动连播" />
+                  <TechSwitch
+                    checked={autoNext}
+                    onCheckedChange={(checked) => {
+                      setAutoNext(checked);
+                      writeAutoNext(checked);
+                    }}
+                    label="自动连播"
+                  />
                 </div>
               )}
             </div>
@@ -1297,7 +1301,11 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
                           {row
                             ? row.source === 'cloud' && row.watchedSeconds <= 1
                               ? '看过（云端）'
-                              : formatDuration(row.watchedSeconds)
+                              : row.completed
+                                ? `${formatDuration(row.watchedSeconds)}（已看完）`
+                                : row.watchedSeconds > 0
+                                  ? `观看中 · ${formatDuration(row.watchedSeconds)}`
+                                  : '—'
                             : '—'}
                         </td>
                       )}
@@ -1343,13 +1351,19 @@ export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: 
                                   disabled={busy}
                                   title={
                                     row && row.watchedSeconds > 0
-                                      ? `从 ${formatDuration(row.watchedSeconds)} 继续播放`
+                                      ? row.completed
+                                        ? '已看完，从头重新播放'
+                                        : `从 ${formatDuration(row.watchedSeconds)} 继续播放`
                                       : '从头播放'
                                   }
                                   className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-2.5 py-1 font-bold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-45"
                                 >
                                   <Play className="h-3 w-3 fill-current" />
-                                  {row && row.watchedSeconds > 0 ? '继续' : '播放'}
+                                  {row && row.completed
+                                    ? '重播'
+                                    : row && row.watchedSeconds > 0
+                                      ? '继续'
+                                      : '播放'}
                                 </button>
                                 <button
                                   type="button"

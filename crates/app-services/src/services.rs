@@ -14,6 +14,7 @@ use library_core::category::{
 };
 use library_core::db::Db;
 use library_core::events::PlayerTrackPayload;
+use library_core::history::{PlayHistoryRepository, SqlitePlayHistoryRepository};
 use library_core::metadata::{MetadataIndexRepository, SqliteMetadataIndexRepository};
 use library_core::model::{
     ItemKind, LibraryItem, MediaProbe, NsfwState, ProgressSource, ScanReport,
@@ -46,10 +47,10 @@ use crate::dto::{
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
     GameBindingDto, GameStatusDto, ImportReportDto, ImportTargetsDto, ImportedItemDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MediaSummaryDto, MetadataCacheDto,
-    NsfwRescanDto, PluginDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto,
-    PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto,
-    ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
-    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    NsfwRescanDto, PlayHistoryDto, PluginDto, PluginEntryDto, PluginInvocationDto,
+    PluginOverviewDto, PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto,
+    ResolveReportDto, ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::dto::{PlayerStateDto, PlayerTrackDto};
 use crate::error::{ApiResult, AppError};
@@ -96,6 +97,7 @@ pub struct Services {
     bus: Arc<EventBus>,
     repo: Arc<SqliteRepository>,
     progress: Arc<SqliteProgressRepository>,
+    history: Arc<SqlitePlayHistoryRepository>,
     sync_queue: Arc<SqliteSyncQueueRepository>,
     conflicts: Arc<SqliteConflictRepository>,
     metadata_index: Arc<SqliteMetadataIndexRepository>,
@@ -283,6 +285,7 @@ impl Services {
         let bus = Arc::new(EventBus::new());
         let repo = Arc::new(SqliteRepository::new(Arc::clone(&db)));
         let progress = Arc::new(SqliteProgressRepository::new(Arc::clone(&db)));
+        let history = Arc::new(SqlitePlayHistoryRepository::new(Arc::clone(&db)));
         let sync_queue = Arc::new(SqliteSyncQueueRepository::new(Arc::clone(&db)));
         let conflicts = Arc::new(SqliteConflictRepository::new(Arc::clone(&db)));
         let metadata_index = Arc::new(SqliteMetadataIndexRepository::new(Arc::clone(&db)));
@@ -332,6 +335,7 @@ impl Services {
             bus,
             repo,
             progress,
+            history,
             sync_queue,
             conflicts,
             metadata_index,
@@ -418,32 +422,68 @@ impl Services {
     /// 监听播放会话结束，把进度写进推送队列。
     ///
     /// 播放器 crate 不依赖同步队列（plan.md 3.2），所以这里订阅主干道事件再入队：
-    /// 事件里已经带了集号与本次观看时长，不需要再读库。
+    /// 事件里已经带了集号、观看时长与结束原因，不需要再读库。
     async fn run_progress_sync(self: Arc<Self>) {
         let mut receiver = self.bus.subscribe();
         loop {
             match receiver.recv().await {
-                Ok(event) => {
-                    let AppEvent::PlayerSessionFinished {
-                        item_id,
-                        episode,
-                        watched_seconds,
-                        ..
-                    } = event.as_ref()
-                    else {
-                        continue;
-                    };
-                    if let Err(err) =
-                        self.enqueue_session_progress(item_id, *episode, *watched_seconds)
-                    {
-                        tracing::warn!(error = %err, item = %item_id, "播放结束入队失败");
-                    }
-                }
+                Ok(event) => self.handle_progress_sync_event(event.as_ref()),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "进度同步订阅落后，已跳过部分事件");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
+        }
+    }
+
+    /// 统一播放结束事件 → 同步入队。
+    ///
+    /// - 内嵌播放器能区分结束原因：只有真正播到结尾（`eof`）才算完成并同步；
+    ///   中途停止、切换下一集、错误退出只保留本地进度，不把短暂播放误判为看完。
+    /// - 外部播放器只能感知进程退出，保持原有规则（看过时长 > 0 即入队），保证向后兼容。
+    fn handle_progress_sync_event(&self, event: &AppEvent) {
+        let AppEvent::PlayerPlaybackFinished {
+            item_id,
+            episode,
+            watched_seconds,
+            reason,
+            embedded,
+        } = event
+        else {
+            return;
+        };
+        // 内嵌播放加载失败且没有有效进度时不算一次观看：清掉 play_episode 开始时留下的空历史行，
+        // 避免损坏文件在播放历史里长期显示「观看中 0 秒」。已有进度或完成的记录保持不动。
+        if *embedded && reason == "error" {
+            let no_progress = match self.progress.get(item_id, *episode, ProgressSource::Local) {
+                Ok(Some(row)) => row.watched_seconds == 0 && !row.completed,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if no_progress {
+                if let Err(err) = self.history.remove(item_id, *episode) {
+                    tracing::warn!(error = %err, item = %item_id, episode, "移除失败播放的历史失败");
+                }
+                tracing::debug!(item = %item_id, episode, "播放失败且无有效进度，不记录播放历史");
+                return;
+            }
+        }
+        // 中途停止、切集、错误退出与 EOF 都算「播过这一集」，刷新历史最近播放时间；
+        // 完成状态不写在这里，由 progress.completed（EOF 时置位）统一提供。
+        if let Err(err) = self.history.touch(item_id, *episode) {
+            tracing::warn!(error = %err, item = %item_id, episode, "刷新播放历史失败");
+        }
+        if *embedded && reason != "eof" {
+            tracing::debug!(
+                item = %item_id,
+                episode,
+                reason = %reason,
+                "内嵌播放未以 EOF 结束，不进入完成同步"
+            );
+            return;
+        }
+        if let Err(err) = self.enqueue_session_progress(item_id, *episode, *watched_seconds) {
+            tracing::warn!(error = %err, item = %item_id, "播放结束入队失败");
         }
     }
 
@@ -1278,9 +1318,18 @@ impl Services {
         }
         let folder = PathBuf::from(&item.folder_path);
         let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        // 自动连播只在同一内容类型内推进：正片播完不会自动跳进特典 / NCOP，
+        // 特典播完也不会倒灌正片；不同内容的进度键天然独立，不会互相覆盖。
+        let finished_special = probe
+            .files
+            .iter()
+            .find(|file| file.episode == Some(finished_episode))
+            .map(|file| file.special)
+            .unwrap_or(false);
         let mut ordered: Vec<(u32, String)> = probe
             .files
             .iter()
+            .filter(|file| file.special == finished_special)
             .filter_map(|file| file.episode.map(|episode| (episode, file.name.clone())))
             .collect();
         ordered.sort_by_key(|(episode, _)| *episode);
@@ -1305,9 +1354,16 @@ impl Services {
         }
         let folder = PathBuf::from(&item.folder_path);
         let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let current_special = probe
+            .files
+            .iter()
+            .find(|file| file.episode == Some(episode))
+            .map(|file| file.special)
+            .unwrap_or(false);
         let previous = probe
             .files
             .iter()
+            .filter(|file| file.special == current_special)
             .filter_map(|file| file.episode.map(|ep| (ep, file.name.clone())))
             .filter(|(ep, _)| *ep < episode)
             .max_by_key(|(ep, _)| *ep);
@@ -1441,11 +1497,19 @@ impl Services {
         let choice = PlayerBackendChoice::from_settings(&settings);
 
         // 断点续播：取本集已有进度作为起点，进度写入时按「起点 + 本次时长」累加。
-        let start_seconds = self
+        // 已完成（播放到 EOF）的一集不续到结尾，直接从 0 重播；开始播放后的首次写库会清掉完成标记。
+        let saved = self
             .progress
-            .get(&item.id, episode, ProgressSource::Local)?
+            .get(&item.id, episode, ProgressSource::Local)?;
+        let completed = saved.as_ref().map(|row| row.completed).unwrap_or(false);
+        let start_seconds = saved
+            .as_ref()
+            .filter(|row| !row.completed)
             .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
             .unwrap_or(0);
+        if completed {
+            tracing::info!(item = %item.id, episode, "该集已看完，从头开始播放");
+        }
 
         let using_embedded = choice == PlayerBackendChoice::Embedded;
         if !using_embedded {
@@ -1480,7 +1544,17 @@ impl Services {
             .player
             .play(&item.id, episode, &file.name, &uri, start_seconds)
         {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                // 播放历史与进度键一致：同一个 (条目, 集号) 只保留一行，重复播放刷新而不是新增。
+                self.record_history_started(
+                    &item.id,
+                    episode,
+                    &file.name,
+                    file.special,
+                    file.special_index,
+                );
+                Ok(session)
+            }
             Err(err) => {
                 if using_embedded {
                     if let Ok(mut info) = self.embedded_session.lock() {
@@ -1492,6 +1566,96 @@ impl Services {
         }
     }
 
+    /// 播放历史：记录一次播放开始（同一集重复播放只更新原记录，不产生重复历史）。
+    fn record_history_started(
+        &self,
+        item_id: &str,
+        episode: u32,
+        file_name: &str,
+        special: bool,
+        special_index: Option<u32>,
+    ) {
+        if let Err(err) =
+            self.history
+                .record_started(item_id, episode, file_name, special, special_index)
+        {
+            tracing::warn!(error = %err, item = item_id, episode, "记录播放历史失败");
+        }
+    }
+
+    /// 手动校正进度后同步历史：已有记录刷新时间；没有记录则按当前探测补齐文件信息。
+    fn ensure_history_for_episode(&self, item: &LibraryItem, episode: u32) {
+        match self.history.get(&item.id, episode) {
+            Ok(Some(_)) => {
+                if let Err(err) = self.history.touch(&item.id, episode) {
+                    tracing::warn!(error = %err, item = %item.id, episode, "刷新播放历史失败");
+                }
+            }
+            Ok(None) => {
+                let folder = PathBuf::from(&item.folder_path);
+                match self.anime.probe(&folder, item.file_filter.as_deref()) {
+                    Ok(probe) => {
+                        if let Some(file) = probe
+                            .files
+                            .iter()
+                            .find(|file| file.episode == Some(episode))
+                        {
+                            self.record_history_started(
+                                &item.id,
+                                episode,
+                                &file.name,
+                                file.special,
+                                file.special_index,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, item = %item.id, "校正进度时探测文件失败");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, item = %item.id, episode, "读取播放历史失败");
+            }
+        }
+    }
+
+    /// 最近播放历史：位置与完成状态从 progress 读取，历史表只负责「播过哪一集、哪个文件」。
+    pub fn list_play_history(&self, limit: Option<u32>) -> ApiResult<Vec<PlayHistoryDto>> {
+        let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+        let entries = self.history.list_recent(limit)?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Ok(Some(item)) = self.repo.get_item(&entry.item_id) else {
+                continue;
+            };
+            let episode = u32::try_from(entry.episode).unwrap_or_default();
+            let progress = self
+                .progress
+                .get(&entry.item_id, episode, ProgressSource::Local)?;
+            let watched_seconds = progress
+                .as_ref()
+                .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
+                .unwrap_or(0);
+            let completed = progress.as_ref().map(|row| row.completed).unwrap_or(false);
+            rows.push(PlayHistoryDto {
+                item_id: entry.item_id,
+                item_title: item.title,
+                item_kind: item.kind,
+                episode,
+                file_name: entry.file_name,
+                special: entry.special,
+                special_index: entry.special_index,
+                status: if completed { "watched" } else { "watching" }.to_owned(),
+                watched_seconds,
+                completed,
+                started_at: entry.started_at,
+                updated_at: entry.updated_at,
+            });
+        }
+        Ok(rows)
+    }
+
     pub fn list_progress(&self, item_id: &str) -> ApiResult<Vec<ProgressDto>> {
         let rows = self.progress.list_by_item(item_id)?;
         Ok(rows
@@ -1501,6 +1665,7 @@ impl Services {
                 watched_seconds: u64::try_from(row.watched_seconds).unwrap_or_default(),
                 source: row.source,
                 updated_at: row.updated_at,
+                completed: row.completed,
             })
             .collect())
     }
@@ -1515,10 +1680,18 @@ impl Services {
         if episode == 0 {
             return Err(AppError::Validation("集号必须大于 0".to_owned()));
         }
-        self.require_item(item_id)?;
+        let item = self.require_item(item_id)?;
         let row = self
             .progress
             .upsert(item_id, episode, watched_seconds, ProgressSource::Local)?;
+        // 历史跟随手动校正：0 秒 = 未看，移除历史；>0 则刷新时间或补齐记录。
+        if watched_seconds == 0 {
+            if let Err(err) = self.history.remove(item_id, episode) {
+                tracing::warn!(error = %err, item = %item_id, episode, "移除播放历史失败");
+            }
+        } else {
+            self.ensure_history_for_episode(&item, episode);
+        }
         // 播放中的会话要把起点一起校正，否则下一轮轮询会覆盖掉这次手动修改。
         self.player.rebase(item_id, episode, watched_seconds)?;
         // 内嵌播放中：同时把引擎跳到校正位置，否则真实播放位置会继续推进并覆盖校正值。
@@ -1552,6 +1725,7 @@ impl Services {
             watched_seconds,
             source: row.source,
             updated_at: row.updated_at,
+            completed: row.completed,
         })
     }
 
@@ -1632,9 +1806,22 @@ impl Services {
         )))
     }
 
-    /// 内嵌引擎句柄（供宿主后续挂载 DirectComposition 渲染器；未初始化时为 None）。
+    /// 内嵌引擎句柄（供宿主挂载 DirectComposition 渲染器；未初始化时为 None）。
     pub fn embedded_engine(&self) -> Option<Arc<player_adapter::MpvEngine>> {
         self.embedded.engine_handle()
+    }
+
+    /// 确保内嵌引擎已初始化并返回句柄（宿主在 UI 线程挂载 `MpvRenderer` 前调用）。
+    ///
+    /// 初始化失败（例如 libmpv-2.dll 缺失）不影响外部播放器模式；
+    /// 宿主应记录告警并继续启动。
+    pub fn ensure_embedded_engine(&self) -> ApiResult<Arc<player_adapter::MpvEngine>> {
+        self.embedded
+            .ensure_initialized()
+            .map_err(AppError::Player)?;
+        self.embedded
+            .engine_handle()
+            .ok_or_else(|| AppError::Internal("内嵌引擎初始化完成但未返回可用句柄".to_owned()))
     }
 
     pub fn player_play(&self) -> ApiResult<PlayerStateDto> {
@@ -1670,6 +1857,34 @@ impl Services {
         }
         self.ensure_embedded_control()?;
         self.embedded.seek_to(seconds).map_err(AppError::Player)?;
+        // seek 后进度同步：立即把本地进度写到目标位置并重置会话基线，
+        // 引擎异步完成跳转前的旧位置不会在下一轮轮询里把进度写回旧值。
+        if let Some(session) = self
+            .player
+            .active()?
+            .into_iter()
+            .find(|session| session.pid == EMBEDDED_PID)
+        {
+            let target = seconds.max(0.0) as u64;
+            if let Err(err) = self.progress.upsert(
+                &session.item_id,
+                session.episode,
+                target,
+                ProgressSource::Local,
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    item = %session.item_id,
+                    episode = session.episode,
+                    "记录 seek 后进度失败"
+                );
+            } else if let Err(err) = self
+                .player
+                .rebase(&session.item_id, session.episode, target)
+            {
+                tracing::warn!(error = %err, "seek 后重置播放会话基线失败");
+            }
+        }
         self.player_state_dto()
     }
 
@@ -2097,6 +2312,29 @@ impl Services {
         // 放在绑定判断之后：未绑定条目本来就不同步，没必要为它去探测目录。
         if item.kind == ItemKind::Anime && self.is_special_episode(&item, episode) {
             tracing::debug!(item = %item.id, episode, "附属内容不参与云端同步");
+            return Ok(());
+        }
+        // 去重：同一集最近的队列项（含已推送完成）与本次「看过 / 未看」语义相同就不重复入队。
+        // Bangumi 单集只有布尔看过状态，重复完成记录没有必要多次推送。
+        let entries = self.sync_queue.list_all()?;
+        let latest_watched = entries.iter().rev().find_map(|entry| {
+            if entry.item_id.as_deref() != Some(item.id.as_str())
+                || entry.op != library_core::model::sync_op::PROGRESS
+            {
+                return None;
+            }
+            ProgressPayload::from_json(&entry.payload_json)
+                .ok()
+                .filter(|payload| payload.episode == episode)
+                .map(|payload| payload.watched_seconds > 0)
+        });
+        if latest_watched == Some(watched_seconds > 0) {
+            tracing::debug!(
+                item = %item.id,
+                episode,
+                watched = watched_seconds > 0,
+                "相同看过状态的进度已在队列中或已推送，跳过重复入队"
+            );
             return Ok(());
         }
         let payload = ProgressPayload {
@@ -6620,6 +6858,13 @@ mod tests {
             services.player_seek(12.0).expect("seek").position_seconds,
             Some(12.0)
         );
+        let after_seek = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(after_seek.watched_seconds, 12, "seek 后应立即同步本地进度");
         assert_eq!(
             services.player_set_volume(150.0).unwrap_err().code(),
             "player_invalid_argument"
@@ -6727,6 +6972,7 @@ hello
             .find(|row| row.episode == 1)
             .expect("row");
         assert_eq!(final_progress.watched_seconds, 75);
+        assert!(final_progress.completed, "播放到 EOF 应标记完成");
 
         // 自动连播/上一集/最后一集继续复用现有条目解析。
         let next = services
@@ -6740,7 +6986,10 @@ hello
             .expect("previous")
             .expect("ep1");
         assert_eq!(previous.episode, 1);
-        assert_eq!(previous.start_seconds, 75, "回到第 1 集应续播已保存进度");
+        assert_eq!(
+            previous.start_seconds, 0,
+            "已看完的第 1 集重播应从 0 开始，而不是从片尾续播"
+        );
         assert!(services
             .play_next_episode(&id, 2)
             .expect("last next")
@@ -6761,6 +7010,111 @@ hello
             services.player_play().unwrap_err().code(),
             "player_not_playing"
         );
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn embedded_only_eof_enqueues_completion_once_and_replay_starts_from_zero() {
+        let base = temp_root("embedded-sync-complete");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+
+        let mut events = services.bus().subscribe();
+        let drain_finished = |events: &mut tokio::sync::broadcast::Receiver<Arc<AppEvent>>| {
+            let mut count = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(event.as_ref(), AppEvent::PlayerPlaybackFinished { .. }) {
+                    count += 1;
+                    services.handle_progress_sync_event(event.as_ref());
+                }
+            }
+            count
+        };
+
+        // 中途停止：保存进度、未完成、不进同步队列。
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        fake.set_position(75.0);
+        fake.finish(PlaybackEndReason::Stop);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Stop,
+        });
+        assert_eq!(drain_finished(&mut events), 1);
+        let stopped = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(stopped.watched_seconds, 75);
+        assert!(!stopped.completed);
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "中途退出不能把未看完的剧集推成看过"
+        );
+
+        // 重新播放并播到 EOF：写入完成、入队一条完成记录。
+        let resumed = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay");
+        assert_eq!(resumed.start_seconds, 75, "未完成的进度应续播");
+        fake.set_position(120.0);
+        fake.finish(PlaybackEndReason::Eof);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        assert_eq!(drain_finished(&mut events), 1);
+        let completed = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(completed.watched_seconds, 120);
+        assert!(completed.completed);
+        let queue = services.list_sync_queue().expect("queue");
+        assert_eq!(queue.len(), 1, "完成事件应进入同步队列");
+        assert_eq!(queue[0].op, "progress");
+
+        // 重复结束事件 / 重复完成通知不重复入队。
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        assert_eq!(drain_finished(&mut events), 0, "重复结束事件不重复广播");
+        services
+            .enqueue_session_progress(&id, 1, 120)
+            .expect("duplicate completion");
+        assert_eq!(
+            services.list_sync_queue().expect("queue").len(),
+            1,
+            "相同看过状态的完成记录不重复入队"
+        );
+
+        // 已看完的一集重新播放应从 0 开始，并清除完成标记。
+        let replay = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay completed");
+        assert_eq!(replay.start_seconds, 0);
+        let reset = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(reset.watched_seconds, 0);
+        assert!(!reset.completed, "重播开始后清除完成标记");
 
         fs::remove_dir_all(base).ok();
     }
@@ -6836,6 +7190,253 @@ hello
         }
         assert!(track_envelope_checked);
         assert!(time_payload_checked);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn play_history_tracks_regular_and_special_without_overwriting() {
+        let base = temp_root("play-history");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (show, id) = anime_item(&services, &base);
+        let specials = show.join("SPs");
+        fs::create_dir_all(&specials).expect("specials");
+        fs::write(specials.join("SP 01.mkv"), b"x").expect("sp1");
+        fs::write(specials.join("SP 02.mkv"), b"x").expect("sp2");
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+
+        let detail = services.get_item(&id).expect("detail");
+        let special_file = detail
+            .files
+            .iter()
+            .find(|file| file.special)
+            .expect("special file");
+        let special_episode = special_file.episode.expect("special episode");
+        assert_eq!(special_episode, 3, "特典接在正片之后拿全局唯一集号");
+
+        // 重复开始同一集：历史只有一行（更新而不是新增），状态为观看中。
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play ep1");
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay ep1");
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 1, "同一集重复播放不应产生重复历史");
+        assert_eq!(history[0].episode, 1);
+        assert_eq!(history[0].status, "watching");
+        assert!(!history[0].special);
+
+        // 播到 EOF：完成标记与观看状态更新为已看完。
+        fake.set_position(120.0);
+        fake.finish(PlaybackEndReason::Eof);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history[0].status, "watched");
+        assert!(history[0].completed);
+        assert_eq!(history[0].watched_seconds, 120);
+
+        // 播放特典：历史单独一行、进度互不覆盖，且不进入 Bangumi 同步队列。
+        let played = services
+            .play_episode(&id, &special_file.name)
+            .expect("play special");
+        assert_eq!(played.episode, special_episode);
+        let progress = services.list_progress(&id).expect("progress");
+        let regular = progress
+            .iter()
+            .find(|row| row.episode == 1 && row.source == "local")
+            .expect("regular row");
+        assert_eq!(regular.watched_seconds, 120);
+        assert!(regular.completed);
+        let special_row = progress
+            .iter()
+            .find(|row| row.episode == special_episode && row.source == "local")
+            .expect("special row");
+        assert_eq!(special_row.watched_seconds, 0);
+        assert!(!special_row.completed);
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].episode, special_episode, "最近播放排在最前");
+        assert!(history[0].special);
+        assert_eq!(history[0].special_index, Some(1));
+        services
+            .set_progress(&id, special_episode, 20)
+            .expect("special progress");
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "特典不参与云端同步"
+        );
+
+        // 手动校正为 0 秒 = 未看：移除对应历史；>0 则补齐/刷新历史。
+        services
+            .set_progress(&id, special_episode, 0)
+            .expect("clear special");
+        let history = services.list_play_history(None).expect("history");
+        assert!(history.iter().all(|row| row.episode != special_episode));
+        services.set_progress(&id, 2, 30).expect("manual ep2");
+        let history = services.list_play_history(None).expect("history");
+        let manual = history
+            .iter()
+            .find(|row| row.episode == 2)
+            .expect("manual history");
+        assert_eq!(manual.file_name, "Test Show - 02.mkv");
+        assert_eq!(manual.status, "watching");
+        assert_eq!(manual.watched_seconds, 30);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn failed_playback_does_not_leave_empty_history_row() {
+        let base = temp_root("failed-history");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+        let mut events = services.bus().subscribe();
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        assert_eq!(
+            services.list_play_history(None).expect("history").len(),
+            1,
+            "开始播放时记录历史"
+        );
+        fake.finish(PlaybackEndReason::Error);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Error,
+        });
+        while let Ok(event) = events.try_recv() {
+            services.handle_progress_sync_event(event.as_ref());
+        }
+        assert!(
+            services
+                .list_play_history(None)
+                .expect("history")
+                .is_empty(),
+            "加载失败且 0 秒的会话不应留在播放历史里"
+        );
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "错误退出不入同步队列"
+        );
+        assert!(services.active_sessions().expect("active").is_empty());
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn auto_next_stays_within_same_content_class() {
+        let base = temp_root("auto-next-class");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (show, id) = anime_item(&services, &base);
+        let specials = show.join("SPs");
+        fs::create_dir_all(&specials).expect("specials");
+        fs::write(specials.join("SP 01.mkv"), b"x").expect("sp1");
+        fs::write(specials.join("SP 02.mkv"), b"x").expect("sp2");
+
+        let next = services
+            .play_next_episode(&id, 1)
+            .expect("next")
+            .expect("ep2");
+        assert_eq!(next.episode, 2);
+        assert!(
+            services
+                .play_next_episode(&id, 2)
+                .expect("end of main")
+                .is_none(),
+            "正片最后一集结束后不应自动跳进特典"
+        );
+        assert!(
+            services
+                .play_previous_episode(&id, 3)
+                .expect("first special has no previous")
+                .is_none(),
+            "特典的上一集不应跨回正片"
+        );
+        let special_next = services
+            .play_next_episode(&id, 3)
+            .expect("special next")
+            .expect("special 2");
+        assert_eq!(special_next.episode, 4);
+        assert!(services
+            .play_next_episode(&id, 4)
+            .expect("end of specials")
+            .is_none());
+        let special_previous = services
+            .play_previous_episode(&id, 4)
+            .expect("special previous")
+            .expect("special 1");
+        assert_eq!(special_previous.episode, 3);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn unparsed_video_files_use_sequential_episodes_and_history() {
+        let base = temp_root("unparsed-videos");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let anime = base.join("anime");
+        let show = anime.join("[Group] No Episode Show");
+        fs::create_dir_all(&show).expect("show");
+        fs::write(show.join("first cut.mkv"), b"x").expect("first");
+        fs::write(show.join("second cut.mkv"), b"x").expect("second");
+        services
+            .save_settings(&SettingsInput {
+                anime_root: Some(anime.to_string_lossy().into()),
+                game_root: None,
+                resource_roots: None,
+                metadata_cache_dir: None,
+                player_path: None,
+                ..Default::default()
+            })
+            .expect("save");
+        services.scan().expect("scan");
+        let id = services.list_items(None).expect("list")[0].id.clone();
+
+        // 没有集号的文件按顺序补号，播放、进度与历史共用同一个入口集号。
+        let detail = services.get_item(&id).expect("detail");
+        let episodes: Vec<Option<u32>> = detail.files.iter().map(|file| file.episode).collect();
+        assert_eq!(episodes, [Some(1), Some(2)]);
+        let session = services.play_episode(&id, "second cut.mkv").expect("play");
+        assert_eq!(session.episode, 2);
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].episode, 2);
+        assert_eq!(history[0].file_name, "second cut.mkv");
+        assert!(!history[0].special);
 
         fs::remove_dir_all(base).ok();
     }

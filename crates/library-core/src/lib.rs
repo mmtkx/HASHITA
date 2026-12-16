@@ -7,6 +7,7 @@ pub mod category;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod history;
 pub mod metadata;
 pub mod migrate;
 pub mod model;
@@ -23,11 +24,12 @@ pub use category::{item_key, Category, CategoryRepository, MAX_CATEGORIES, MAX_C
 pub use db::Db;
 pub use error::{CoreError, Result};
 pub use events::{AppEvent, EventBus, EventEnvelope, Topic};
+pub use history::{PlayHistoryRepository, SqlitePlayHistoryRepository};
 pub use metadata::{MetadataIndexRepository, SqliteMetadataIndexRepository};
 pub use model::{
     Conflict, GameBindingIndex, ItemKind, LibraryItem, MediaFile, MediaProbe, MetadataIndex,
-    NewConflict, NewItem, PluginRegistryEntry, Progress, ProgressSource, ScanReport,
-    SyncQueueEntry, SyncStatus, UpsertOutcome,
+    NewConflict, NewItem, PlayHistoryEntry, PluginRegistryEntry, Progress, ProgressSource,
+    ScanReport, SyncQueueEntry, SyncStatus, UpsertOutcome,
 };
 pub use plugin::{PluginRegistryRepository, SqlitePluginRegistryRepository};
 pub use progress::{ProgressRepository, SqliteProgressRepository};
