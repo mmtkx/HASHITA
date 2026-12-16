@@ -3137,11 +3137,16 @@ impl Services {
                 folder.display()
             )));
         }
+        let folder_abs = explorer_visible_path(
+            &folder
+                .canonicalize()
+                .map_err(|err| AppError::Internal(format!("条目目录不可访问：{err}")))?,
+        );
 
         match file_name {
             None => {
                 std::process::Command::new("explorer")
-                    .arg(&folder)
+                    .arg(&folder_abs)
                     .spawn()
                     .map_err(|err| AppError::Internal(format!("打开资源管理器失败：{err}")))?;
             }
@@ -3154,18 +3159,15 @@ impl Services {
                     )));
                 }
                 // 文件名来自前端，先 canonicalize 再确认没跑出条目目录。
-                let folder_abs = folder
-                    .canonicalize()
-                    .map_err(|err| AppError::Internal(format!("条目目录不可访问：{err}")))?;
-                let target_abs = target
-                    .canonicalize()
-                    .map_err(|err| AppError::Internal(format!("文件不可访问：{err}")))?;
+                let target_abs = explorer_visible_path(
+                    &target
+                        .canonicalize()
+                        .map_err(|err| AppError::Internal(format!("文件不可访问：{err}")))?,
+                );
                 if !target_abs.starts_with(&folder_abs) {
                     return Err(AppError::Validation("文件不在条目目录内".to_owned()));
                 }
-                std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", target_abs.display()))
-                    .spawn()
+                reveal_in_explorer(&target_abs)
                     .map_err(|err| AppError::Internal(format!("打开资源管理器失败：{err}")))?;
             }
         }
@@ -4793,6 +4795,39 @@ fn merge_scan_report(slot: &mut Option<ScanReport>, report: ScanReport) {
     }
 }
 
+/// 去掉 `canonicalize` 在 Windows 上附带的 verbatim 前缀（`\\?\`）。
+///
+/// 资源管理器不认 `\\?\D:\...` 形式，直接传过去 `/select` 会定位失败；
+/// UNC 前缀 `\\?\UNC\server\share` 还原成 `\\server\share`。
+fn explorer_visible_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// 在资源管理器里选中 `target`。
+///
+/// 用 `raw_arg` 直接拼 `/select,"路径"`：`Command` 默认会把整个参数加引号，
+/// 带空格的路径下变成 `"/select,C:\a b\c.mkv"`，explorer 不一定按 `/select` 解析。
+fn reveal_in_explorer(target: &Path) -> std::io::Result<()> {
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("/select,\"{}\"", target.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg(target);
+    }
+    command.spawn().map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6410,6 +6445,22 @@ mod tests {
         assert!(err.to_string().contains("read:library"), "实际：{err}");
 
         fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn explorer_visible_path_strips_verbatim_prefix() {
+        assert_eq!(
+            explorer_visible_path(Path::new(r"\\?\D:\gamev\动画\第 01 集.mkv")),
+            PathBuf::from(r"D:\gamev\动画\第 01 集.mkv")
+        );
+        assert_eq!(
+            explorer_visible_path(Path::new(r"\\?\UNC\server\share\a.mkv")),
+            PathBuf::from(r"\\server\share\a.mkv")
+        );
+        assert_eq!(
+            explorer_visible_path(Path::new(r"D:\gamev\a.mkv")),
+            PathBuf::from(r"D:\gamev\a.mkv")
+        );
     }
 
     #[test]

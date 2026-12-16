@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows_numerics::Matrix3x2;
 
 use crate::error::{PlayerError, Result};
 
@@ -85,6 +86,8 @@ struct RenderInner {
     /// 持有 device 引用，避免宿主先释放设备导致 swapchain / mpv 引用悬空。
     _device: ID3D11Device,
     size: (u32, u32),
+    /// 当前 visual 上应用的临时拉伸比例；`None` 表示 1:1 显示（矩阵为单位阵）。
+    stretch: Option<(f32, f32)>,
 }
 
 /// 内嵌视频渲染器（UI/合成线程专用）。
@@ -193,6 +196,7 @@ impl MpvRenderer {
                 root: host.root,
                 _device: host.device,
                 size: (host.width, host.height),
+                stretch: None,
             })
         })();
 
@@ -276,7 +280,30 @@ impl MpvRenderer {
         Ok(presented)
     }
 
+    /// 拖动缩放窗口期间，用 DirectComposition 缩放把当前画面临时铺到新的客户区尺寸。
+    ///
+    /// 不重建交换链、不重新渲染：拖动过程中每个 `WM_SIZE` 只需提交一次 visual 矩阵，
+    /// 画面即时跟随窗口边缘；拖完由 [`Self::resize`] 一次性重建交换链并恢复 1:1。
+    pub fn stretch_to(&self, width: u32, height: u32) -> Result<()> {
+        self.ensure_thread()?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let mut borrow = self.inner.borrow_mut();
+        let Some(inner) = borrow.as_mut() else {
+            return Ok(());
+        };
+        let stretch = stretch_scale(inner.size, (width, height));
+        if inner.stretch == stretch {
+            return Ok(());
+        }
+        apply_stretch(inner, stretch)
+    }
+
     /// 调整 SwapChain 尺寸（窗口尺寸/DPI 变化时在 UI 线程调用）。
+    ///
+    /// 若之前处于临时拉伸（拖动缩放中），会同时把 visual 恢复为 1:1；
+    /// 调用方在尺寸实际变化后需要重绘当前帧。
     pub fn resize(&self, width: u32, height: u32) -> Result<()> {
         self.ensure_thread()?;
         if width == 0 || height == 0 {
@@ -286,22 +313,34 @@ impl MpvRenderer {
         let Some(inner) = borrow.as_mut() else {
             return Ok(());
         };
-        if inner.size == (width, height) {
+        let size_changed = inner.size != (width, height);
+        let had_stretch = inner.stretch.is_some();
+        if !size_changed && !had_stretch {
             return Ok(());
         }
-        unsafe {
-            inner.swapchain.ResizeBuffers(
-                0,
-                width,
-                height,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )
+        if size_changed {
+            unsafe {
+                inner.swapchain.ResizeBuffers(
+                    0,
+                    width,
+                    height,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            }
+            .map_err(|err| PlayerError::Render(format!("SwapChain.ResizeBuffers 失败：{err}")))?;
+            inner.size = (width, height);
         }
-        .map_err(|err| PlayerError::Render(format!("SwapChain.ResizeBuffers 失败：{err}")))?;
+        if had_stretch {
+            if let Err(err) = set_visual_transform(inner, None) {
+                tracing::warn!(error = %err, "恢复视频 visual 变换失败");
+            }
+        }
         unsafe { inner.dcomp.Commit() }
             .map_err(|err| PlayerError::Render(format!("DirectComposition Commit 失败：{err}")))?;
-        inner.size = (width, height);
+        if had_stretch {
+            inner.stretch = None;
+        }
         Ok(())
     }
 
@@ -340,6 +379,7 @@ impl MpvRenderer {
             root,
             _device,
             size: _,
+            stretch: _,
         } = inner;
 
         // 顺序：先停 mpv 渲染上下文，再移出 visual / 释放 D3D 资源；回调上下文最后释放。
@@ -390,6 +430,40 @@ impl Drop for MpvRenderer {
     }
 }
 
+/// 计算把 `src` 尺寸的交换链画面铺满 `dst` 客户区的缩放比例；尺寸相同则无需拉伸。
+fn stretch_scale(src: (u32, u32), dst: (u32, u32)) -> Option<(f32, f32)> {
+    if src == dst || src.0 == 0 || src.1 == 0 {
+        return None;
+    }
+    Some((dst.0 as f32 / src.0 as f32, dst.1 as f32 / src.1 as f32))
+}
+
+fn transform_matrix(stretch: Option<(f32, f32)>) -> Matrix3x2 {
+    let (sx, sy) = stretch.unwrap_or((1.0, 1.0));
+    Matrix3x2 {
+        M11: sx,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sy,
+        M31: 0.0,
+        M32: 0.0,
+    }
+}
+
+fn set_visual_transform(inner: &RenderInner, stretch: Option<(f32, f32)>) -> Result<()> {
+    let matrix = transform_matrix(stretch);
+    unsafe { inner.video_visual.SetTransform2(&matrix) }
+        .map_err(|err| PlayerError::Render(format!("设置视频 visual 变换失败：{err}")))
+}
+
+fn apply_stretch(inner: &mut RenderInner, stretch: Option<(f32, f32)>) -> Result<()> {
+    set_visual_transform(inner, stretch)?;
+    unsafe { inner.dcomp.Commit() }
+        .map_err(|err| PlayerError::Render(format!("DirectComposition Commit 失败：{err}")))?;
+    inner.stretch = stretch;
+    Ok(())
+}
+
 fn remove_video_visual(
     root: &IDCompositionVisual,
     dcomp: &IDCompositionDesktopDevice,
@@ -397,4 +471,16 @@ fn remove_video_visual(
 ) {
     let _ = unsafe { root.RemoveVisual(visual) };
     let _ = unsafe { dcomp.Commit() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stretch_scale;
+
+    #[test]
+    fn stretch_scale_only_when_size_differs() {
+        assert_eq!(stretch_scale((1280, 720), (1280, 720)), None);
+        assert_eq!(stretch_scale((1280, 720), (1920, 1080)), Some((1.5, 1.5)));
+        assert_eq!(stretch_scale((0, 720), (1920, 1080)), None);
+    }
 }

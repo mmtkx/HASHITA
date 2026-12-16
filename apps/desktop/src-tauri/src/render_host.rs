@@ -6,7 +6,10 @@
 //! - 在同一 UI 线程创建 `MpvRenderer`（`CreateSwapChainForComposition` + `mpv_render_context_create(d3d11)`），
 //!   把视频 visual 插在 WebView2 visual 下方，React 透明浮层因此始终覆盖在视频之上；
 //! - 给主窗口装一个独立 subclass：mpv 更新回调只投递 `WM_APP_RENDER`，subclass 在 UI 线程消费通知并调用
-//!   `MpvRenderer::render()`；`WM_SIZE` / `WM_DPICHANGED` 时按客户区物理像素 `ResizeBuffers`；
+//!   `MpvRenderer::render()`；
+//! - 窗口尺寸变化：交互拖动期间（`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`）不重建交换链，只把当前画面
+//!   按新客户区做 DirectComposition 临时拉伸（`stretch_to`），拖动结束再一次性 `ResizeBuffers` + 补绘；
+//!   最大化 / 全屏 / DPI 切换等非交互变化直接按新尺寸重建并补绘；
 //! - 退出（`RunEvent::Exit`）时必须在 UI 线程先 `detach` 渲染器释放 render context / SwapChain / visual，
 //!   再让 `Services::flush_before_exit` 关闭播放器和引擎（`MpvEngine::shutdown` 在渲染器仍挂载时会保留引擎）。
 //!
@@ -21,8 +24,7 @@ use player_adapter::{CompositionHost, MpvEngine, MpvRenderer, RenderWake};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, KillTimer, PostMessageW, SetTimer, WM_APP, WM_DPICHANGED, WM_EXITSIZEMOVE,
-    WM_SIZE, WM_TIMER,
+    GetClientRect, PostMessageW, WM_APP, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE,
 };
 
 /// 自定义唤醒消息（避免与 wry 的 WM_USER+0x64..0x68 / 其它窗口逻辑冲突）。
@@ -31,9 +33,6 @@ const WM_APP_RENDER: u32 = WM_APP + 0x4c;
 const RENDER_SUBCLASS_ID: usize = 0x0E4A;
 /// `SIZE_MINIMIZED`（最小化时客户区为 0，不要拿它去 ResizeBuffers）。
 const SIZE_MINIMIZED_VALUE: usize = 1;
-/// 拖动缩放窗口时合并 ResizeBuffers 的定时器（约 20Hz，而不是每个 WM_SIZE 都重建交换链）。
-const RESIZE_TIMER_ID: usize = 0x0E4B;
-const RESIZE_COALESCE_MS: u32 = 50;
 
 /// mpv 更新回调可能连续触发多次，合并为一条 `WM_APP_RENDER`。
 static RENDER_SCHEDULED: AtomicBool = AtomicBool::new(false);
@@ -41,9 +40,10 @@ static FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static RENDER_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// 待应用的客户区尺寸（拖动缩放期间由定时器合并消费）。
+    /// 是否处于交互拖动缩放（`WM_ENTERSIZEMOVE` 之后、`WM_EXITSIZEMOVE` 之前）。
+    static INTERACTIVE_RESIZE: Cell<bool> = const { Cell::new(false) };
+    /// 拖动缩放期间最近一次客户区尺寸；拖动结束时按它一次性重建交换链。
     static PENDING_RESIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
-    static RESIZE_TIMER_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct RenderHost {
@@ -67,40 +67,34 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// 合并窗口拖动期间的 WM_SIZE：只登记最新尺寸并确保一个 50ms 定时器在跑。
-fn queue_resize(hwnd: isize, width: u32, height: u32) {
+/// 交互拖动中：用 DirectComposition 缩放把当前画面即时铺到新尺寸，不触碰交换链。
+///
+/// 已出过画面才需要拉伸；尚未出过画面时只记录目标尺寸，等拖动结束一次性建好交换链。
+fn stretch_during_drag(width: u32, height: u32) {
     PENDING_RESIZE.with(|pending| pending.set(Some((width, height))));
-    let active = RESIZE_TIMER_ACTIVE.with(Cell::get);
-    if active {
+    if FRAMES_PRESENTED.load(Ordering::Relaxed) == 0 {
         return;
     }
-    RESIZE_TIMER_ACTIVE.with(|flag| flag.set(true));
-    let timer = unsafe {
-        SetTimer(
-            Some(native_hwnd(hwnd)),
-            RESIZE_TIMER_ID,
-            RESIZE_COALESCE_MS,
-            None,
-        )
-    };
-    if timer == 0 {
-        // 定时器创建失败时退回立即处理，保证画面不会停在旧尺寸。
-        RESIZE_TIMER_ACTIVE.with(|flag| flag.set(false));
-        apply_pending_resize();
+    let result = RENDER_HOST.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return Ok(());
+        };
+        host.renderer.stretch_to(width, height)
+    });
+    if let Err(err) = result {
+        let failures = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures <= 3 || failures.is_multiple_of(300) {
+            tracing::warn!(error = %err, width, height, "拖动缩放时临时拉伸视频画面失败");
+        }
     }
 }
 
-fn cancel_resize_timer(hwnd: isize) {
-    if RESIZE_TIMER_ACTIVE.with(|flag| flag.replace(false)) {
-        let _ = unsafe { KillTimer(Some(native_hwnd(hwnd)), RESIZE_TIMER_ID) };
-    }
-}
-
-/// 消费最近一次登记的尺寸：调整 SwapChain 并补绘当前帧。
-fn apply_pending_resize() {
-    let Some((width, height)) = PENDING_RESIZE.with(|pending| pending.replace(None)) else {
-        return;
-    };
+/// 按目标客户区尺寸重建交换链，并在已出过画面时强制重绘当前帧。
+///
+/// `ResizeBuffers` 会丢弃旧 backbuffer：暂停 / 播完时 mpv 不会发新帧，必须显式重绘，
+/// 否则 DirectComposition 仍显示旧尺寸画面；尚未出过画面时走普通更新通知路径。
+fn apply_resize(width: u32, height: u32) {
     let result = RENDER_HOST.with(|cell| {
         let borrow = cell.borrow();
         let Some(host) = borrow.as_ref() else {
@@ -115,10 +109,7 @@ fn apply_pending_resize() {
         }
         return;
     }
-    tracing::debug!(width, height, "内嵌视频渲染器 resize 完成");
-    // ResizeBuffers 会丢弃旧 backbuffer：已出过画面时强制重绘当前帧
-    // （暂停 / 播完时 mpv 不会发新帧，单纯等更新通知画面会停在旧尺寸），
-    // 尚未出过画面时仍走普通更新通知路径。
+    tracing::trace!(width, height, "内嵌视频渲染器 resize 完成");
     let has_frame = FRAMES_PRESENTED.load(Ordering::Relaxed) > 0;
     let rendered = RENDER_HOST.with(|cell| {
         let borrow = cell.borrow();
@@ -142,6 +133,22 @@ fn apply_pending_resize() {
                 tracing::warn!(error = %err, "resize 后渲染补帧失败");
             }
         }
+    }
+}
+
+/// 拖动结束：按拖拽期间记录的最后尺寸一次性重建交换链并恢复 1:1 显示。
+fn finalize_interactive_resize(hwnd: isize) {
+    INTERACTIVE_RESIZE.with(|flag| flag.set(false));
+    let pending = PENDING_RESIZE.with(|pending| pending.replace(None));
+    let Some((width, height)) = pending else {
+        return;
+    };
+    if width > 0 && height > 0 {
+        apply_resize(width, height);
+        return;
+    }
+    if let Some((width, height)) = client_size(hwnd) {
+        apply_resize(width, height);
     }
 }
 
@@ -221,8 +228,8 @@ pub fn detach() {
         );
     }
     RENDER_SCHEDULED.store(false, Ordering::Release);
+    INTERACTIVE_RESIZE.with(|flag| flag.set(false));
     PENDING_RESIZE.with(|pending| pending.set(None));
-    RESIZE_TIMER_ACTIVE.with(|flag| flag.set(false));
 }
 
 unsafe extern "system" fn render_subclass_proc(
@@ -265,27 +272,27 @@ unsafe extern "system" fn render_subclass_proc(
             }
             return LRESULT(0);
         }
+        WM_ENTERSIZEMOVE => {
+            INTERACTIVE_RESIZE.with(|flag| flag.set(true));
+            PENDING_RESIZE.with(|pending| pending.set(None));
+        }
+        WM_EXITSIZEMOVE => {
+            finalize_interactive_resize(hwnd.0 as isize);
+        }
         WM_SIZE | WM_DPICHANGED => {
             if msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED_VALUE {
                 // 最小化时客户区为 0：跳过本次 ResizeBuffers，等恢复后再按实际尺寸调整。
-                cancel_resize_timer(hwnd.0 as isize);
                 PENDING_RESIZE.with(|pending| pending.set(None));
                 return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
             if let Some((width, height)) = client_size(hwnd.0 as isize) {
-                tracing::debug!(msg, width, height, "内嵌视频渲染宿主收到尺寸变化");
-                queue_resize(hwnd.0 as isize, width, height);
+                if INTERACTIVE_RESIZE.with(Cell::get) {
+                    stretch_during_drag(width, height);
+                } else {
+                    tracing::trace!(msg, width, height, "内嵌视频渲染宿主收到尺寸变化");
+                    apply_resize(width, height);
+                }
             }
-        }
-        WM_TIMER if wparam.0 == RESIZE_TIMER_ID => {
-            cancel_resize_timer(hwnd.0 as isize);
-            apply_pending_resize();
-            return LRESULT(0);
-        }
-        // 拖动结束立即应用最终尺寸，避免等待定时器造成最后一帧延迟。
-        WM_EXITSIZEMOVE if PENDING_RESIZE.with(|pending| pending.get()).is_some() => {
-            cancel_resize_timer(hwnd.0 as isize);
-            apply_pending_resize();
         }
         _ => {}
     }

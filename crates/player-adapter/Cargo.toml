@@ -26,3 +26,5 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+# 与 windows 0.62 内部同版本，用于给视频 visual 设置 DComp 缩放矩阵（拖动缩放期间临时拉伸）。
+windows-numerics = "0.3"
