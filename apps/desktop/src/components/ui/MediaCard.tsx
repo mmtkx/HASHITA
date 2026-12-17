@@ -30,7 +30,9 @@ export default function MediaCard({
   onOpen,
   onQuickAction,
 }: MediaCardProps) {
-  const isAnime = item.kind === 'anime';
+  const isGame = item.kind === 'game';
+  const isVideo = item.kind === 'video';
+  const kindLabel = isGame ? '游戏' : isVideo ? '本地视频' : '动画';
   const isBound = item.bangumiSubjectId !== null;
   const hasFiles = item.media.fileCount > 0;
 
@@ -68,7 +70,7 @@ export default function MediaCard({
           ) : (
             <div className="hashita-stripes flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
               <div className="clip-chamfer-sm flex h-12 w-12 items-center justify-center border border-[var(--border-clash)] bg-[var(--bg-surface)] text-[var(--accent-secondary)]">
-                {isAnime ? <Film className="h-6 w-6" /> : <Gamepad2 className="h-6 w-6" />}
+                {isGame ? <Gamepad2 className="h-6 w-6" /> : <Film className="h-6 w-6" />}
               </div>
               <span className="font-mono-tech text-[10px] tracking-[0.2em] text-[var(--text-muted)] uppercase">
                 NO COVER // {item.kind}
@@ -96,8 +98,8 @@ export default function MediaCard({
 
           {/* 右上角类型与运行标识 */}
           <div className="absolute top-2.5 right-3 z-20 flex flex-col items-end gap-1.5">
-            <StatusBadge tone={isAnime ? 'primary' : 'clash'}>
-              {isAnime ? '动画' : '游戏'}
+            <StatusBadge tone={isGame ? 'clash' : isVideo ? 'ok' : 'primary'}>
+              {kindLabel}
             </StatusBadge>
             {(running || playing) && (
               <StatusBadge tone="ok">{playing ? '播放中' : '运行中'}</StatusBadge>
@@ -118,7 +120,7 @@ export default function MediaCard({
           {/* 悬浮快捷操作条 */}
           <div className="absolute right-2.5 bottom-3 left-2.5 z-20 flex items-center justify-between gap-2">
             <div className="font-mono-tech flex items-center gap-1.5 text-[11px] font-bold text-[var(--text-primary)] drop-shadow">
-              {isBound ? (
+              {isVideo ? null : isBound ? (
                 <span className="inline-flex items-center gap-1 text-[var(--accent-secondary)]">
                   <Link2 className="h-3 w-3" />#{item.bangumiSubjectId}
                 </span>
@@ -129,18 +131,18 @@ export default function MediaCard({
                 </span>
               )}
             </div>
-            {(hasFiles || !isAnime) && (
+            {(hasFiles || isGame) && (
               <button
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
                   onQuickAction(item);
                 }}
-                title={isAnime ? '选集播放' : '启动游戏'}
+                title={isGame ? '启动游戏' : '选集播放'}
                 className="clip-skew-badge flex items-center gap-1 bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-extrabold text-[var(--text-on-primary)] opacity-0 shadow-lg transition duration-150 group-hover:opacity-100 hover:brightness-110"
               >
                 <Play className="h-3 w-3 fill-current" />
-                {isAnime ? '播放' : running ? '运行中' : '启动'}
+                {isGame ? (running ? '运行中' : '启动') : '播放'}
               </button>
             )}
           </div>
@@ -163,7 +165,7 @@ export default function MediaCard({
                 ? '未发现文件'
                 : item.media.episodeHint
                   ? `${item.media.fileCount} 文件 · ${item.media.episodeHint}`
-                  : `${item.media.fileCount} ${isAnime ? '集视频' : '个可执行'}`}
+                  : `${item.media.fileCount} ${isGame ? '个可执行' : '集视频'}`}
             </span>
             {statusText && (
               <span className="shrink-0 font-bold text-[var(--accent-tertiary)]">{statusText}</span>
@@ -177,9 +179,11 @@ export default function MediaCard({
                 className={`h-full transition-all ${
                   running || playing
                     ? 'w-full bg-[var(--ok)]'
-                    : isBound
-                      ? 'w-3/4 bg-[var(--accent-secondary)]'
-                      : 'w-1/4 bg-[var(--accent-primary)] opacity-60'
+                    : isVideo
+                      ? 'w-1/2 bg-[var(--accent-primary)] opacity-70'
+                      : isBound
+                        ? 'w-3/4 bg-[var(--accent-secondary)]'
+                        : 'w-1/4 bg-[var(--accent-primary)] opacity-60'
                 }`}
               />
             </div>

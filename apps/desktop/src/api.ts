@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
-export type ItemKind = 'anime' | 'game';
+export type ItemKind = 'anime' | 'game' | 'video';
 
 export type NsfwState = 'unknown' | 'safe' | 'adult';
 
@@ -37,12 +37,76 @@ export interface ItemSummary {
   collectionUpdatedAt: string | null;
   /** 成人内容标记：未判定 / 正常 / 成人。 */
   nsfw: NsfwState;
+  /** 条目级自动连播生效值（动画默认开、本地视频默认关）。 */
+  autoNext: boolean;
   media: MediaSummary;
 }
 
 export interface ItemDetail {
   item: ItemSummary;
   files: MediaFile[];
+}
+
+/** 条目文件媒体元数据（后台探测缓存，用于详情页文件清单列）。 */
+export interface FileMetadata {
+  fileName: string;
+  sizeBytes: number;
+  modifiedMs: number | null;
+  durationMs: number | null;
+  width: number | null;
+  height: number | null;
+  container: string | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  audioChannels: number | null;
+  fps: number | null;
+  lastWatchedAt: string | null;
+  hasThumbnail: boolean;
+}
+
+/** 文件清单视图配置（每个条目库各自保存在 app_settings 中）。 */
+export interface FileViewConfig {
+  mode: 'list' | 'compact' | 'cover';
+  columns: string[];
+  hidden: string[];
+  sort: { key: string; direction: 'asc' | 'desc' }[];
+}
+
+/** 保存本地视频自定义封面（data 为 base64，不含 data URL 前缀），返回新的封面 data URL。 */
+export function setItemCoverImage(itemId: string, fileName: string, data: string): Promise<string> {
+  return call<string>('set_item_cover_image', { itemId, fileName, data });
+}
+
+/** Bangumi 剧集标题（封面模式用）。 */
+export interface EpisodeTitle {
+  episode: number;
+  title: string;
+}
+
+export function itemEpisodeTitles(itemId: string): Promise<EpisodeTitle[]> {
+  return call<EpisodeTitle[]>('item_episode_titles', { itemId });
+}
+
+/** 文件封面缩略图（JPEG data URL；首次生成后缓存）。 */
+export function itemFileThumbnail(itemId: string, fileName: string): Promise<string | null> {
+  return call<string | null>('item_file_thumbnail', { itemId, fileName });
+}
+
+export function getFileMetadata(itemId: string): Promise<FileMetadata[]> {
+  return call<FileMetadata[]>('get_file_metadata', { itemId });
+}
+
+/** 后台补齐缺失/过期的文件元数据并返回全部缓存结果。 */
+export function probeItemFiles(itemId: string): Promise<FileMetadata[]> {
+  return call<FileMetadata[]>('probe_item_files', { itemId });
+}
+
+export function getFileViewConfig(): Promise<FileViewConfig | null> {
+  return call<FileViewConfig | null>('get_file_view_config');
+}
+
+export function saveFileViewConfig(config: FileViewConfig): Promise<void> {
+  return call<void>('save_file_view_config', { config });
 }
 
 export interface ScanReport {
@@ -57,6 +121,7 @@ export interface ScanReport {
 export interface ScanSummary {
   anime: ScanReport | null;
   game: ScanReport | null;
+  video: ScanReport | null;
   totalCreated: number;
   totalUpdated: number;
   totalUnchanged: number;
@@ -69,7 +134,7 @@ export type PlaybackMode = 'embedded' | 'external';
 /** 一个资源根目录：扫描从它开始，拖入导入也落到它下面。路径本身就是标识。 */
 export interface ResourceRoot {
   path: string;
-  kind: 'anime' | 'game';
+  kind: 'anime' | 'game' | 'video';
   label: string;
 }
 
@@ -280,6 +345,15 @@ export function scanLibrary(): Promise<ScanSummary> {
 
 export function listItems(kind: ItemKind | null): Promise<ItemSummary[]> {
   return call<ItemSummary[]>('list_items', { kind });
+}
+
+export function getItemAutoNext(itemId: string): Promise<boolean> {
+  return call<boolean>('get_item_auto_next', { itemId });
+}
+
+/** 设置当前条目的自动连播开关（持久化在条目库中，只影响该条目）。 */
+export function setItemAutoNext(itemId: string, enabled: boolean): Promise<boolean> {
+  return call<boolean>('set_item_auto_next', { itemId, enabled });
 }
 
 export function getItem(id: string): Promise<ItemDetail> {
@@ -844,7 +918,7 @@ export interface ImportReport {
 /** 导入拖进窗口的目录 / zip；返回逐项结果。 */
 /** 拖入前的落点候选：识别出的类型 + 可选资源目录。 */
 export interface ImportTargets {
-  kind: 'anime' | 'game' | null;
+  kind: 'anime' | 'game' | 'video' | null;
   roots: ResourceRoot[];
 }
 
@@ -1188,7 +1262,7 @@ export interface CategoryDirNode {
 export interface CategoryDirRoot {
   rootPath: string;
   rootLabel: string;
-  kind: 'anime' | 'game';
+  kind: 'anime' | 'game' | 'video';
   /** 根目录本身作为一级分类节点（depth 为 1）。 */
   node: CategoryDirNode;
 }

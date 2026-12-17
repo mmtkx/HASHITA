@@ -88,7 +88,7 @@ export default function ContinueHero({
         });
     }
 
-    if (featured.kind === 'anime') {
+    if (featured.kind !== 'game') {
       listProgress(featured.id)
         .then((rows) => {
           if (!cancelled) setProgressRows(rows);
@@ -148,10 +148,10 @@ export default function ContinueHero({
             />
           ) : (
             <div className="hashita-stripes flex h-full w-full items-center justify-center text-[var(--accent-primary)]">
-              {featured.kind === 'anime' ? (
-                <Film className="h-10 w-10" />
-              ) : (
+              {featured.kind === 'game' ? (
                 <Gamepad2 className="h-10 w-10" />
+              ) : (
+                <Film className="h-10 w-10" />
               )}
             </div>
           )}
@@ -164,8 +164,16 @@ export default function ContinueHero({
         {/* 中央信息与进度矩阵 */}
         <div className="min-w-0 flex-1 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge tone={featured.kind === 'anime' ? 'primary' : 'clash'}>
-              {featured.kind === 'anime' ? '在看看板 // ANIME' : '在玩看板 // GAME'}
+            <StatusBadge
+              tone={
+                featured.kind === 'game' ? 'clash' : featured.kind === 'video' ? 'ok' : 'primary'
+              }
+            >
+              {featured.kind === 'game'
+                ? '在玩看板 // GAME'
+                : featured.kind === 'video'
+                  ? '在看看板 // VIDEO'
+                  : '在看看板 // ANIME'}
             </StatusBadge>
             {activeSession && (
               <StatusBadge tone="ok" icon={<Sparkles className="h-3 w-3" />}>
@@ -196,10 +204,10 @@ export default function ContinueHero({
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[var(--text-muted)]">
             <span className="font-mono-tech">
               本地文件：{featured.media.fileCount}{' '}
-              {featured.kind === 'anime' ? '集/文件' : '个可执行'}
+              {featured.kind === 'game' ? '个可执行' : '集/文件'}
               {featured.media.episodeHint ? ` · ${featured.media.episodeHint}` : ''}
             </span>
-            {featured.kind === 'anime' && latestProgress && (
+            {featured.kind !== 'game' && latestProgress && (
               <span className="font-mono-tech text-[var(--accent-secondary)]">
                 最近记录：第 {latestProgress.episode} 集 ·{' '}
                 {formatDuration(latestProgress.watchedSeconds)}（累计已看 {watchedCount} 集）
@@ -214,11 +222,11 @@ export default function ContinueHero({
             <button
               type="button"
               onClick={() => onQuickPlay(featured)}
-              disabled={featured.kind === 'anime' && featured.media.fileCount === 0}
+              disabled={featured.kind !== 'game' && featured.media.fileCount === 0}
               className="clip-chamfer-sm inline-flex items-center gap-2 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold tracking-wider text-[var(--text-on-primary)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              {featured.kind === 'anime' ? '继续 / 选集' : isRunning ? '已运行' : '启动游戏'}
+              {featured.kind !== 'game' ? '继续 / 选集' : isRunning ? '已运行' : '启动游戏'}
             </button>
             <button
               type="button"

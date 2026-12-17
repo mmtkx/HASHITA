@@ -14,6 +14,7 @@ use library_core::category::{
 };
 use library_core::db::Db;
 use library_core::events::PlayerTrackPayload;
+use library_core::file_meta::{FileMetadataRepository, NewFileMeta, SqliteFileMetadataRepository};
 use library_core::history::{PlayHistoryRepository, SqlitePlayHistoryRepository};
 use library_core::metadata::{MetadataIndexRepository, SqliteMetadataIndexRepository};
 use library_core::model::{
@@ -22,7 +23,7 @@ use library_core::model::{
 use library_core::plugin::{PluginRegistryRepository, SqlitePluginRegistryRepository};
 use library_core::progress::{ProgressRepository, SqliteProgressRepository};
 use library_core::repo::{LibraryRepository, SqliteRepository};
-use library_core::settings::SqliteSettingsStore;
+use library_core::settings::{keys as setting_keys, SqliteSettingsStore};
 use library_core::sync::{
     ConflictRepository, SqliteConflictRepository, SqliteSyncQueueRepository, SyncQueueRepository,
 };
@@ -38,6 +39,7 @@ use plugin_host::{
 };
 use scanner_anime::AnimeScanner;
 use scanner_game::GameScanner;
+use scanner_video::VideoScanner;
 
 use crate::category_import;
 use crate::delete::{DeleteMode, FolderRemover, SystemRemover};
@@ -105,6 +107,7 @@ pub struct Services {
     sync_queue: Arc<SqliteSyncQueueRepository>,
     conflicts: Arc<SqliteConflictRepository>,
     metadata_index: Arc<SqliteMetadataIndexRepository>,
+    file_metadata: Arc<SqliteFileMetadataRepository>,
     client: Arc<dyn BangumiClient>,
     sync_engine: Arc<SyncEngine>,
     token_store: Arc<dyn TokenStore>,
@@ -121,6 +124,7 @@ pub struct Services {
     plugin_runtime: CapabilityRuntime,
     anime: AnimeScanner,
     game: GameScanner,
+    video: VideoScanner,
     launcher: Arc<Launcher>,
     player: Arc<Player>,
     /// 当前注入给 player 的播放器路径，用于判断是否需要替换后端。
@@ -133,6 +137,8 @@ pub struct Services {
     embedded_session: Mutex<Option<EmbeddedSessionInfo>>,
     /// 进度条预览帧生成器（首次拖动时惰性创建，独立无窗口 libmpv 句柄）。
     thumbnailer: Mutex<Option<player_adapter::MpvThumbnailer>>,
+    /// 文件元数据探测 / 封面缩略图生成器（首次探测时惰性创建，独立无窗口 libmpv 句柄）。
+    inspector: Mutex<Option<player_adapter::FileInspector>>,
     /// 目录删除后端；生产用系统回收站，测试注入不写回收站的实现。
     remover: Arc<dyn FolderRemover>,
 }
@@ -295,6 +301,7 @@ impl Services {
         let sync_queue = Arc::new(SqliteSyncQueueRepository::new(Arc::clone(&db)));
         let conflicts = Arc::new(SqliteConflictRepository::new(Arc::clone(&db)));
         let metadata_index = Arc::new(SqliteMetadataIndexRepository::new(Arc::clone(&db)));
+        let file_metadata = Arc::new(SqliteFileMetadataRepository::new(Arc::clone(&db)));
         let bindings: Arc<dyn GameBindingRepository> =
             Arc::new(SqliteGameBindingRepository::new(Arc::clone(&db)));
         let store = Arc::new(SqliteSettingsStore::new(Arc::clone(&db)));
@@ -354,6 +361,7 @@ impl Services {
             sync_queue,
             conflicts,
             metadata_index,
+            file_metadata,
             client,
             sync_engine,
             token_store,
@@ -366,6 +374,7 @@ impl Services {
             plugin_runtime: CapabilityRuntime::new()?,
             anime: AnimeScanner::new()?,
             game: GameScanner::new()?,
+            video: VideoScanner::new(),
             launcher,
             player,
             player_backend_path: Mutex::new(None),
@@ -373,6 +382,7 @@ impl Services {
             embedded_backend,
             embedded_session: Mutex::new(None),
             thumbnailer: Mutex::new(None),
+            inspector: Mutex::new(None),
             remover,
         };
         // 把插件根目录里已存在且清单合法的插件登记进注册表（默认禁用）。
@@ -610,6 +620,7 @@ impl Services {
         let mut messages = Vec::new();
         let mut anime_report: Option<ScanReport> = None;
         let mut game_report: Option<ScanReport> = None;
+        let mut video_report: Option<ScanReport> = None;
 
         if !removed_roots.is_empty() {
             messages.push(format!(
@@ -640,6 +651,10 @@ impl Services {
                 ItemKind::Game => self
                     .game
                     .scan(&root.path, self.repo.as_ref(), self.bus.as_ref()),
+                ItemKind::Video => {
+                    self.video
+                        .scan(&root.path, self.repo.as_ref(), self.bus.as_ref())
+                }
             };
             match result {
                 Ok(report) => {
@@ -653,15 +668,12 @@ impl Services {
                     let slot = match kind {
                         ItemKind::Anime => &mut anime_report,
                         ItemKind::Game => &mut game_report,
+                        ItemKind::Video => &mut video_report,
                     };
                     merge_scan_report(slot, report);
                 }
                 Err(err) => {
-                    let label = if kind == ItemKind::Anime {
-                        "动画"
-                    } else {
-                        "游戏"
-                    };
+                    let label = kind_label(kind);
                     let message = format!("{label}扫描失败（{root_text}）：{err}");
                     tracing::warn!(error = %err, root = %root_text, "扫描失败");
                     self.bus.publish(AppEvent::ScannerJobFailed {
@@ -675,11 +687,14 @@ impl Services {
         }
 
         let total_created = anime_report.as_ref().map_or(0, |r| r.created)
-            + game_report.as_ref().map_or(0, |r| r.created);
+            + game_report.as_ref().map_or(0, |r| r.created)
+            + video_report.as_ref().map_or(0, |r| r.created);
         let total_updated = anime_report.as_ref().map_or(0, |r| r.updated)
-            + game_report.as_ref().map_or(0, |r| r.updated);
+            + game_report.as_ref().map_or(0, |r| r.updated)
+            + video_report.as_ref().map_or(0, |r| r.updated);
         let total_unchanged = anime_report.as_ref().map_or(0, |r| r.unchanged)
-            + game_report.as_ref().map_or(0, |r| r.unchanged);
+            + game_report.as_ref().map_or(0, |r| r.unchanged)
+            + video_report.as_ref().map_or(0, |r| r.unchanged);
 
         // 扫描会 prune 掉失效条目，分类归属按身份键记，可能因此留下孤儿。
         self.prune_category_links();
@@ -687,6 +702,7 @@ impl Services {
         Ok(ScanSummaryDto {
             anime: anime_report,
             game: game_report,
+            video: video_report,
             total_created,
             total_updated,
             total_unchanged,
@@ -694,9 +710,311 @@ impl Services {
         })
     }
 
+    /// 读取已缓存的条目文件元数据（不触发探测；快速路径）。
+    pub fn get_file_metadata(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let _ = self.require_item(item_id)?;
+        self.file_metadata_dtos(item_id)
+    }
+
+    fn file_metadata_dtos(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let records = self.file_metadata.list_by_item(item_id)?;
+        let history = self.history.list_for_item(item_id)?;
+        let watched: HashMap<String, String> = history
+            .into_iter()
+            .map(|entry| (entry.file_name, entry.updated_at))
+            .collect();
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let has_thumbnail = record
+                    .thumbnail_path
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).is_file());
+                crate::dto::FileMetadataDto {
+                    last_watched_at: watched.get(&record.file_name).cloned(),
+                    file_name: record.file_name,
+                    size_bytes: record.size_bytes,
+                    modified_ms: record.modified_ms,
+                    duration_ms: record.duration_ms,
+                    width: record.width,
+                    height: record.height,
+                    container: record.container,
+                    video_codec: record.video_codec,
+                    audio_codec: record.audio_codec,
+                    audio_channels: record.audio_channels,
+                    fps: record.fps,
+                    has_thumbnail,
+                }
+            })
+            .collect())
+    }
+
+    /// 后台补齐条目内缺失/过期的文件元数据（无窗口 libmpv 逐条探测后写入缓存）。
+    ///
+    /// 已按 (size_bytes, modified_ms) 命中缓存的文件跳过；探测失败也写入空结果避免反复重试。
+    pub fn probe_item_files(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Game {
+            return Ok(Vec::new());
+        }
+        let folder = PathBuf::from(&item.folder_path);
+        let probe = self.probe_result(&item)?;
+        let cached: HashMap<String, _> = self
+            .file_metadata
+            .list_by_item(&item.id)?
+            .into_iter()
+            .map(|record| (record.file_name.clone(), record))
+            .collect();
+
+        for file in &probe.files {
+            let path = folder.join(&file.name);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let size_bytes = meta.len();
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64);
+            if let Some(record) = cached.get(&file.name) {
+                // 旧版探测在换文件时失败只写了空结果/半截字段：必须核心字段齐全才视为有效缓存。
+                let complete = record.duration_ms.is_some()
+                    && record.width.is_some()
+                    && record.height.is_some()
+                    && record.container.is_some()
+                    && record.video_codec.is_some()
+                    && record.fps.is_some()
+                    && (record.audio_codec.is_none() || record.audio_channels.is_some());
+                if record.size_bytes == size_bytes && record.modified_ms == modified_ms && complete
+                {
+                    continue;
+                }
+            }
+            let info = match self.inspect_media(&path) {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), error = %err, "探测文件元数据失败");
+                    player_adapter::MediaInfo::default()
+                }
+            };
+            let record = NewFileMeta {
+                item_id: item.id.clone(),
+                file_name: file.name.clone(),
+                size_bytes,
+                modified_ms,
+                duration_ms: info.duration_ms,
+                width: info.width,
+                height: info.height,
+                container: info.container,
+                video_codec: info.video_codec,
+                audio_codec: info.audio_codec,
+                audio_channels: info.audio_channels,
+                fps: info.fps,
+                thumbnail_path: None,
+            };
+            if let Err(err) = self.file_metadata.upsert(&record) {
+                tracing::warn!(error = %err, file = %file.name, "写入文件元数据缓存失败");
+            }
+        }
+        let names: Vec<String> = probe.files.iter().map(|file| file.name.clone()).collect();
+        if let Err(err) = self.file_metadata.retain_files(&item.id, &names) {
+            tracing::warn!(error = %err, item = %item.id, "清理过期文件元数据缓存失败");
+        }
+        self.file_metadata_dtos(&item.id)
+    }
+
+    fn inspect_media(&self, path: &Path) -> ApiResult<player_adapter::MediaInfo> {
+        let mut guard = self
+            .inspector
+            .lock()
+            .map_err(|_| AppError::Internal("媒体探测状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let dll_path = match self.embedded.engine_handle() {
+                Some(engine) => engine.dll_path().to_path_buf(),
+                None => player_adapter::resolve_libmpv_path(&MpvConfig::default())
+                    .map_err(AppError::Player)?,
+            };
+            let created =
+                player_adapter::FileInspector::new(&dll_path).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("媒体探测引擎不可用".to_owned()))?
+            .inspect(path)
+            .map_err(AppError::Player)
+    }
+
+    /// 读取条目文件清单视图配置（表头显隐/顺序/排序；JSON 存在当前条目库设置里）。
+    pub fn get_file_view_config(&self) -> ApiResult<Option<serde_json::Value>> {
+        let Some(raw) = self.settings.get_raw_value(setting_keys::ITEM_FILES_VIEW)? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => {
+                tracing::warn!(error = %err, "文件清单视图配置解析失败，按默认处理");
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn save_file_view_config(&self, config: &serde_json::Value) -> ApiResult<()> {
+        let raw = serde_json::to_string(config)
+            .map_err(|err| AppError::Internal(format!("序列化文件清单配置失败：{err}")))?;
+        if raw.len() > 64 * 1024 {
+            return Err(AppError::Validation(
+                "文件清单视图配置过大（上限 64KB）".to_owned(),
+            ));
+        }
+        self.settings
+            .set_raw_value(setting_keys::ITEM_FILES_VIEW, &raw)?;
+        Ok(())
+    }
+
+    /// 条目对应 Bangumi 剧集标题（封面模式用；绑定条目查询并缓存，未绑定/本地视频/未授权返回空）。
+    pub async fn item_episode_titles(
+        &self,
+        item_id: &str,
+    ) -> ApiResult<Vec<crate::dto::EpisodeTitleDto>> {
+        let item = self.require_item(item_id)?;
+        if item.kind != ItemKind::Anime {
+            return Ok(Vec::new());
+        }
+        let Some(subject_id) = item.bangumi_subject_id else {
+            return Ok(Vec::new());
+        };
+        let settings = self.settings.load()?;
+        let cache = MetadataCache::new(settings.metadata_cache_dir);
+        let episodes = if let Some(cached) = cache.load_episodes(subject_id) {
+            cached
+        } else if self.client.is_authorized() {
+            cache
+                .ensure_episodes(self.client.as_ref(), subject_id)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, subject = subject_id, "拉取剧集标题失败");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        Ok(episodes
+            .into_iter()
+            .map(|entry| crate::dto::EpisodeTitleDto {
+                episode: entry.episode,
+                title: entry.title,
+            })
+            .collect())
+    }
+
+    /// 文件封面缩略图（JPEG data URL，取时长 20% 处画面）：首次生成后缓存到元数据缓存目录的 thumbnails 下。
+    pub fn item_file_thumbnail(&self, item_id: &str, file_name: &str) -> ApiResult<Option<String>> {
+        let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Game {
+            return Ok(None);
+        }
+        let folder = PathBuf::from(&item.folder_path);
+        let target = folder.join(file_name);
+        if !target.is_file() {
+            return Err(AppError::Validation(format!(
+                "文件不存在：{}",
+                target.display()
+            )));
+        }
+        // 仅允许条目探测结果里的文件名，避免路径越界。
+        let probe = self.probe_result(&item)?;
+        if !probe.files.iter().any(|file| file.name == file_name) {
+            return Err(AppError::Validation("文件不在条目文件清单内".to_owned()));
+        }
+        let meta = std::fs::metadata(&target).ok();
+        let size_bytes = meta.as_ref().map(|value| value.len()).unwrap_or(0);
+        let modified_ms = meta
+            .as_ref()
+            .and_then(|value| value.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64);
+        // 版本前缀让取帧策略变更后不会命中旧缓存（当前：时长 20% 处）。
+        let cache_name = format!(
+            "{:016x}.jpg",
+            fnv1a64(format!("v2-20pct|{file_name}|{size_bytes}|{modified_ms:?}").as_bytes())
+        );
+        let settings = self.settings.load()?;
+        let dir = settings
+            .metadata_cache_dir
+            .join("thumbnails")
+            .join(&item.id);
+        let output = dir.join(&cache_name);
+        if !output.is_file() {
+            let duration_ms = self
+                .file_metadata
+                .list_by_item(&item.id)?
+                .into_iter()
+                .find(|record| record.file_name == file_name)
+                .and_then(|record| record.duration_ms)
+                .or_else(|| {
+                    self.inspect_media(&target)
+                        .ok()
+                        .and_then(|info| info.duration_ms)
+                });
+            let time_seconds = duration_ms
+                .map(|ms| (ms as f64 / 1000.0 * 0.20).max(0.0))
+                .unwrap_or(0.0);
+            if let Err(err) = self.snapshot_media(&target, time_seconds, &output) {
+                tracing::debug!(path = %target.display(), error = %err, "生成文件缩略图失败");
+                return Ok(None);
+            }
+            let _ =
+                self.file_metadata
+                    .set_thumbnail(&item.id, file_name, &output.to_string_lossy());
+        }
+        let bytes = std::fs::read(&output)
+            .map_err(|err| AppError::Internal(format!("读取缩略图失败：{err}")))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::cover::data_url(&bytes)))
+    }
+
+    fn snapshot_media(&self, media: &Path, time_seconds: f64, output: &Path) -> ApiResult<()> {
+        let mut guard = self
+            .inspector
+            .lock()
+            .map_err(|_| AppError::Internal("媒体探测状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let dll_path = match self.embedded.engine_handle() {
+                Some(engine) => engine.dll_path().to_path_buf(),
+                None => player_adapter::resolve_libmpv_path(&MpvConfig::default())
+                    .map_err(AppError::Player)?,
+            };
+            let created =
+                player_adapter::FileInspector::new(&dll_path).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("媒体探测引擎不可用".to_owned()))?
+            .snapshot_to(media, time_seconds, output)
+            .map_err(AppError::Player)
+    }
+
     pub fn list_items(&self, kind: Option<ItemKind>) -> ApiResult<Vec<ItemSummaryDto>> {
         let items = self.repo.list_items(kind)?;
         Ok(items.iter().map(|item| self.to_summary(item)).collect())
+    }
+
+    /// 条目级自动连播开关：None 按类型默认（动画开、本地视频关）。
+    pub fn item_auto_next_enabled(&self, item_id: &str) -> ApiResult<bool> {
+        let item = self.require_item(item_id)?;
+        Ok(auto_next_enabled(&item))
+    }
+
+    /// 设置条目级自动连播开关（持久化在条目库，和表头偏好一样属于数据目录）。
+    pub fn set_item_auto_next(&self, item_id: &str, enabled: bool) -> ApiResult<bool> {
+        let item = self.repo.set_auto_next(item_id, Some(enabled))?;
+        tracing::info!(item = %item.id, enabled, "已更新条目自动连播设置");
+        Ok(auto_next_enabled(&item))
     }
 
     pub fn get_item(&self, id: &str) -> ApiResult<ItemDetailDto> {
@@ -1037,6 +1355,63 @@ impl Services {
         Ok(categories)
     }
 
+    /// 条目自定义封面文件（本地视频；保存在数据根目录 item-covers 下）。
+    fn item_cover_file(&self, item_id: &str) -> PathBuf {
+        self.data_root
+            .join("item-covers")
+            .join(format!("{item_id}.img"))
+    }
+
+    /// 保存本地视频条目的自定义封面（前端 `<input type=file>` 读字节，data 为 base64）。
+    ///
+    /// 返回新的封面 data URL 供详情页立即刷新。
+    pub fn set_item_cover_image(
+        &self,
+        item_id: &str,
+        file_name: &str,
+        data: &str,
+    ) -> ApiResult<String> {
+        let item = self.require_item(item_id)?;
+        if item.kind != ItemKind::Video {
+            return Err(AppError::Validation(
+                "只有本地视频条目支持自定义封面".to_owned(),
+            ));
+        }
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        const ALLOWED: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+        if !ALLOWED.contains(&ext.as_str()) {
+            return Err(AppError::Validation(
+                "只支持 png / jpg / webp / bmp / gif".to_owned(),
+            ));
+        }
+        let bytes = crate::cover::base64_decode(data)
+            .ok_or_else(|| AppError::Validation("图片数据无法解析".to_owned()))?;
+        if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+            return Err(AppError::Validation("图片为空或超过 12 MB".to_owned()));
+        }
+        let target = self.item_cover_file(&item.id);
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                AppError::Core(CoreError::Io {
+                    path: dir.to_path_buf(),
+                    reason: err.to_string(),
+                })
+            })?;
+        }
+        std::fs::write(&target, &bytes).map_err(|err| {
+            AppError::Core(CoreError::Io {
+                path: target.clone(),
+                reason: err.to_string(),
+            })
+        })?;
+        tracing::info!(item = %item.id, bytes = bytes.len(), "已保存本地视频自定义封面");
+        Ok(crate::cover::data_url(&bytes))
+    }
+
     /// 分类封面副本目录：跟着数据根目录走（便携模式下在 `<exe>\data\category-covers`）。
     fn category_cover_dir(&self) -> PathBuf {
         self.data_root.join("category-covers")
@@ -1266,6 +1641,11 @@ impl Services {
                 ));
             }
         }
+        if self.require_item(id)?.kind == ItemKind::Video {
+            return Err(AppError::Validation(
+                "本地视频不支持绑定 Bangumi 条目".to_owned(),
+            ));
+        }
         let item = self.repo.bind_bangumi_subject(id, subject_id)?;
         self.bus.publish(AppEvent::LibraryItemBound {
             id: item.id.clone(),
@@ -1329,11 +1709,10 @@ impl Services {
         finished_episode: u32,
     ) -> ApiResult<Option<PlayingSession>> {
         let item = self.require_item(item_id)?;
-        if item.kind != ItemKind::Anime {
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
             return Ok(None);
         }
-        let folder = PathBuf::from(&item.folder_path);
-        let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let probe = self.probe_result(&item)?;
         // 自动连播只在同一内容类型内推进：正片播完不会自动跳进特典 / NCOP，
         // 特典播完也不会倒灌正片；不同内容的进度键天然独立，不会互相覆盖。
         let finished_special = probe
@@ -1365,11 +1744,10 @@ impl Services {
         episode: u32,
     ) -> ApiResult<Option<PlayingSession>> {
         let item = self.require_item(item_id)?;
-        if item.kind != ItemKind::Anime {
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
             return Ok(None);
         }
-        let folder = PathBuf::from(&item.folder_path);
-        let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let probe = self.probe_result(&item)?;
         let current_special = probe
             .files
             .iter()
@@ -1400,6 +1778,16 @@ impl Services {
             let Ok(item) = self.require_item(id) else {
                 continue;
             };
+            // 本地视频自定义封面优先于 Bangumi 缓存
+            let custom = self.item_cover_file(id);
+            if custom.is_file() {
+                if let Ok(bytes) = std::fs::read(&custom) {
+                    if !bytes.is_empty() {
+                        covers.insert(id.clone(), crate::cover::data_url(&bytes));
+                        continue;
+                    }
+                }
+            }
             let Some(subject_id) = item.bangumi_subject_id else {
                 continue;
             };
@@ -1468,6 +1856,14 @@ impl Services {
     /// 不该让详情页报错或转圈。
     pub async fn item_cover(&self, item_id: &str) -> ApiResult<Option<String>> {
         let item = self.require_item(item_id)?;
+        let custom = self.item_cover_file(item_id);
+        if custom.is_file() {
+            let bytes = std::fs::read(&custom)
+                .map_err(|err| AppError::Internal(format!("读取自定义封面失败：{err}")))?;
+            if !bytes.is_empty() {
+                return Ok(Some(crate::cover::data_url(&bytes)));
+            }
+        }
         let Some(subject_id) = item.bangumi_subject_id else {
             return Ok(None);
         };
@@ -1489,12 +1885,14 @@ impl Services {
 
     pub fn play_episode(&self, item_id: &str, file_name: &str) -> ApiResult<PlayingSession> {
         let item = self.require_item(item_id)?;
-        if item.kind != ItemKind::Anime {
-            return Err(AppError::Validation("只有动画条目可以播放".to_owned()));
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
+            return Err(AppError::Validation(
+                "只有动画或本地视频条目可以播放".to_owned(),
+            ));
         }
 
         let folder = PathBuf::from(&item.folder_path);
-        let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let probe = self.probe_result(&item)?;
         let index = probe
             .files
             .iter()
@@ -1612,29 +2010,26 @@ impl Services {
                     tracing::warn!(error = %err, item = %item.id, episode, "刷新播放历史失败");
                 }
             }
-            Ok(None) => {
-                let folder = PathBuf::from(&item.folder_path);
-                match self.anime.probe(&folder, item.file_filter.as_deref()) {
-                    Ok(probe) => {
-                        if let Some(file) = probe
-                            .files
-                            .iter()
-                            .find(|file| file.episode == Some(episode))
-                        {
-                            self.record_history_started(
-                                &item.id,
-                                episode,
-                                &file.name,
-                                file.special,
-                                file.special_index,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, item = %item.id, "校正进度时探测文件失败");
+            Ok(None) => match self.probe_result(item) {
+                Ok(probe) => {
+                    if let Some(file) = probe
+                        .files
+                        .iter()
+                        .find(|file| file.episode == Some(episode))
+                    {
+                        self.record_history_started(
+                            &item.id,
+                            episode,
+                            &file.name,
+                            file.special,
+                            file.special_index,
+                        );
                     }
                 }
-            }
+                Err(err) => {
+                    tracing::debug!(error = %err, item = %item.id, "校正进度时探测文件失败");
+                }
+            },
             Err(err) => {
                 tracing::warn!(error = %err, item = %item.id, episode, "读取播放历史失败");
             }
@@ -2501,8 +2896,7 @@ impl Services {
     /// 永远「找不到第 N 集」的失败记录，还会在同步页常驻。
     /// 探测失败时按正片处理：目录暂时读不到，不该成为丢掉真实进度的理由。
     fn is_special_episode(&self, item: &LibraryItem, episode: u32) -> bool {
-        let folder = PathBuf::from(&item.folder_path);
-        match self.anime.probe(&folder, item.file_filter.as_deref()) {
+        match self.probe_result(item) {
             Ok(probe) => probe
                 .files
                 .iter()
@@ -3272,6 +3666,11 @@ impl Services {
         let root = match item.kind {
             ItemKind::Anime => settings.anime_root.clone(),
             ItemKind::Game => settings.game_root.clone(),
+            ItemKind::Video => settings
+                .resource_roots
+                .iter()
+                .find(|root| root.kind == ItemKind::Video)
+                .map(|root| root.path.clone()),
         }
         .ok_or_else(|| AppError::Validation("尚未配置对应根目录，无法校验删除位置".to_owned()))?;
 
@@ -3304,6 +3703,7 @@ impl Services {
         crate::delete::remove_folder(&folder, mode, self.remover.as_ref())
             .map_err(AppError::Internal)?;
         self.repo.delete_item(&item.id)?;
+        let _ = std::fs::remove_file(self.item_cover_file(&item.id));
         self.prune_category_links();
         self.bus.publish(AppEvent::LibraryItemDeleted {
             id: item.id.clone(),
@@ -3616,7 +4016,7 @@ impl Services {
         let items = self.repo.list_items(None)?;
         let unbound: Vec<&LibraryItem> = items
             .iter()
-            .filter(|item| item.bangumi_subject_id.is_none())
+            .filter(|item| item.kind != ItemKind::Video && item.bangumi_subject_id.is_none())
             .collect();
         let mut report = AutoMatchReportDto {
             unbound_scanned: unbound.len(),
@@ -3628,6 +4028,7 @@ impl Services {
             let subject_type = match item.kind {
                 ItemKind::Anime => 2,
                 ItemKind::Game => 4,
+                ItemKind::Video => continue,
             };
             // 候选标题：先条目名（文件夹名），再目录内文件名派生的系列名。
             // 「壳目录」场景里文件夹名是用户随手起的，真正能对上 Bangumi 的往往是文件名。
@@ -3808,9 +4209,15 @@ impl Services {
             return Err(AppError::Sync(bangumi_sync::SyncError::NotAuthorized));
         }
         let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Video {
+            return Err(AppError::Validation(
+                "本地视频不支持在 Bangumi 搜索或绑定".to_owned(),
+            ));
+        }
         let subject_type = match item.kind {
             ItemKind::Anime => 2,
             ItemKind::Game => 4,
+            ItemKind::Video => unreachable!("本地视频已在上方拒绝"),
         };
         let query = keyword
             .map(|value| value.trim().to_owned())
@@ -4386,16 +4793,22 @@ impl Services {
         episode_count(&value)
     }
 
-    fn probe(&self, item: &LibraryItem) -> MediaProbe {
+    /// 按条目类型选择对应扫描器的文件探测；失败时原样返回错误给调用方处理。
+    fn probe_result(&self, item: &LibraryItem) -> library_core::Result<MediaProbe> {
         let folder = PathBuf::from(&item.folder_path);
-        let result = match item.kind {
+        match item.kind {
             ItemKind::Anime => {
                 let hint = self.first_season_episodes(item);
                 self.anime
                     .probe_with_hint(&folder, item.file_filter.as_deref(), hint)
             }
             ItemKind::Game => self.game.probe(&folder),
-        };
+            ItemKind::Video => self.video.probe(&folder, item.file_filter.as_deref()),
+        }
+    }
+
+    fn probe(&self, item: &LibraryItem) -> MediaProbe {
+        let result = self.probe_result(item);
         match result {
             Ok(probe) => probe,
             Err(err) => {
@@ -4677,6 +5090,21 @@ fn candidate_from(item: LibraryItem) -> ItemCandidateDto {
     }
 }
 
+/// FNV-1a 64 位哈希：只用于缩略图缓存文件名，不需要密码学强度。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 自动连播生效值：条目显式设置优先；未设置时动画默认开、本地视频默认关。
+fn auto_next_enabled(item: &LibraryItem) -> bool {
+    item.auto_next.unwrap_or(item.kind != ItemKind::Video)
+}
+
 fn summary_from(item: &LibraryItem, probe: &MediaProbe) -> ItemSummaryDto {
     ItemSummaryDto {
         id: item.id.clone(),
@@ -4690,6 +5118,7 @@ fn summary_from(item: &LibraryItem, probe: &MediaProbe) -> ItemSummaryDto {
         rating: item.rating,
         collection_updated_at: item.collection_updated_at.clone(),
         nsfw: item.nsfw,
+        auto_next: auto_next_enabled(item),
         media: MediaSummaryDto {
             file_count: probe.file_count,
             episode_hint: probe.episode_hint.clone(),
@@ -4841,6 +5270,7 @@ fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Anime => "动画",
         ItemKind::Game => "游戏",
+        ItemKind::Video => "本地视频",
     }
 }
 
@@ -4876,22 +5306,102 @@ fn explorer_visible_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// 在资源管理器里选中 `target`。
+/// 在系统默认文件管理器里选中 `target`。
 ///
-/// 用 `raw_arg` 直接拼 `/select,"路径"`：`Command` 默认会把整个参数加引号，
-/// 带空格的路径下变成 `"/select,C:\a b\c.mkv"`，explorer 不一定按 `/select` 解析。
+/// Windows 优先走 Shell API `SHOpenFolderAndSelectItems`：由系统交给默认文件管理器处理，
+/// 装了 Arke 等第三方文件管理器的机器也能正确接管；失败时回退 `explorer /select,"路径"`
+/// （用 `raw_arg` 避免带空格路径被整段加引号）。
 fn reveal_in_explorer(target: &Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new("explorer");
     #[cfg(windows)]
     {
+        if shell_reveal(target) {
+            return Ok(());
+        }
         use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("explorer");
         command.raw_arg(format!("/select,\"{}\"", target.display()));
+        command.spawn().map(|_| ())
     }
     #[cfg(not(windows))]
     {
+        let mut command = std::process::Command::new("explorer");
         command.arg(target);
+        command.spawn().map(|_| ())
     }
-    command.spawn().map(|_| ())
+}
+
+/// 通过 `SHOpenFolderAndSelectItems` 打开父目录并选中目标文件（Windows）。
+#[cfg(windows)]
+fn shell_reveal(target: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Pidl = *const c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: Pidl,
+            cidl: u32,
+            apidl: *const Pidl,
+            dwflags: u32,
+        ) -> i32;
+        fn ILCreateFromPathW(pszpath: *const u16) -> *mut c_void;
+        fn ILFree(pidl: Pidl);
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pvreserved: *mut c_void, dwcoinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    let parent_w: Vec<u16> = parent
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+    unsafe {
+        let init = CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        let should_uninit = init >= 0;
+        if init < 0 && init != RPC_E_CHANGED_MODE {
+            return false;
+        }
+        let parent_pidl = ILCreateFromPathW(parent_w.as_ptr());
+        if parent_pidl.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return false;
+        }
+        let target_pidl = ILCreateFromPathW(target_w.as_ptr());
+        let mut ok = false;
+        if !target_pidl.is_null() {
+            let apidl = [target_pidl as Pidl];
+            let hr = SHOpenFolderAndSelectItems(parent_pidl as Pidl, 1, apidl.as_ptr(), 0);
+            ok = hr >= 0;
+            ILFree(target_pidl as Pidl);
+        }
+        ILFree(parent_pidl as Pidl);
+        if should_uninit {
+            CoUninitialize();
+        }
+        ok
+    }
 }
 
 #[cfg(test)]
@@ -5191,9 +5701,9 @@ mod tests {
     fn category_detection_marks_depth_limit_as_truncated() {
         let base = temp_root("cat-depth");
         let root = base.join("anime");
-        // 根下连续 7 层目录，最后放一个视频：第 5 层应标记 truncated（第 6 层仍是分类）。
+        // 根下连续 10 层目录，最后放一个视频：第 8 层应标记 truncated（第 9 层及更深不再展开）。
         let mut dir = root.clone();
-        for level in 1..=7 {
+        for level in 1..=10 {
             dir = dir.join(format!("L{level}"));
         }
         fs::create_dir_all(&dir).expect("dirs");
@@ -5210,15 +5720,15 @@ mod tests {
             .expect("roots");
 
         let tree = services.detect_category_dirs().expect("detect");
-        // 根目录是第 1 层，向下最多展开到第 5 层。
+        // 根目录是第 1 层，向下最多展开到第 8 层（2026-12-17 由 5 放宽到 8）。
         let mut node = &tree[0].node;
         let mut depth = 1;
         while let Some(child) = node.children.first() {
             node = child;
             depth += 1;
         }
-        assert_eq!(depth, 5, "候选树最多展开到第 5 层");
-        assert!(node.truncated, "第 5 层还有子目录，应标记截断");
+        assert_eq!(depth, 8, "候选树最多展开到第 8 层");
+        assert!(node.truncated, "第 8 层还有子目录，应标记截断");
 
         fs::remove_dir_all(base).ok();
     }

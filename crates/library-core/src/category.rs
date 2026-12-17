@@ -13,8 +13,8 @@ use crate::time::now_iso8601;
 /// 不再是「一般用户用不到这么多」的产品约束，因此给到 10000。
 pub const MAX_CATEGORIES: i64 = 10_000;
 
-/// 分类树最大层级，根分类算第 1 层。
-pub const MAX_CATEGORY_DEPTH: i64 = 5;
+/// 分类树最大层级，根分类算第 1 层（2026-12-17 起由 5 放宽到 8，深度检查成本可忽略）。
+pub const MAX_CATEGORY_DEPTH: i64 = 8;
 
 /// 分类名称长度上限，防止树节点被长名字撑破。
 const MAX_NAME_CHARS: usize = 24;

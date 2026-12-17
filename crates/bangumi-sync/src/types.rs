@@ -47,6 +47,15 @@ pub struct CloudEpisodeProgress {
     pub updated_at: Option<String>,
 }
 
+/// Bangumi 剧集标题（`GET /v0/episodes?subject_id=...` 的投影，封面模式用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeTitle {
+    pub episode: u32,
+    /// 优先中文名（`name_cn`），缺失时退回原名（`name`）。
+    pub title: String,
+}
+
 /// 当前登录账号的资料（`GET /v0/me`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

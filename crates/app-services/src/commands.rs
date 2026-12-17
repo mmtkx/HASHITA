@@ -10,11 +10,11 @@ use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
     BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDirRootDto, CategoryDto,
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
-    DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
-    ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
-    PlayHistoryDto, PlayerChapterDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto,
-    PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto,
-    PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    DirListingDto, EpisodeTitleDto, FileEntryDto, FileMetadataDto, GameStatusDto, ImportReportDto,
+    ImportTargetsDto, ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto,
+    NsfwRescanDto, PlayHistoryDto, PlayerChapterDto, PlayerStateDto, PlayerStatsDto,
+    PlayerTrackDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto,
+    PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
     SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
@@ -437,6 +437,99 @@ pub async fn set_progress(
 ) -> ApiResult<ProgressDto> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.set_progress(&item_id, episode, watched_seconds)).await
+}
+
+/// 保存本地视频自定义封面（base64 图片字节），返回新的封面 data URL。
+#[tauri::command]
+pub async fn set_item_cover_image(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    file_name: String,
+    data: String,
+) -> ApiResult<String> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.set_item_cover_image(&item_id, &file_name, &data)).await
+}
+
+/// Bangumi 剧集标题（封面模式卡片标题；未绑定/本地视频返回空数组）。
+#[tauri::command]
+pub async fn item_episode_titles(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<EpisodeTitleDto>> {
+    let services = Arc::clone(services.inner());
+    services.item_episode_titles(&item_id).await
+}
+
+/// 文件封面缩略图（JPEG data URL，首次生成后缓存）。
+#[tauri::command]
+pub async fn item_file_thumbnail(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    file_name: String,
+) -> ApiResult<Option<String>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.item_file_thumbnail(&item_id, &file_name)).await
+}
+
+/// 读取已缓存的条目文件元数据（不触发探测）。
+#[tauri::command]
+pub async fn get_file_metadata(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<FileMetadataDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_file_metadata(&item_id)).await
+}
+
+/// 后台补齐条目内缺失/过期的文件元数据并返回全部缓存结果。
+#[tauri::command]
+pub async fn probe_item_files(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<FileMetadataDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.probe_item_files(&item_id)).await
+}
+
+/// 读取条目文件清单视图配置（表头显隐/顺序/排序）。
+#[tauri::command]
+pub async fn get_file_view_config(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Option<serde_json::Value>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_file_view_config()).await
+}
+
+/// 保存条目文件清单视图配置到当前条目库。
+#[tauri::command]
+pub async fn save_file_view_config(
+    services: State<'_, Arc<Services>>,
+    config: serde_json::Value,
+) -> ApiResult<()> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.save_file_view_config(&config)).await
+}
+
+/// 条目级自动连播开关（生效值；未显式设置时动画默认开、本地视频默认关）。
+#[tauri::command]
+pub async fn get_item_auto_next(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<bool> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.item_auto_next_enabled(&item_id)).await
+}
+
+/// 设置条目级自动连播开关（持久化在条目库中，只影响当前条目）。
+#[tauri::command]
+pub async fn set_item_auto_next(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    enabled: bool,
+) -> ApiResult<bool> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.set_item_auto_next(&item_id, enabled)).await
 }
 
 /// 最近播放历史（每个条目每集一条，位置与完成状态取自进度）。

@@ -48,7 +48,7 @@ pub struct SettingsDto {
 pub struct ResourceRootDto {
     /// 绝对路径，同时充当标识（同一路径只允许出现一次）。
     pub path: String,
-    /// `anime` / `game`。
+    /// `anime` / `game` / `video`。
     pub kind: String,
     /// 展示用目录名（路径最后一段）。
     pub label: String,
@@ -131,6 +131,8 @@ pub struct ItemSummaryDto {
     pub collection_updated_at: Option<String>,
     /// 成人内容标记：unknown / safe / adult。
     pub nsfw: NsfwState,
+    /// 条目级自动连播生效值（动画默认开、本地视频默认关，可被条目设置覆盖）。
+    pub auto_next: bool,
     pub media: MediaSummaryDto,
 }
 
@@ -149,6 +151,35 @@ pub struct ItemCandidateDto {
     pub nsfw: NsfwState,
 }
 
+/// Bangumi 剧集标题（封面模式卡片底部显示）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeTitleDto {
+    pub episode: u32,
+    pub title: String,
+}
+
+/// 条目文件媒体元数据（详情页文件清单列使用；后台探测缓存）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetadataDto {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub modified_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub container: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub fps: Option<f64>,
+    /// 上次观看时间（来自 play_history.updated_at；没播过为 None）。
+    pub last_watched_at: Option<String>,
+    /// 是否已有缓存的封面缩略图。
+    pub has_thumbnail: bool,
+}
+
 /// 详情页数据：条目 + 实时探测到的文件列表。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +194,7 @@ pub struct ItemDetailDto {
 pub struct ScanSummaryDto {
     pub anime: Option<ScanReport>,
     pub game: Option<ScanReport>,
+    pub video: Option<ScanReport>,
     pub total_created: usize,
     pub total_updated: usize,
     pub total_unchanged: usize,

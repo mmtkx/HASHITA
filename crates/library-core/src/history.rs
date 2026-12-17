@@ -34,6 +34,9 @@ pub trait PlayHistoryRepository: Send + Sync {
 
     /// 最近播放的记录，按最近更新时间倒序。
     fn list_recent(&self, limit: usize) -> Result<Vec<PlayHistoryEntry>>;
+
+    /// 某条目全部播放历史（详情页每行「上次观看」用）。
+    fn list_for_item(&self, item_id: &str) -> Result<Vec<PlayHistoryEntry>>;
 }
 
 pub struct SqlitePlayHistoryRepository {
@@ -130,6 +133,20 @@ impl PlayHistoryRepository for SqlitePlayHistoryRepository {
                 "DELETE FROM play_history WHERE item_id = ?1 AND episode = ?2",
                 params![item_id, episode as i64],
             )?)
+        })
+    }
+
+    fn list_for_item(&self, item_id: &str) -> Result<Vec<PlayHistoryEntry>> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM play_history WHERE item_id = ?1 ORDER BY episode ASC"
+            ))?;
+            let rows = stmt.query_map([item_id], map_row)?;
+            let mut entries = Vec::new();
+            for row in rows {
+                entries.push(row?);
+            }
+            Ok(entries)
         })
     }
 

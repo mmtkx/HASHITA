@@ -87,6 +87,7 @@ dependencies = [
  "reqwest 0.12.28",
  "scanner-anime",
  "scanner-game",
+ "scanner-video",
  "serde",
  "serde_json",
  "tauri",
@@ -3919,6 +3920,16 @@ version = "0.0.8"
 dependencies = [
  "library-core",
  "regex",
+ "tracing",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "scanner-video"
+version = "0.0.8"
+dependencies = [
+ "library-core",
  "tracing",
  "uuid",
  "walkdir",

@@ -12,6 +12,7 @@ launcher = { workspace = true }
 player-adapter = { workspace = true }
 scanner-anime = { workspace = true }
 scanner-game = { workspace = true }
+scanner-video = { workspace = true }
 bangumi-sync = { workspace = true }
 plugin-host = { workspace = true }
 tauri = { workspace = true }

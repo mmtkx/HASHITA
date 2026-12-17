@@ -37,7 +37,7 @@ export default function ImportTargetDialog({
         if (!next) onCancel();
       }}
       title="确认导入"
-      subtitle={`${count} 个来源${targets.kind ? ` · 识别为${targets.kind === 'anime' ? '动画' : '游戏'}` : ''}`}
+      subtitle={`${count} 个来源${targets.kind ? ` · 识别为${targets.kind === 'anime' ? '动画' : targets.kind === 'video' ? '本地视频' : '游戏'}` : ''}`}
       tag="IMPORT // 02"
       tone="primary"
     >
@@ -62,12 +62,12 @@ export default function ImportTargetDialog({
               >
                 <span
                   className={`clip-skew-badge px-2 py-0.5 text-[10px] font-extrabold ${
-                    root.kind === 'anime'
+                    root.kind === 'anime' || root.kind === 'video'
                       ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
                       : 'bg-[var(--accent-secondary)] text-[var(--text-on-primary)]'
                   }`}
                 >
-                  {root.kind === 'anime' ? '动画' : '游戏'}
+                  {root.kind === 'anime' ? '动画' : root.kind === 'video' ? '本地视频' : '游戏'}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-xs font-bold text-[var(--text-primary)]">

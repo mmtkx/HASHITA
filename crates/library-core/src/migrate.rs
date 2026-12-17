@@ -7,6 +7,8 @@ pub struct Migration {
     pub version: i64,
     pub name: &'static str,
     pub sql: &'static str,
+    /// 是否需要在旧事务外临时关闭 foreign_keys（重建被外键引用的表时用）。
+    pub foreign_keys_off: bool,
 }
 
 /// 迁移脚本随仓库版本管理，编译期嵌入二进制，运行期不依赖外部文件。
@@ -15,46 +17,67 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 1,
         name: "0001_init",
         sql: include_str!("../migrations/0001_init.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 2,
         name: "0002_collection",
         sql: include_str!("../migrations/0002_collection.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 3,
         name: "0003_loose_files",
         sql: include_str!("../migrations/0003_loose_files.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 4,
         name: "0004_nsfw",
         sql: include_str!("../migrations/0004_nsfw.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 5,
         name: "0005_categories",
         sql: include_str!("../migrations/0005_categories.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 6,
         name: "0006_category_cover",
         sql: include_str!("../migrations/0006_category_cover.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 7,
         name: "0007_item_order",
         sql: include_str!("../migrations/0007_item_order.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 8,
         name: "0008_progress_completed",
         sql: include_str!("../migrations/0008_progress_completed.sql"),
+        foreign_keys_off: false,
     },
     Migration {
         version: 9,
         name: "0009_play_history",
         sql: include_str!("../migrations/0009_play_history.sql"),
+        foreign_keys_off: false,
+    },
+    Migration {
+        version: 10,
+        name: "0010_video_kind",
+        sql: include_str!("../migrations/0010_video_kind.sql"),
+        foreign_keys_off: true,
+    },
+    Migration {
+        version: 11,
+        name: "0011_file_metadata",
+        sql: include_str!("../migrations/0011_file_metadata.sql"),
+        foreign_keys_off: false,
     },
 ];
 
@@ -74,18 +97,40 @@ pub fn apply(conn: &mut Connection) -> Result<i64> {
         .filter(|migration| migration.version > version)
         .collect();
 
-    for migration in pending {
-        let tx = conn.transaction()?;
-        tx.execute_batch(migration.sql)?;
-        tx.pragma_update(None, "user_version", migration.version)?;
-        tx.commit()?;
-        tracing::info!(
-            version = migration.version,
-            name = migration.name,
-            "已应用数据库迁移"
-        );
-        version = migration.version;
+    // PRAGMA foreign_keys 在事务内无效：需要重建被引用的表时必须在事务外关闭，
+    // 完成后恢复并做一次一致性检查，避免留下悬空外键。
+    let needs_fk_off = pending.iter().any(|migration| migration.foreign_keys_off);
+    if needs_fk_off {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
     }
+    let result = (|| -> Result<()> {
+        for migration in pending {
+            let tx = conn.transaction()?;
+            tx.execute_batch(migration.sql)?;
+            tx.pragma_update(None, "user_version", migration.version)?;
+            tx.commit()?;
+            tracing::info!(
+                version = migration.version,
+                name = migration.name,
+                "已应用数据库迁移"
+            );
+            version = migration.version;
+        }
+        Ok(())
+    })();
+    if needs_fk_off {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        if result.is_ok() {
+            let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let violations = stmt.query_map([], |_| Ok(()))?.count();
+            if violations > 0 {
+                return Err(crate::error::CoreError::DatabaseInit(format!(
+                    "迁移后存在 {violations} 条外键约束不一致"
+                )));
+            }
+        }
+    }
+    result?;
     Ok(version)
 }
 

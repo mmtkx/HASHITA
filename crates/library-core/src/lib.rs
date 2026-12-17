@@ -7,6 +7,7 @@ pub mod category;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod file_meta;
 pub mod history;
 pub mod metadata;
 pub mod migrate;

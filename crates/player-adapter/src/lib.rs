@@ -28,7 +28,7 @@ pub use system::SystemDefaultPlayer;
 pub use embedded::{EmbeddedMpvAdapter, EMBEDDED_PID};
 #[cfg(windows)]
 pub use engines::mpv::{
-    resolve_libmpv_path, CompositionHost, MpvChapter, MpvConfig, MpvEngine, MpvEvent, MpvRenderer,
-    MpvState, MpvStats, MpvStatus, MpvThumbnailer, PlaybackEndReason, RenderWake, TrackInfo,
-    TrackKind,
+    resolve_libmpv_path, CompositionHost, FileInspector, MediaInfo, MpvChapter, MpvConfig,
+    MpvEngine, MpvEvent, MpvRenderer, MpvState, MpvStats, MpvStatus, MpvThumbnailer,
+    PlaybackEndReason, RenderWake, TrackInfo, TrackKind,
 };

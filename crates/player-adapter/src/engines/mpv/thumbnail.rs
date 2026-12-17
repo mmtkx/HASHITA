@@ -218,11 +218,11 @@ impl ThumbWorker {
             self.api
                 .command(self.handle, &["loadfile", &mpv_path, "replace"])
                 .map_err(|err| err.into_player_error("loadfile（预览帧）"))?;
-            if !self.wait_event(MPV_EVENT_FILE_LOADED, EVENT_TIMEOUT) {
+            if !self.wait_event(MPV_EVENT_FILE_LOADED, EVENT_TIMEOUT, false) {
                 return Err(PlayerError::MpvInit("预览帧加载媒体超时".to_owned()));
             }
             // 先消费首次出画通知，确保后面的 seek 等待的是新位置而不是这次。
-            self.wait_event(MPV_EVENT_PLAYBACK_RESTART, Duration::from_secs(2));
+            self.wait_event(MPV_EVENT_PLAYBACK_RESTART, Duration::from_secs(2), false);
             self.loaded = Some(media.to_path_buf());
         }
 
@@ -230,7 +230,7 @@ impl ThumbWorker {
         self.api
             .command(self.handle, &["seek", &target, "absolute+exact"])
             .map_err(|err| err.into_player_error("seek（预览帧）"))?;
-        if !self.wait_event(MPV_EVENT_PLAYBACK_RESTART, EVENT_TIMEOUT) {
+        if !self.wait_event(MPV_EVENT_PLAYBACK_RESTART, EVENT_TIMEOUT, true) {
             return Err(PlayerError::MpvInit("预览帧定位超时".to_owned()));
         }
 
@@ -248,7 +248,8 @@ impl ThumbWorker {
         Ok(bytes)
     }
 
-    fn wait_event(&self, wanted: i32, timeout: Duration) -> bool {
+    /// `loadfile ... replace` 会先为旧文件发 `END_FILE`，换文件阶段不能把它当失败。
+    fn wait_event(&self, wanted: i32, timeout: Duration, end_file_is_failure: bool) -> bool {
         let start = Instant::now();
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -263,7 +264,7 @@ impl ThumbWorker {
             if event.event_id == wanted {
                 return true;
             }
-            if event.event_id == MPV_EVENT_END_FILE {
+            if end_file_is_failure && event.event_id == MPV_EVENT_END_FILE {
                 return false;
             }
         }

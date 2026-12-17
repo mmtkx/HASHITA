@@ -5,6 +5,7 @@ members = [
     "crates/library-core",
     "crates/scanner-anime",
     "crates/scanner-game",
+    "crates/scanner-video",
     "crates/launcher",
     "crates/player-adapter",
     "crates/bangumi-sync",
@@ -31,6 +32,7 @@ rust-version = "1.95"
 library-core = { path = "crates/library-core" }
 scanner-anime = { path = "crates/scanner-anime" }
 scanner-game = { path = "crates/scanner-game" }
+scanner-video = { path = "crates/scanner-video" }
 launcher = { path = "crates/launcher" }
 player-adapter = { path = "crates/player-adapter" }
 bangumi-sync = { path = "crates/bangumi-sync" }

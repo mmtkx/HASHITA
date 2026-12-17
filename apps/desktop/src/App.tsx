@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   bangumiAccount,
   checkUpdate,
+  getItemAutoNext,
   importDrop,
   importTargets,
   installUpdate,
@@ -20,7 +21,6 @@ import ImportTargetDialog from './components/ImportTargetDialog';
 import IssueBanner from './components/IssueBanner';
 import UpdatePrompt from './components/UpdatePrompt';
 import PlayerPage from './components/player/PlayerPage';
-import { readAutoNext } from './playerPrefs';
 import AppNav, { type LibraryPresetShortcut, type NavTarget } from './components/ui/AppNav';
 import WindowChrome from './components/ui/WindowChrome';
 import AccountPage from './pages/AccountPage';
@@ -40,6 +40,13 @@ import {
 } from './theme/themes';
 
 type View = { name: NavTarget } | { name: 'detail'; id: string; from: 'library' | 'categories' };
+
+function importKindLabel(kind: 'anime' | 'game' | 'video' | null): string {
+  if (kind === 'anime') return '动画';
+  if (kind === 'game') return '游戏';
+  if (kind === 'video') return '本地视频';
+  return '资源';
+}
 
 export default function App() {
   const [view, setView] = useState<View>({ name: 'library' });
@@ -207,7 +214,7 @@ export default function App() {
       try {
         const report = await importDrop(paths, rootId);
         const lines = report.imported.map(
-          (item) => `${item.name} → ${item.kind === 'anime' ? '动画' : '游戏'}目录`,
+          (item) => `${item.name} → ${importKindLabel(item.kind)}目录`,
         );
         if (report.imported.length > 0) {
           setImportNotice(`已导入 ${report.imported.length} 项，正在刷新目录…`);
@@ -243,7 +250,7 @@ export default function App() {
         if (targets.roots.length === 0) {
           setImportIssues([
             targets.kind
-              ? `没有可用的${targets.kind === 'anime' ? '动画' : '游戏'}目录，请先在设置里添加。`
+              ? `没有可用的${importKindLabel(targets.kind)}目录，请先在设置里添加。`
               : '还没有配置资源目录，请先在设置里添加。',
           ]);
           setImporting(false);
@@ -311,12 +318,17 @@ export default function App() {
       // 不使用外部轮询会话的 legacy player:session:finished 事件。
       if (envelope.topic === 'player:session:finished') {
         if (envelope.payload['embedded'] === true) return;
-        if (!readAutoNext()) return;
         const itemId = String(envelope.payload['itemId'] ?? '');
         const episode = Number(envelope.payload['episode']);
         if (itemId === '' || !Number.isFinite(episode)) return;
-        playNextEpisode(itemId, episode)
+        // 自动连播改为条目级设置（持久化在条目库）：按当前条目读取生效值。
+        getItemAutoNext(itemId)
+          .then((enabled) => {
+            if (!enabled) return null;
+            return playNextEpisode(itemId, episode);
+          })
           .then((session) => {
+            if (session === null) return;
             if (!session) console.warn('已是最后一集，连播结束');
           })
           .catch((error: unknown) => console.warn('连播失败', error));

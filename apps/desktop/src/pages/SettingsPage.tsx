@@ -726,12 +726,17 @@ export default function SettingsPage({
   }
 
   /** 添加一个资源根目录；同一路径只允许出现一次（后端也会校验）。 */
-  async function addRoot(kind: 'anime' | 'game') {
+  async function addRoot(kind: 'anime' | 'game' | 'video') {
     try {
       const picked = await openDialog({
         directory: true,
         multiple: false,
-        title: kind === 'anime' ? '添加动画资源目录' : '添加游戏资源目录',
+        title:
+          kind === 'anime'
+            ? '添加动画资源目录'
+            : kind === 'game'
+              ? '添加游戏资源目录'
+              : '添加本地视频目录',
       });
       if (typeof picked !== 'string' || picked.trim() === '') return;
       const path = picked.trim();
@@ -880,7 +885,8 @@ export default function SettingsPage({
                   资源根目录
                 </h2>
                 <p className="text-xs text-[var(--text-muted)]">
-                  可以添加多个动画 / 游戏目录，目录之间允许嵌套或重叠。扫描会遍历全部目录，
+                  可以添加多个动画 / 游戏 /
+                  本地视频目录，目录之间允许嵌套或重叠。扫描会遍历全部目录，
                   拖入导入时会让你选择具体落到哪一个。
                 </p>
               </div>
@@ -900,10 +906,16 @@ export default function SettingsPage({
                         className={`clip-skew-badge px-2 py-0.5 text-[10px] font-extrabold ${
                           root.kind === 'anime'
                             ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
-                            : 'bg-[var(--accent-secondary)] text-[var(--text-on-primary)]'
+                            : root.kind === 'game'
+                              ? 'bg-[var(--accent-secondary)] text-[var(--text-on-primary)]'
+                              : 'bg-[var(--ok)] text-[var(--text-on-primary)]'
                         }`}
                       >
-                        {root.kind === 'anime' ? '动画' : '游戏'}
+                        {root.kind === 'anime'
+                          ? '动画'
+                          : root.kind === 'game'
+                            ? '游戏'
+                            : '本地视频'}
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-xs font-bold text-[var(--text-primary)]">
@@ -948,6 +960,14 @@ export default function SettingsPage({
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   添加游戏目录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void addRoot('video')}
+                  className="clip-chamfer-sm flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold hover:border-[var(--accent-secondary)]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  添加本地视频目录
                 </button>
                 <button
                   type="button"
@@ -1488,8 +1508,20 @@ export default function SettingsPage({
                           />
                           {item.title}
                         </label>
-                        <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
-                          {item.kind === 'anime' ? '动画' : '游戏'}
+                        <StatusBadge
+                          tone={
+                            item.kind === 'anime'
+                              ? 'primary'
+                              : item.kind === 'video'
+                                ? 'ok'
+                                : 'clash'
+                          }
+                        >
+                          {item.kind === 'anime'
+                            ? '动画'
+                            : item.kind === 'video'
+                              ? '本地视频'
+                              : '游戏'}
                         </StatusBadge>
                       </li>
                     ))}

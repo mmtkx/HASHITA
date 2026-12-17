@@ -32,6 +32,44 @@ impl MetadataCache {
         self.subject_dir(subject_id).join("subject.json")
     }
 
+    /// 剧集标题缓存文件（`episodes.json`）。
+    pub fn episodes_file(&self, subject_id: i64) -> PathBuf {
+        self.subject_dir(subject_id).join("episodes.json")
+    }
+
+    /// 读取已缓存的剧集标题；不存在或损坏返回 None。
+    pub fn load_episodes(&self, subject_id: i64) -> Option<Vec<crate::types::EpisodeTitle>> {
+        let raw = std::fs::read(self.episodes_file(subject_id)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    /// 拉取并缓存剧集标题；已有缓存直接复用。
+    pub async fn ensure_episodes(
+        &self,
+        client: &dyn BangumiClient,
+        subject_id: i64,
+    ) -> SyncResult<Vec<crate::types::EpisodeTitle>> {
+        if let Some(cached) = self.load_episodes(subject_id) {
+            return Ok(cached);
+        }
+        let episodes = client.fetch_episodes(subject_id).await?;
+        let dir = self.subject_dir(subject_id);
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            SyncError::Internal(format!("创建剧集缓存目录失败：{}（{err}）", dir.display()))
+        })?;
+        let file = self.episodes_file(subject_id);
+        let temp = dir.join("episodes.json.tmp");
+        let body =
+            serde_json::to_vec(&episodes).map_err(|err| SyncError::Payload(err.to_string()))?;
+        std::fs::write(&temp, body).map_err(|err| {
+            SyncError::Internal(format!("写入剧集缓存失败：{}（{err}）", temp.display()))
+        })?;
+        std::fs::rename(&temp, &file).map_err(|err| {
+            SyncError::Internal(format!("提交剧集缓存失败：{}（{err}）", file.display()))
+        })?;
+        Ok(episodes)
+    }
+
     /// 封面缓存文件（原始字节，不转码；扩展名统一为 `.img`）。
     pub fn cover_file(&self, subject_id: i64) -> PathBuf {
         self.subject_dir(subject_id).join("cover.img")

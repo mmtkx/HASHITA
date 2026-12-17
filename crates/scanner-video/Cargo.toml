@@ -1,0 +1,15 @@
+[package]
+name = "scanner-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "本地视频扫描器：根目录第一层子目录为一个条目，直属散放视频整体为一个条目"
+
+[dependencies]
+library-core = { workspace = true }
+walkdir = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

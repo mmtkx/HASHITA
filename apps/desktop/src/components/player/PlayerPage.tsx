@@ -6,6 +6,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
   getItem,
   getPlayerSettings,
+  setItemAutoNext,
   listSystemFonts,
   playerGetStats,
   playerSetAspectLock,
@@ -14,7 +15,6 @@ import {
   type PlayerSettings,
   type PlayerStats,
 } from '../../api';
-import { readAutoNext, writeAutoNext } from '../../playerPrefs';
 import { SHORTCUTS_UPDATED_EVENT, actionFromEvent, loadShortcuts } from '../../playerShortcuts';
 import AudioTrackPanel from './AudioTrackPanel';
 import PlayerControls, { type PlayerMenu } from './PlayerControls';
@@ -53,7 +53,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
   const [filesLoading, setFilesLoading] = useState(true);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
-  const [autoNext, setAutoNext] = useState(() => readAutoNext());
+  const [autoNext, setAutoNext] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [previewPosition, setPreviewPosition] = useState<number | null>(null);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -155,6 +155,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       .then((data) => {
         if (cancelled) return;
         setDetail(data);
+        setAutoNext(data.item.autoNext);
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -170,7 +171,6 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   }, [itemId, flashNotice]);
 
   useEffect(() => {
-    writeAutoNext(autoNext);
     autoNextRef.current = autoNext;
   }, [autoNext]);
 
@@ -483,9 +483,23 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       .catch(() => undefined);
   }, []);
 
-  const handleToggleAutoNext = useCallback((checked: boolean) => {
-    setAutoNext(checked);
-  }, []);
+  const handleToggleAutoNext = useCallback(
+    (checked: boolean) => {
+      setAutoNext(checked);
+      autoNextRef.current = checked;
+      void setItemAutoNext(itemId, checked)
+        .then((saved) => {
+          setAutoNext(saved);
+          autoNextRef.current = saved;
+        })
+        .catch((err: unknown) => {
+          setAutoNext(!checked);
+          autoNextRef.current = !checked;
+          flashNotice(`保存自动连播失败：${err instanceof Error ? err.message : String(err)}`);
+        });
+    },
+    [flashNotice, itemId],
+  );
 
   const handlePlayerSettingsChange = useCallback((next: PlayerSettings) => {
     playerSettingsRef.current = next;

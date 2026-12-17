@@ -49,6 +49,9 @@ pub mod keys {
 
     /// 是否已经提示过「关窗只是隐藏到托盘」（`1` 已提示）。
     pub const TRAY_HINT_SHOWN: &str = "tray_hint_shown";
+
+    /// 条目详情文件清单的表头显隐/顺序/排序配置（JSON，每个条目库各自保存）。
+    pub const ITEM_FILES_VIEW: &str = "item_files_view";
 }
 
 /// 键值设置存储的抽象。library-core 只负责落库，不做业务校验。

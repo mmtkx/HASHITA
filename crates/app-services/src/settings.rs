@@ -201,6 +201,15 @@ impl SettingsService {
         }
     }
 
+    /// 读取/写入任意设置键（条目详情文件清单的表头偏好等 JSON 配置复用同一存储）。
+    pub fn get_raw_value(&self, key: &str) -> ApiResult<Option<String>> {
+        Ok(self.store.get(key)?)
+    }
+
+    pub fn set_raw_value(&self, key: &str, value: &str) -> ApiResult<()> {
+        Ok(self.store.set(key, value)?)
+    }
+
     /// 读取多根列表：优先 JSON；缺失或损坏时回退到旧的两个单根键。
     fn load_resource_roots(&self) -> ApiResult<Vec<ResourceRoot>> {
         if let Some(raw) = self.store.get(keys::RESOURCE_ROOTS)? {

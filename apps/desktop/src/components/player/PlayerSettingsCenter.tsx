@@ -26,7 +26,6 @@ import {
   type PlayerSettings,
   type PlayerSubtitlePosition,
 } from '../../api';
-import { readAutoNext, writeAutoNext } from '../../playerPrefs';
 import ShortcutSettings from './ShortcutSettings';
 import ChamferBox from '../ui/ChamferBox';
 import TechSwitch from '../ui/TechSwitch';
@@ -176,7 +175,7 @@ export default function PlayerSettingsCenter({
   const [resetArmed, setResetArmed] = useState(false);
   const [extraDraft, setExtraDraft] = useState('');
   const [applyingExtra, setApplyingExtra] = useState(false);
-  const [localAutoNext, setLocalAutoNext] = useState(() => readAutoNext());
+  const [localAutoNext, setLocalAutoNext] = useState(false);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
 
   const settingsRef = useRef<PlayerSettings | null>(null);
@@ -355,7 +354,6 @@ export default function PlayerSettingsCenter({
   const effectiveAutoNext = autoNext ?? localAutoNext;
   const handleToggleAutoNext = useCallback(
     (checked: boolean) => {
-      writeAutoNext(checked);
       setLocalAutoNext(checked);
       onAutoNextChange?.(checked);
     },
@@ -849,16 +847,18 @@ export default function PlayerSettingsCenter({
                       ))}
                     </select>
                   </FieldRow>
-                  <FieldRow
-                    label="自动连播下一集"
-                    hint="本集播完后按播放列表自动切到下一集；与详情页、播放列表共用同一偏好。"
-                  >
-                    <TechSwitch
-                      checked={effectiveAutoNext}
-                      onCheckedChange={handleToggleAutoNext}
+                  {autoNext !== undefined && (
+                    <FieldRow
                       label="自动连播下一集"
-                    />
-                  </FieldRow>
+                      hint="只对当前条目生效（保存在条目库中）：本集播完后自动切到下一集；动画默认开启、本地视频默认关闭。"
+                    >
+                      <TechSwitch
+                        checked={effectiveAutoNext}
+                        onCheckedChange={handleToggleAutoNext}
+                        label="自动连播下一集"
+                      />
+                    </FieldRow>
+                  )}
                   <FieldRow
                     label="断点续播"
                     hint="关闭后每次播放从头开始；已保存的观看进度仍会保留。"

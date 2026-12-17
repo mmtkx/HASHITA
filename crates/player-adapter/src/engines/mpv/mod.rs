@@ -13,6 +13,7 @@
 mod engine;
 mod events;
 mod ffi;
+mod media_inspect;
 mod properties;
 mod render;
 mod thumbnail;
@@ -22,6 +23,7 @@ pub use engine::{
     resolve_libmpv_path, MpvChapter, MpvConfig, MpvEngine, MpvState, MpvStats, MpvStatus,
 };
 pub use events::{MpvEvent, PlaybackEndReason};
+pub use media_inspect::{FileInspector, MediaInfo};
 pub use render::{CompositionHost, MpvRenderer, RenderWake};
 pub use thumbnail::MpvThumbnailer;
 pub use tracks::{TrackInfo, TrackKind};

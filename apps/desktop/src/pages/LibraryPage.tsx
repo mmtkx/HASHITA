@@ -61,7 +61,7 @@ interface Props {
   onOpenPlayer: (itemId: string) => void;
 }
 
-const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
+const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏', video: '本地视频' };
 const UNCLASSIFIED = 0;
 
 const STATUS_ANIME: [number, string][] = [
@@ -89,11 +89,12 @@ const STATUS_MIXED: [number, string][] = [
 function statusOptions(kind: ItemKind | null): [number, string][] {
   if (kind === 'game') return STATUS_GAME;
   if (kind === 'anime') return STATUS_ANIME;
+  if (kind === 'video') return [];
   return STATUS_MIXED;
 }
 
 function statusLabel(kind: ItemKind, code: number | null): string | null {
-  if (code === null) return null;
+  if (code === null || kind === 'video') return null;
   const table = kind === 'game' ? STATUS_GAME : STATUS_ANIME;
   return table.find(([value]) => value === code)?.[1] ?? null;
 }
@@ -104,7 +105,7 @@ type BoundFilter = 'all' | 'bound' | 'unbound';
 function describeMedia(item: ItemSummary): string {
   const { fileCount, episodeHint } = item.media;
   if (fileCount === 0) return '未发现文件';
-  const unit = item.kind === 'anime' ? '个视频' : '个可执行';
+  const unit = item.kind === 'game' ? '个可执行' : '个视频';
   return episodeHint ? `${fileCount} ${unit} · ${episodeHint}` : `${fileCount} ${unit}`;
 }
 
@@ -578,7 +579,7 @@ export default function LibraryPage({
   }
 
   function handleQuickAction(item: ItemSummary) {
-    if (item.kind === 'anime') {
+    if (item.kind !== 'game') {
       setPicking({ id: item.id, title: item.title });
     } else {
       void handleLaunchGame(item);
@@ -624,16 +625,18 @@ export default function LibraryPage({
             <Trash2 className="h-3.5 w-3.5" />
             清空条目
           </button>
-          <button
-            type="button"
-            onClick={() => void handleAutoMatch()}
-            disabled={matching}
-            title="搜索 Bangumi 并自动绑定当前未绑定条目"
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {matching ? '匹配中…' : '自动匹配'}
-          </button>
+          {kind !== 'video' && (
+            <button
+              type="button"
+              onClick={() => void handleAutoMatch()}
+              disabled={matching}
+              title="搜索 Bangumi 并自动绑定当前未绑定条目"
+              className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {matching ? '匹配中…' : '自动匹配'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleScan()}
@@ -701,13 +704,21 @@ export default function LibraryPage({
             { key: null, label: '全部' },
             { key: 'anime' as ItemKind, label: '动画' },
             { key: 'game' as ItemKind, label: '游戏' },
+            { key: 'video' as ItemKind, label: '本地视频' },
           ].map((option) => {
             const active = kind === option.key;
             return (
               <button
                 key={option.label}
                 type="button"
-                onClick={() => setKind(option.key)}
+                onClick={() => {
+                  setKind(option.key);
+                  if (option.key === 'video') {
+                    // 本地视频不参与 Bangumi 绑定与收藏状态
+                    setBound('all');
+                    setStatus(null);
+                  }
+                }}
                 className={`clip-skew-badge px-3.5 py-1 text-xs font-extrabold transition ${
                   active
                     ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
@@ -722,16 +733,18 @@ export default function LibraryPage({
 
         {/* 绑定、排序、搜索与视图切换 */}
         <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
-          <select
-            value={bound}
-            onChange={(event) => setBound(event.target.value as BoundFilter)}
-            title="按 Bangumi 绑定状态筛选"
-            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-          >
-            <option value="all">全部绑定状态</option>
-            <option value="bound">只看已绑定</option>
-            <option value="unbound">只看未绑定</option>
-          </select>
+          {kind !== 'video' && (
+            <select
+              value={bound}
+              onChange={(event) => setBound(event.target.value as BoundFilter)}
+              title="按 Bangumi 绑定状态筛选"
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+            >
+              <option value="all">全部绑定状态</option>
+              <option value="bound">只看已绑定</option>
+              <option value="unbound">只看未绑定</option>
+            </select>
+          )}
 
           <select
             value={sort}
@@ -819,7 +832,7 @@ export default function LibraryPage({
           );
         })}
 
-        {unclassified > 0 && (
+        {kind !== 'video' && unclassified > 0 && (
           <button
             type="button"
             onClick={() => setStatus(status === UNCLASSIFIED ? null : UNCLASSIFIED)}
@@ -979,8 +992,8 @@ export default function LibraryPage({
                   <th className="px-3 py-3">标题</th>
                   <th className="w-20 px-3 py-3">类型</th>
                   <th className="w-40 px-3 py-3">文件</th>
-                  <th className="w-28 px-3 py-3">Bangumi</th>
-                  <th className="w-24 px-3 py-3">状态</th>
+                  {kind !== 'video' && <th className="w-28 px-3 py-3">Bangumi</th>}
+                  {kind !== 'video' && <th className="w-24 px-3 py-3">状态</th>}
                   <th className="px-3 py-3">文件夹</th>
                   <th className="w-36 px-3 py-3 text-right">操作</th>
                 </tr>
@@ -1010,29 +1023,37 @@ export default function LibraryPage({
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                      <StatusBadge
+                        tone={
+                          item.kind === 'anime' ? 'primary' : item.kind === 'video' ? 'ok' : 'clash'
+                        }
+                      >
                         {KIND_LABEL[item.kind]}
                       </StatusBadge>
                     </td>
                     <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
                       {describeMedia(item)}
                     </td>
-                    <td className="font-mono-tech px-3 py-2.5">
-                      {item.bangumiSubjectId === null ? (
-                        <span className="text-[var(--text-muted)]">未绑定</span>
-                      ) : (
-                        <StatusBadge tone="clash">#{item.bangumiSubjectId}</StatusBadge>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      {statusLabel(item.kind, item.collectionStatus) ? (
-                        <StatusBadge tone="warn">
-                          {statusLabel(item.kind, item.collectionStatus)}
-                        </StatusBadge>
-                      ) : (
-                        <span className="text-[var(--text-muted)]">—</span>
-                      )}
-                    </td>
+                    {item.kind !== 'video' && (
+                      <>
+                        <td className="font-mono-tech px-3 py-2.5">
+                          {item.bangumiSubjectId === null ? (
+                            <span className="text-[var(--text-muted)]">未绑定</span>
+                          ) : (
+                            <StatusBadge tone="clash">#{item.bangumiSubjectId}</StatusBadge>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {statusLabel(item.kind, item.collectionStatus) ? (
+                            <StatusBadge tone="warn">
+                              {statusLabel(item.kind, item.collectionStatus)}
+                            </StatusBadge>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </>
+                    )}
                     <td
                       className="font-mono-tech max-w-[220px] truncate px-3 py-2.5 text-[var(--text-muted)]"
                       title={item.folderPath}
@@ -1044,7 +1065,7 @@ export default function LibraryPage({
                       onClick={(event) => event.stopPropagation()}
                     >
                       <div className="inline-flex items-center gap-1.5">
-                        {item.kind === 'anime' ? (
+                        {item.kind !== 'game' ? (
                           <>
                             <button
                               type="button"

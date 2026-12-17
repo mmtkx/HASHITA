@@ -46,7 +46,7 @@ import type { MessageContent } from '../components/MessageBar';
 import NsfwToggle from '../components/NsfwToggle';
 import StatusBadge from '../components/ui/StatusBadge';
 
-const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
+const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏', video: '本地视频' };
 
 type KindFilter = 'all' | ItemKind;
 
@@ -837,7 +837,7 @@ export default function CategoriesPage({ onOpen }: Props) {
             分类树浏览
           </h1>
           <p className="mt-1 text-xs text-[var(--text-muted)]">
-            分类卡片可逐层下钻；把条目拖到卡片上即可归类，拖到卡片中心可嵌套子分类（上限 5 层）。
+            分类卡片可逐层下钻；把条目拖到卡片上即可归类，拖到卡片中心可嵌套子分类（上限 8 层）。
           </p>
         </div>
 
@@ -1254,7 +1254,15 @@ export default function CategoriesPage({ onOpen }: Props) {
                         {item.title}
                       </div>
                       <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                        <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                        <StatusBadge
+                          tone={
+                            item.kind === 'anime'
+                              ? 'primary'
+                              : item.kind === 'video'
+                                ? 'ok'
+                                : 'clash'
+                          }
+                        >
                           {KIND_LABEL[item.kind]}
                         </StatusBadge>
                         <span className="font-mono-tech truncate">
@@ -1363,7 +1371,7 @@ export default function CategoriesPage({ onOpen }: Props) {
             </div>
 
             <div className="mb-2 flex gap-1 bg-[var(--bg-deep)] p-1">
-              {(['all', 'anime', 'game'] as KindFilter[]).map((value) => (
+              {(['all', 'anime', 'game', 'video'] as KindFilter[]).map((value) => (
                 <button
                   key={value}
                   type="button"

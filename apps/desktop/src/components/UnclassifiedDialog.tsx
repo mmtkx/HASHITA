@@ -160,10 +160,12 @@ export default function UnclassifiedDialog({
                     className={`clip-skew-badge shrink-0 px-1.5 py-0.5 text-[10px] font-extrabold ${
                       item.kind === 'anime'
                         ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
-                        : 'bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
+                        : item.kind === 'video'
+                          ? 'bg-[var(--ok)] text-[var(--text-on-primary)]'
+                          : 'bg-[var(--accent-secondary)] text-[var(--text-on-secondary)]'
                     }`}
                   >
-                    {item.kind === 'anime' ? '动画' : '游戏'}
+                    {item.kind === 'anime' ? '动画' : item.kind === 'video' ? '本地视频' : '游戏'}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-bold">{item.title}</span>
