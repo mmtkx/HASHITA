@@ -55,6 +55,14 @@ impl NodeValue {
             _ => None,
         }
     }
+
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            NodeValue::Double(v) => Some(*v),
+            NodeValue::Int(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
 }
 
 /// SAFETY: `node` 必须指向 libmpv 返回的有效 `mpv_node`（或测试构造的同构树），深度受限防止异常递归。

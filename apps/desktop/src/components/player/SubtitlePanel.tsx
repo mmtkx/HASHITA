@@ -4,7 +4,7 @@ import { useState } from 'react';
 
 import type { PlayerTrack } from '../../api';
 import { PlayerGlassPanel, PlayerPanelHeader } from './PlayerPrimitives';
-import { trackMeta, trackTitle } from './labels';
+import { subtitleTrackLabel, trackMeta } from './labels';
 
 interface Props {
   tracks: PlayerTrack[];
@@ -126,7 +126,7 @@ export default function SubtitlePanel({
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="truncate text-xs font-bold text-[var(--text-primary)]">
-                        {trackTitle(track, index, 'subtitle')}
+                        {subtitleTrackLabel(track, index, subtitles)}
                       </span>
                       {track.external && (
                         <span className="clip-skew-badge shrink-0 border border-[var(--accent-secondary)] bg-[var(--accent-secondary-soft)] px-1.5 py-px text-[9px] font-bold text-[var(--accent-secondary)]">

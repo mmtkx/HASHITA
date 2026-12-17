@@ -667,6 +667,14 @@ pub struct PlayerStateDto {
     pub tracks: Vec<PlayerTrackDto>,
 }
 
+/// 媒体章节 DTO（播放器进度条与左上角 OSD 使用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerChapterDto {
+    pub title: String,
+    pub time_seconds: f64,
+}
+
 /// 播放性能监控快照（播放器设置中心「性能监控」浮层使用）。
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -677,6 +685,8 @@ pub struct PlayerStatsDto {
     pub audio_codec: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// 显示宽高比；窗口比例锁定模式使用。
+    pub aspect: Option<f64>,
     pub pixel_format: Option<String>,
     pub hwdec: Option<String>,
     pub cache_speed_bytes: Option<f64>,
@@ -692,6 +702,7 @@ impl From<MpvStats> for PlayerStatsDto {
             audio_codec: stats.audio_codec,
             width: stats.width,
             height: stats.height,
+            aspect: stats.aspect,
             pixel_format: stats.pixel_format,
             hwdec: stats.hwdec,
             cache_speed_bytes: stats.cache_speed_bytes,

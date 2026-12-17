@@ -29,6 +29,65 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// 锁定 / 解除主窗口宽高比（「锁定窗口比例」填充方式使用）。
+///
+/// `ratio = Some(aspect)` 时在 `WM_SIZING` 里约束拖动缩放的比例，并把当前窗口（非全屏）
+/// 调整到视频比例；`None` 时恢复自由缩放。
+#[tauri::command]
+async fn player_set_aspect_lock(app: AppHandle, ratio: Option<f64>) -> Result<(), String> {
+    let ratio = ratio.filter(|value| value.is_finite() && (0.2..=5.0).contains(value));
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    {
+        window
+            .run_on_main_thread(move || render_host::set_aspect_lock(ratio))
+            .map_err(|err| format!("设置窗口比例锁定失败：{err}"))?;
+    }
+    if let Some(ratio) = ratio {
+        if window.is_fullscreen().unwrap_or(false) {
+            return Ok(());
+        }
+        if let Ok(size) = window.inner_size() {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let min_width = 1024.0 * scale;
+            let min_height = 680.0 * scale;
+            let mut width = f64::from(size.width.max(1));
+            let mut height = width / ratio;
+            if height < min_height {
+                height = min_height;
+                width = height * ratio;
+            }
+            if width < min_width {
+                width = min_width;
+                height = width / ratio;
+            }
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let monitor_size = monitor.size();
+                let max_width = f64::from(monitor_size.width) * 0.94;
+                let max_height = f64::from(monitor_size.height) * 0.90;
+                if width > max_width {
+                    width = max_width;
+                    height = width / ratio;
+                }
+                if height > max_height {
+                    height = max_height;
+                    width = height * ratio;
+                }
+            }
+            let next_width = width.round().max(1.0) as u32;
+            let next_height = height.round().max(1.0) as u32;
+            if (next_width, next_height) != (size.width, size.height) {
+                window
+                    .set_size(tauri::PhysicalSize::new(next_width, next_height))
+                    .map_err(|err| format!("调整窗口到视频比例失败：{err}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 首次隐藏到托盘时的系统通知。失败不影响主流程。
 fn notify_tray_hint(app: &AppHandle) {
     use tauri_plugin_notification::NotificationExt;
@@ -235,10 +294,13 @@ fn main() {
             commands::player_next,
             commands::player_previous,
             commands::player_fullscreen,
+            player_set_aspect_lock,
             commands::get_player_settings,
             commands::save_player_settings,
             commands::reset_player_settings,
             commands::player_get_stats,
+            commands::player_get_chapters,
+            commands::player_preview_frame,
             commands::list_system_fonts,
             commands::item_cover,
             commands::item_covers,

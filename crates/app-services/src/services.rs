@@ -52,7 +52,7 @@ use crate::dto::{
     ResolveReportDto, ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
     SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
-use crate::dto::{PlayerStateDto, PlayerStatsDto, PlayerTrackDto};
+use crate::dto::{PlayerChapterDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto};
 use crate::error::{ApiResult, AppError};
 use crate::playback::{EmbeddedPlayer, EmbeddedSessionInfo};
 use crate::player_settings::{
@@ -131,6 +131,8 @@ pub struct Services {
     embedded_backend: Arc<dyn PlayerBackend>,
     /// 当前/最近一次内嵌播放会话的业务标识（用于统一事件与上一集/下一集）。
     embedded_session: Mutex<Option<EmbeddedSessionInfo>>,
+    /// 进度条预览帧生成器（首次拖动时惰性创建，独立无窗口 libmpv 句柄）。
+    thumbnailer: Mutex<Option<player_adapter::MpvThumbnailer>>,
     /// 目录删除后端；生产用系统回收站，测试注入不写回收站的实现。
     remover: Arc<dyn FolderRemover>,
 }
@@ -370,6 +372,7 @@ impl Services {
             embedded,
             embedded_backend,
             embedded_session: Mutex::new(None),
+            thumbnailer: Mutex::new(None),
             remover,
         };
         // 把插件根目录里已存在且清单合法的插件登记进注册表（默认禁用）。
@@ -2160,6 +2163,65 @@ impl Services {
             .stats()
             .map(PlayerStatsDto::from)
             .map_err(AppError::Player)
+    }
+
+    /// 读取当前文件的章节列表；无章节/未播放时返回空列表。
+    pub fn player_get_chapters(&self) -> ApiResult<Vec<PlayerChapterDto>> {
+        let Some(engine) = self.embedded.engine_handle() else {
+            return Ok(Vec::new());
+        };
+        let chapters = engine.chapters().map_err(AppError::Player)?;
+        Ok(chapters
+            .into_iter()
+            .map(|chapter| PlayerChapterDto {
+                title: chapter.title,
+                time_seconds: chapter.time_seconds,
+            })
+            .collect())
+    }
+
+    /// 截取当前播放文件在 `time_seconds` 处的画面，返回 JPEG data URL（进度条拖动小窗用）。
+    pub fn player_preview_frame(&self, time_seconds: f64) -> ApiResult<String> {
+        if !time_seconds.is_finite() || time_seconds < 0.0 {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "预览帧时间必须是非负有限秒数".to_owned(),
+            )));
+        }
+        let session = self
+            .embedded_session
+            .lock()
+            .map_err(|_| AppError::Internal("内嵌播放会话状态不可用".to_owned()))?
+            .clone()
+            .ok_or(AppError::Player(PlayerError::MpvNotPlaying))?;
+        let item = self.require_item(&session.item_id)?;
+        let media = PathBuf::from(&item.folder_path).join(&session.file_name);
+        if !media.is_file() {
+            return Err(AppError::Player(PlayerError::MediaNotFound(media)));
+        }
+
+        let mut guard = self
+            .thumbnailer
+            .lock()
+            .map_err(|_| AppError::Internal("预览帧状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let engine = self
+                .embedded
+                .engine_handle()
+                .ok_or(AppError::Player(PlayerError::MpvNotPlaying))?;
+            let created =
+                player_adapter::MpvThumbnailer::new(engine.dll_path()).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        let bytes = guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("预览帧引擎不可用".to_owned()))?
+            .snapshot(&media, time_seconds)
+            .map_err(AppError::Player)?;
+        use base64::Engine as _;
+        Ok(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ))
     }
 
     fn wait_track_selection(&self, kind: TrackKind, track_id: Option<i64>) {
@@ -4027,6 +4089,10 @@ impl Services {
         if finished_any {
             // 会话结束事件由后台订阅任务入队，给它一点时间跑完再让进程退出。
             std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // 先释放预览帧句柄（独立 libmpv），再释放主引擎。
+        if let Ok(mut guard) = self.thumbnailer.lock() {
+            let _ = guard.take();
         }
         if self.embedded.is_initialized() {
             self.embedded.shutdown();

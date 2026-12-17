@@ -12,10 +12,10 @@ use crate::dto::{
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
     DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
-    PlayHistoryDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto, PluginEntryDto,
-    PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto, PushReportDto,
-    ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
-    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    PlayHistoryDto, PlayerChapterDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto,
+    PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto,
+    PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
@@ -358,6 +358,25 @@ pub async fn reset_player_settings(
 pub async fn player_get_stats(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStatsDto> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.player_get_stats()).await
+}
+
+/// 当前媒体文件的章节列表（进度条刻度与左上角 OSD 使用）。
+#[tauri::command]
+pub async fn player_get_chapters(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Vec<PlayerChapterDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_chapters()).await
+}
+
+/// 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。
+#[tauri::command]
+pub async fn player_preview_frame(
+    services: State<'_, Arc<Services>>,
+    time_seconds: f64,
+) -> ApiResult<String> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_preview_frame(time_seconds)).await
 }
 
 /// 扫描系统已安装字体列表（播放器设置中心「字幕字体」下拉选择）。

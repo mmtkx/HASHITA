@@ -3,7 +3,14 @@ import { useLayoutEffect, useRef, useState } from 'react';
 
 import type { PlayerSettings, PlayerState, PlayerTrack } from '../../api';
 import { formatShortcutKey, loadShortcuts } from '../../playerShortcuts';
-import { SPEED_OPTIONS, formatSpeed, trackMeta, trackTitle } from './labels';
+import {
+  SPEED_OPTIONS,
+  formatSpeed,
+  subtitleTrackLabel,
+  subtitleTrackMeta,
+  trackMeta,
+  trackTitle,
+} from './labels';
 import type { TabKey } from './PlayerSettingsCenter';
 
 type MenuEntry =
@@ -149,7 +156,7 @@ function MenuPanel({
                     open ? 'bg-[var(--bg-hover)]' : ''
                   }`}
                 >
-                  <span className="truncate">{entry.label}</span>
+                  <span className="max-w-[220px] truncate">{entry.label}</span>
                   <span className="flex shrink-0 items-center gap-1.5 text-[var(--text-muted)]">
                     {entry.hint && (
                       <span className="font-mono-tech text-[10px] font-normal">{entry.hint}</span>
@@ -186,7 +193,7 @@ function MenuPanel({
                 <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                   {entry.checked && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
                 </span>
-                <span className="truncate">{entry.label}</span>
+                <span className="max-w-[260px] truncate">{entry.label}</span>
               </span>
               {entry.hint && (
                 <span className="font-mono-tech shrink-0 text-[10px] font-normal text-[var(--text-muted)]">
@@ -369,12 +376,29 @@ function buildSettingsEntries(props: PlayerContextMenuProps): MenuEntry[] {
           onSelect: () => patch({ deband: !settings.deband, qualityPreset: 'custom' }),
         },
         {
-          type: 'item',
-          label: '满窗口填充',
-          hint: '铺满不裁剪',
-          checked: settings.fillWindow,
-          keepOpen: true,
-          onSelect: () => patch({ fillWindow: !settings.fillWindow }),
+          type: 'submenu',
+          label: '画面填充',
+          hint:
+            (
+              {
+                contain: '保持比例（留黑边）',
+                cover: '铺满裁剪',
+                'lock-aspect': '锁定窗口比例',
+              } as const
+            )[settings.fillMode] ?? settings.fillMode,
+          children: (
+            [
+              ['contain', '保持比例（留黑边）'],
+              ['cover', '铺满窗口（保持比例裁剪）'],
+              ['lock-aspect', '锁定窗口比例（铺满不裁剪）'],
+            ] as const
+          ).map(([value, label]) => ({
+            type: 'item' as const,
+            label,
+            checked: settings.fillMode === value,
+            keepOpen: true,
+            onSelect: () => patch({ fillMode: value }),
+          })),
         },
         {
           type: 'submenu',
@@ -781,8 +805,8 @@ export default function PlayerContextMenu(props: PlayerContextMenuProps) {
         },
         ...subtitleTracks.map((track, index) => ({
           type: 'item' as const,
-          label: trackTitle(track, index, 'subtitle'),
-          hint: trackMeta(track, 'subtitle'),
+          label: subtitleTrackLabel(track, index, subtitleTracks),
+          hint: subtitleTrackMeta(track),
           checked: state?.subtitleTrackId === track.id,
           keepOpen: true,
           onSelect: () => onSelectTrack('subtitle', track.id),

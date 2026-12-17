@@ -2,8 +2,6 @@ import {
   AudioLines,
   Captions,
   ListVideo,
-  Maximize,
-  Minimize,
   Pause,
   Play,
   RotateCcw,
@@ -12,7 +10,7 @@ import {
   SkipForward,
 } from 'lucide-react';
 
-import { formatDuration, type PlayerState } from '../../api';
+import { formatDuration, type PlayerChapter, type PlayerState } from '../../api';
 import ProgressBar from './ProgressBar';
 import VolumeControl from './VolumeControl';
 import { PlayerIconButton } from './PlayerPrimitives';
@@ -24,6 +22,7 @@ interface Props {
   state: PlayerState | null;
   position: number;
   duration: number;
+  chapters: PlayerChapter[];
   switching: boolean;
   hasPrevious: boolean;
   hasNext: boolean;
@@ -38,7 +37,6 @@ interface Props {
   onToggleMute: () => void;
   onToggleMenu: (menu: PlayerMenu) => void;
   onTogglePlaylist: () => void;
-  onToggleFullscreen: () => void;
   onChromeEnter: () => void;
   onChromeLeave: () => void;
   chromeVisible: boolean;
@@ -48,6 +46,7 @@ export default function PlayerControls({
   state,
   position,
   duration,
+  chapters,
   switching,
   hasPrevious,
   hasNext,
@@ -62,7 +61,6 @@ export default function PlayerControls({
   onToggleMute,
   onToggleMenu,
   onTogglePlaylist,
-  onToggleFullscreen,
   onChromeEnter,
   onChromeLeave,
   chromeVisible,
@@ -73,7 +71,6 @@ export default function PlayerControls({
   const stepDisabled = switching || !state || state.status === 'idle';
   const canSeek = state?.status === 'playing' || state?.status === 'paused';
   const subtitleActive = state?.subtitleTrackId !== null && state?.subtitleTrackId !== undefined;
-  const fullscreen = state?.fullscreen ?? false;
 
   let playIcon;
   let playLabel: string;
@@ -90,7 +87,7 @@ export default function PlayerControls({
 
   return (
     <div
-      className={`absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-[color-mix(in_oklch,var(--bg-void)_94%,transparent)] via-[color-mix(in_oklch,var(--bg-void)_58%,transparent)] to-transparent px-[clamp(16px,3.2vw,56px)] pt-20 pb-[clamp(16px,2.4vh,34px)] transition-opacity duration-300 ${
+      className={`absolute inset-x-0 bottom-0 z-40 px-[clamp(16px,3.2vw,56px)] pt-20 pb-[clamp(16px,2.4vh,34px)] transition-opacity duration-300 ${
         chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
       }`}
       onPointerEnter={onChromeEnter}
@@ -109,6 +106,7 @@ export default function PlayerControls({
           <ProgressBar
             position={position}
             duration={duration}
+            chapters={chapters}
             disabled={!canSeek}
             onSeek={onSeek}
             onPreview={onPreview}
@@ -216,17 +214,6 @@ export default function PlayerControls({
                 onClick={onTogglePlaylist}
               >
                 <ListVideo className="h-[19px] w-[19px]" />
-              </PlayerIconButton>
-
-              <PlayerIconButton
-                label={fullscreen ? '退出全屏' : '全屏'}
-                onClick={onToggleFullscreen}
-              >
-                {fullscreen ? (
-                  <Minimize className="h-[19px] w-[19px]" />
-                ) : (
-                  <Maximize className="h-[19px] w-[19px]" />
-                )}
               </PlayerIconButton>
             </div>
           </div>

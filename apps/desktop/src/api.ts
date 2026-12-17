@@ -442,6 +442,11 @@ export function playerFullscreen(enabled: boolean): Promise<PlayerState> {
   return call<PlayerState>('player_fullscreen', { enabled });
 }
 
+/** 锁定 / 解除主窗口宽高比（fillMode=lock-aspect 时由播放页调用）。 */
+export function playerSetAspectLock(ratio: number | null): Promise<void> {
+  return call<void>('player_set_aspect_lock', { ratio });
+}
+
 export type PlayerQualityPreset = 'standard' | 'high' | 'performance' | 'custom';
 export type PlayerScaleAlgorithm =
   | 'bilinear'
@@ -455,11 +460,13 @@ export type PlayerScaleAlgorithm =
 export type PlayerSubtitlePosition = 'bottom' | 'center' | 'top';
 export type PlayerHwdecMode = 'auto-safe' | 'd3d11va' | 'no';
 
+export type PlayerFillMode = 'contain' | 'cover' | 'lock-aspect';
+
 export interface PlayerSettings {
   qualityPreset: PlayerQualityPreset;
   scale: PlayerScaleAlgorithm;
   deband: boolean;
-  fillWindow: boolean;
+  fillMode: PlayerFillMode;
   colorManagement: 'auto' | 'limited' | 'full';
   hdr: 'auto' | 'off';
   toneMapping: 'auto' | 'bt.2390' | 'hable' | 'mobius' | 'reinhard' | 'clip';
@@ -488,6 +495,11 @@ export interface PlayerSettingsUpdate {
   hints: string[];
 }
 
+export interface PlayerChapter {
+  title: string;
+  timeSeconds: number;
+}
+
 export interface PlayerStats {
   fps: number | null;
   containerFps: number | null;
@@ -495,6 +507,7 @@ export interface PlayerStats {
   audioCodec: string | null;
   width: number | null;
   height: number | null;
+  aspect: number | null;
   pixelFormat: string | null;
   hwdec: string | null;
   cacheSpeedBytes: number | null;
@@ -515,6 +528,16 @@ export function resetPlayerSettings(): Promise<PlayerSettingsUpdate> {
 
 export function playerGetStats(): Promise<PlayerStats> {
   return call<PlayerStats>('player_get_stats');
+}
+
+/** 当前媒体文件的章节列表（无章节返回空数组）。 */
+export function playerGetChapters(): Promise<PlayerChapter[]> {
+  return call<PlayerChapter[]>('player_get_chapters');
+}
+
+/** 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。 */
+export function playerPreviewFrame(timeSeconds: number): Promise<string> {
+  return call<string>('player_preview_frame', { timeSeconds });
 }
 
 export function listSystemFonts(): Promise<string[]> {

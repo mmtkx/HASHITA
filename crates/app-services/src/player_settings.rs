@@ -28,9 +28,15 @@ pub struct PlayerSettings {
     pub scale: String,
     /// 去色带（mpv `deband`）。
     pub deband: bool,
-    /// 铺满窗口：拉伸画面填满窗口并保留完整画面（不裁剪、不留黑边，比例不同时轻微变形）；
-    /// 开启为 mpv `keepaspect=no`，关闭为保持比例加黑边；`panscan` 始终为 0（不裁剪）。
-    pub fill_window: bool,
+    /// 画面填充方式：
+    /// - `contain`：保持视频原始比例完整显示，窗口比例不同时留黑边；
+    /// - `cover`：保持视频原始比例放大铺满窗口，裁剪超出窗口的边缘（不变形、无黑边）；
+    /// - `lock-aspect`：同 contain 的 mpv 映射（不裁剪），同时拖动缩放窗口时把窗口宽高比锁定为视频比例，
+    ///   窗口模式下也保持铺满且不裁剪（全屏时比例不同的屏幕仍需留黑边）。
+    pub fill_mode: String,
+    /// 旧版布尔字段 `fillWindow` 的兼容读取：仅用于反序列化旧存档，写回时不再输出。
+    #[serde(default, rename = "fillWindow", skip_serializing)]
+    pub legacy_fill_window: Option<bool>,
     /// 色彩管理 / 输出范围：`auto` / `limited` / `full`（mpv `video-output-levels`）。
     pub color_management: String,
     /// HDR 直通提示：`auto` / `off`（mpv `target-colorspace-hint`）。
@@ -84,7 +90,8 @@ impl Default for PlayerSettings {
             quality_preset: "standard".to_owned(),
             scale: "lanczos".to_owned(),
             deband: false,
-            fill_window: true,
+            fill_mode: "cover".to_owned(),
+            legacy_fill_window: None,
             color_management: "auto".to_owned(),
             hdr: "auto".to_owned(),
             tone_mapping: "auto".to_owned(),
@@ -233,6 +240,20 @@ pub fn normalize_player_settings(input: PlayerSettings) -> ApiResult<PlayerSetti
         &input.tone_mapping,
         &["auto", "bt.2390", "hable", "mobius", "reinhard", "clip"],
     )?;
+    let mut fill_mode = input.fill_mode.trim().to_ascii_lowercase();
+    if fill_mode.is_empty() {
+        fill_mode = "cover".to_owned();
+    }
+    // 兼容旧存档：只有旧字段 fillWindow=true 保持默认 cover，fillWindow=false 迁成 contain。
+    if input.legacy_fill_window == Some(false) && fill_mode == "cover" {
+        fill_mode = "contain".to_owned();
+    }
+    let fill_mode = one_of(
+        "画面填充方式",
+        &fill_mode,
+        &["contain", "cover", "lock-aspect"],
+    )?;
+
     let hwdec = one_of("硬件解码", &input.hwdec, &["auto-safe", "d3d11va", "no"])?;
 
     let subtitle_font = input.subtitle_font.trim().to_owned();
@@ -280,7 +301,8 @@ pub fn normalize_player_settings(input: PlayerSettings) -> ApiResult<PlayerSetti
         quality_preset,
         scale,
         deband: input.deband,
-        fill_window: input.fill_window,
+        fill_mode,
+        legacy_fill_window: None,
         color_management,
         hdr,
         tone_mapping,
@@ -490,11 +512,16 @@ pub fn base_mpv_options(settings: &PlayerSettings) -> Vec<(String, String)> {
     vec![
         ("scale".to_owned(), settings.scale.clone()),
         ("deband".to_owned(), yes_no(settings.deband)),
+        ("keepaspect".to_owned(), "yes".to_owned()),
         (
-            "keepaspect".to_owned(),
-            if settings.fill_window { "no" } else { "yes" }.to_owned(),
+            "panscan".to_owned(),
+            if settings.fill_mode == "cover" {
+                "1.0"
+            } else {
+                "0.0"
+            }
+            .to_owned(),
         ),
-        ("panscan".to_owned(), "0.0".to_owned()),
         (
             "video-output-levels".to_owned(),
             settings.color_management.clone(),
@@ -516,6 +543,17 @@ pub fn base_mpv_options(settings: &PlayerSettings) -> Vec<(String, String)> {
         ("sub-color".to_owned(), settings.subtitle_color.clone()),
         ("sub-pos".to_owned(), pos.to_owned()),
         ("sub-align-y".to_owned(), align_y.to_owned()),
+        // ASS 多行字幕（如中/日双语分行事件）：mpv 的居中/顶部定位会让每个事件各自锚定到同一点而重叠，
+        // 此时用 strip 让 libass 按普通字幕堆叠；底部位置保留原 ASS 样式与特效。
+        (
+            "sub-ass-override".to_owned(),
+            if settings.subtitle_position == "bottom" {
+                "scale"
+            } else {
+                "strip"
+            }
+            .to_owned(),
+        ),
         ("alang".to_owned(), alang),
         ("volume".to_owned(), settings.default_volume.to_string()),
         (
@@ -593,10 +631,63 @@ mod tests {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         assert_eq!(map.get("scale"), Some(&"lanczos"));
-        assert_eq!(map.get("keepaspect"), Some(&"no"));
-        assert_eq!(map.get("panscan"), Some(&"0.0"));
+        assert_eq!(map.get("keepaspect"), Some(&"yes"));
+        assert_eq!(map.get("panscan"), Some(&"1.0"));
+
+        let mut contain = defaults.clone();
+        contain.fill_mode = "contain".to_owned();
+        let contain_options = base_mpv_options(&contain);
+        let contain_map: HashMap<&str, &str> = contain_options
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(contain_map.get("keepaspect"), Some(&"yes"));
+        assert_eq!(contain_map.get("panscan"), Some(&"0.0"));
+
+        for position in ["center", "top"] {
+            let mut positioned = defaults.clone();
+            positioned.subtitle_position = position.to_owned();
+            let options = base_mpv_options(&positioned);
+            let map: HashMap<&str, &str> = options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(
+                map.get("sub-ass-override"),
+                Some(&"strip"),
+                "{position} 位置应剥离 ASS 定位避免多行重叠"
+            );
+        }
+
+        let mut locked = defaults.clone();
+        locked.fill_mode = "lock-aspect".to_owned();
+        let locked_options = base_mpv_options(&locked);
+        let locked_map: HashMap<&str, &str> = locked_options
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(locked_map.get("keepaspect"), Some(&"yes"));
+        assert_eq!(locked_map.get("panscan"), Some(&"0.0"));
+        // 旧存档 fillWindow=false 自动迁成 contain；新字段优先。
+        let legacy: PlayerSettings = serde_json::from_str(r#"{"fillWindow":false}"#).unwrap();
+        assert_eq!(
+            normalize_player_settings(legacy).unwrap().fill_mode,
+            "contain"
+        );
+        let legacy_on: PlayerSettings = serde_json::from_str(r#"{"fillWindow":true}"#).unwrap();
+        assert_eq!(
+            normalize_player_settings(legacy_on).unwrap().fill_mode,
+            "cover"
+        );
+        let explicit: PlayerSettings =
+            serde_json::from_str(r#"{"fillMode":"lock-aspect","fillWindow":false}"#).unwrap();
+        assert_eq!(
+            normalize_player_settings(explicit).unwrap().fill_mode,
+            "lock-aspect"
+        );
         assert_eq!(map.get("sub-pos"), Some(&"95"));
         assert_eq!(map.get("sub-align-y"), Some(&"bottom"));
+        assert_eq!(map.get("sub-ass-override"), Some(&"scale"));
         assert_eq!(map.get("volume"), Some(&"100"));
         assert_eq!(map.get("demuxer-max-bytes"), Some(&"256MiB"));
         assert!(map.contains_key("alang"));

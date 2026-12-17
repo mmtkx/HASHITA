@@ -15,7 +15,8 @@ export type ShortcutAction =
   | 'mute'
   | 'fullscreen'
   | 'speedDown'
-  | 'speedUp';
+  | 'speedUp'
+  | 'toggleChrome';
 
 export type ShortcutMap = Record<ShortcutAction, string>;
 
@@ -70,6 +71,12 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
     label: '倍速 +0.1×',
     hint: '小数级微调当前集倍速（0.25×–4.0×）；切换集数或条目后重置为默认倍速。',
     defaultKey: 'BracketRight',
+  },
+  {
+    action: 'toggleChrome',
+    label: '显示 / 隐藏播放器界面',
+    hint: '立即呼起或隐藏播放器浮层控件；播放时仍会在鼠标静止 3 秒后自动隐藏，移动鼠标浮现。',
+    defaultKey: 'KeyH',
   },
 ];
 

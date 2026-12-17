@@ -566,16 +566,23 @@ export default function PlayerSettingsCenter({
                     />
                   </FieldRow>
                   <FieldRow
-                    label="满窗口填充"
-                    hint="像 PotPlayer 一样拉伸画面铺满窗口：保留完整画面不裁剪、不留黑边；宽高比不同时画面会有拉伸变形。"
+                    label="画面填充"
+                    hint="保持比例：完整显示视频，比例不同时留黑边；铺满裁剪：保持比例放大铺满，裁掉超出窗口的边缘（不变形、无黑边）；锁定窗口比例：铺满且不裁剪，拖动缩放窗口时窗口宽高比固定为视频比例（全屏在比例不同的屏幕上会留黑边）。"
                   >
-                    <TechSwitch
-                      checked={settings.fillWindow}
-                      onCheckedChange={(checked) =>
-                        updateSettings((prev) => ({ ...prev, fillWindow: checked }))
+                    <select
+                      className={CONTROL_CLASS}
+                      value={settings.fillMode}
+                      onChange={(event) =>
+                        updateSettings((prev) => ({
+                          ...prev,
+                          fillMode: event.target.value as PlayerSettings['fillMode'],
+                        }))
                       }
-                      label="满窗口填充"
-                    />
+                    >
+                      <option value="contain">保持比例（留黑边）</option>
+                      <option value="cover">铺满窗口（保持比例裁剪）</option>
+                      <option value="lock-aspect">锁定窗口比例（铺满不裁剪）</option>
+                    </select>
                   </FieldRow>
                   <FieldRow
                     label="色彩管理"

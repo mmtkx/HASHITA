@@ -22,9 +22,11 @@ use std::sync::Arc;
 
 use player_adapter::{CompositionHost, MpvEngine, MpvRenderer, RenderWake};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostMessageW, WM_APP, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE,
+    GetClientRect, GetWindowRect, PostMessageW, WM_APP, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_SIZE, WM_SIZING,
 };
 
 /// 自定义唤醒消息（避免与 wry 的 WM_USER+0x64..0x68 / 其它窗口逻辑冲突）。
@@ -33,6 +35,18 @@ const WM_APP_RENDER: u32 = WM_APP + 0x4c;
 const RENDER_SUBCLASS_ID: usize = 0x0E4A;
 /// `SIZE_MINIMIZED`（最小化时客户区为 0，不要拿它去 ResizeBuffers）。
 const SIZE_MINIMIZED_VALUE: usize = 1;
+/// 窗口最小尺寸（与 tauri.conf.json 的 minWidth / minHeight 保持一致，锁定比例时按 DPI 换算）。
+const MIN_WINDOW_WIDTH: f64 = 1024.0;
+const MIN_WINDOW_HEIGHT: f64 = 680.0;
+/// `WM_SIZING` 的拖动边标识（winuser.h）。
+const WMSZ_LEFT: usize = 1;
+const WMSZ_RIGHT: usize = 2;
+const WMSZ_TOP: usize = 3;
+const WMSZ_TOPLEFT: usize = 4;
+const WMSZ_TOPRIGHT: usize = 5;
+const WMSZ_BOTTOM: usize = 6;
+const WMSZ_BOTTOMLEFT: usize = 7;
+const WMSZ_BOTTOMRIGHT: usize = 8;
 
 /// mpv 更新回调可能连续触发多次，合并为一条 `WM_APP_RENDER`。
 static RENDER_SCHEDULED: AtomicBool = AtomicBool::new(false);
@@ -44,6 +58,20 @@ thread_local! {
     static INTERACTIVE_RESIZE: Cell<bool> = const { Cell::new(false) };
     /// 拖动缩放期间最近一次客户区尺寸；拖动结束时按它一次性重建交换链。
     static PENDING_RESIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    /// 窗口宽高比锁定（`fillMode = lock-aspect` 且播放器页打开时生效）；None 表示自由缩放。
+    static ASPECT_LOCK: Cell<Option<f64>> = const { Cell::new(None) };
+    /// 拖四角时上次采用的驱动轴（Some(true) = 以宽度为准，Some(false) = 以高度为准）。
+    /// 用于滞回判定：鼠标斜向拖动时两轴相对变化几乎相等，逐帧比较会来回切换导致窗口角点抽动。
+    static CORNER_DRIVER_WIDTH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// 设置/清除窗口宽高比锁定；由 Tauri 命令在 UI 线程调用。
+pub fn set_aspect_lock(aspect: Option<f64>) {
+    let aspect = aspect.filter(|value| value.is_finite() && (0.2..=5.0).contains(value));
+    ASPECT_LOCK.with(|cell| cell.set(aspect));
+    if aspect.is_none() {
+        CORNER_DRIVER_WIDTH.with(|cell| cell.set(None));
+    }
 }
 
 struct RenderHost {
@@ -165,6 +193,101 @@ fn wake_for(hwnd: isize) -> RenderWake {
     })
 }
 
+/// 在 `WM_SIZING` 中按锁定比例修正拖动中的窗口矩形（窗口无边框，外框即客户区）。
+///
+/// - 拖左右边以宽度为准算高度，拖上下边以高度为准算宽度；拖四角取相对变化更大的轴；
+/// - 垂直/水平方向固定靠左/靠上或拖角的对角锚点（不移动窗口中心，否则窗口位置随拖动漂移会反馈出抖动）；
+/// - 同时保证不小于配置的最小窗口尺寸（按 DPI 换算成物理像素）。
+fn lock_rect_aspect(hwnd: HWND, rect: &mut RECT, edge: usize, aspect: f64) {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return;
+    }
+    let width = f64::from(rect.right - rect.left);
+    let height = f64::from(rect.bottom - rect.top);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let driver_width = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => true,
+        WMSZ_TOP | WMSZ_BOTTOM => false,
+        _ => {
+            // 四角拖动：优先沿用上次的驱动轴，只有另一轴的相对变化明显更大（超过 1.25 倍）才切换，
+            // 避免对角线附近逐帧来回切换导致角点跳动。
+            let mut delta_width = 1.0;
+            let mut delta_height = 1.0;
+            let mut old = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut old) }.is_ok() {
+                let old_width = f64::from((old.right - old.left).max(1));
+                let old_height = f64::from((old.bottom - old.top).max(1));
+                delta_width = (width - old_width).abs() / old_width;
+                delta_height = (height - old_height).abs() / old_height;
+            }
+            const SWITCH_MARGIN: f64 = 1.25;
+            match CORNER_DRIVER_WIDTH.with(Cell::get) {
+                Some(true) => delta_height > delta_width * SWITCH_MARGIN,
+                Some(false) => delta_width > delta_height * SWITCH_MARGIN,
+                None => delta_width >= delta_height,
+            }
+        }
+    };
+    if !matches!(edge, WMSZ_LEFT | WMSZ_RIGHT | WMSZ_TOP | WMSZ_BOTTOM) {
+        CORNER_DRIVER_WIDTH.with(|cell| cell.set(Some(driver_width)));
+    }
+    let (mut new_width, mut new_height) = if driver_width {
+        (width, width / aspect)
+    } else {
+        (height * aspect, height)
+    };
+    let dpi = f64::from(unsafe { GetDpiForWindow(hwnd) }.max(96)) / 96.0;
+    let min_width = MIN_WINDOW_WIDTH * dpi;
+    let min_height = MIN_WINDOW_HEIGHT * dpi;
+    if new_width < min_width {
+        new_width = min_width;
+        new_height = new_width / aspect;
+    }
+    if new_height < min_height {
+        new_height = min_height;
+        new_width = new_height * aspect;
+    }
+    let width = new_width.round().max(1.0) as i32;
+    let height = new_height.round().max(1.0) as i32;
+    match edge {
+        WMSZ_LEFT => {
+            rect.left = rect.right - width;
+            rect.bottom = rect.top + height;
+        }
+        WMSZ_RIGHT => {
+            rect.right = rect.left + width;
+            rect.bottom = rect.top + height;
+        }
+        WMSZ_TOP => {
+            rect.right = rect.left + width;
+            rect.top = rect.bottom - height;
+        }
+        WMSZ_BOTTOM => {
+            rect.right = rect.left + width;
+            rect.bottom = rect.top + height;
+        }
+        WMSZ_TOPLEFT => {
+            rect.left = rect.right - width;
+            rect.top = rect.bottom - height;
+        }
+        WMSZ_TOPRIGHT => {
+            rect.right = rect.left + width;
+            rect.top = rect.bottom - height;
+        }
+        WMSZ_BOTTOMLEFT => {
+            rect.left = rect.right - width;
+            rect.bottom = rect.top + height;
+        }
+        WMSZ_BOTTOMRIGHT => {
+            rect.right = rect.left + width;
+            rect.bottom = rect.top + height;
+        }
+        _ => {}
+    }
+}
+
 /// 在 UI 线程把 libmpv 渲染器挂到主窗口（幂等）。必须在 window 已创建、composition tree 已注册后调用。
 pub fn attach(engine: &Arc<MpvEngine>, hwnd: isize) -> Result<(), String> {
     if RENDER_HOST.with(|cell| cell.borrow().is_some()) {
@@ -230,6 +353,8 @@ pub fn detach() {
     RENDER_SCHEDULED.store(false, Ordering::Release);
     INTERACTIVE_RESIZE.with(|flag| flag.set(false));
     PENDING_RESIZE.with(|pending| pending.set(None));
+    ASPECT_LOCK.with(|aspect| aspect.set(None));
+    CORNER_DRIVER_WIDTH.with(|cell| cell.set(None));
 }
 
 unsafe extern "system" fn render_subclass_proc(
@@ -275,9 +400,20 @@ unsafe extern "system" fn render_subclass_proc(
         WM_ENTERSIZEMOVE => {
             INTERACTIVE_RESIZE.with(|flag| flag.set(true));
             PENDING_RESIZE.with(|pending| pending.set(None));
+            CORNER_DRIVER_WIDTH.with(|cell| cell.set(None));
         }
         WM_EXITSIZEMOVE => {
+            CORNER_DRIVER_WIDTH.with(|cell| cell.set(None));
             finalize_interactive_resize(hwnd.0 as isize);
+        }
+        WM_SIZING => {
+            if lparam.0 != 0 {
+                if let Some(aspect) = ASPECT_LOCK.with(Cell::get) {
+                    let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+                    lock_rect_aspect(hwnd, rect, wparam.0, aspect);
+                    return LRESULT(1);
+                }
+            }
         }
         WM_SIZE | WM_DPICHANGED => {
             if msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED_VALUE {

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   playerAddSubtitle,
   playerFullscreen,
+  playerGetChapters,
   playerGetState,
   playerGetTracks,
   playerNext,
@@ -16,6 +17,7 @@ import {
   playerSetVolume,
   playerStop,
   subscribeAppEvents,
+  type PlayerChapter,
   type PlayerState,
   type PlayerTrack,
 } from '../../api';
@@ -93,6 +95,7 @@ function parseTracks(value: unknown): PlayerTrack[] {
 export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
   const [state, setState] = useState<PlayerState | null>(null);
   const [tracks, setTracks] = useState<PlayerTrack[]>([]);
+  const [chapters, setChapters] = useState<PlayerChapter[]>([]);
   const [ready, setReady] = useState(false);
   const [renderReady, setRenderReady] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -147,6 +150,7 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     stateRef.current = null;
     setState(null);
     setTracks([]);
+    setChapters([]);
     setReady(false);
     setRenderReady(false);
     setSwitching(false);
@@ -475,9 +479,31 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
   const duration = state?.durationSeconds ?? 0;
   const fatalError = state?.status === 'error' ? (playerError ?? state.error ?? '播放失败') : null;
 
+  // 文件加载完成（playing/paused）后拉取章节；切换集数或换文件会重新拉取。
+  const chapterFileName = state?.fileName ?? null;
+  const chapterStatus = state?.status ?? 'idle';
+  useEffect(() => {
+    if (!chapterFileName || (chapterStatus !== 'playing' && chapterStatus !== 'paused')) {
+      setChapters([]);
+      return;
+    }
+    let cancelled = false;
+    playerGetChapters()
+      .then((list) => {
+        if (!cancelled) setChapters(list);
+      })
+      .catch(() => {
+        if (!cancelled) setChapters([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [chapterFileName, chapterStatus]);
+
   return {
     state,
     tracks,
+    chapters,
     ready,
     renderReady,
     switching,

@@ -78,6 +78,7 @@ name = "app-services"
 version = "0.0.8"
 dependencies = [
  "bangumi-sync",
+ "base64 0.23.1",
  "chrono",
  "launcher",
  "library-core",

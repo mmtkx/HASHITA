@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ChevronLeft } from 'lucide-react';
+import { ChevronLeft, Maximize, Minimize, Minus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 
@@ -8,6 +8,7 @@ import {
   getPlayerSettings,
   listSystemFonts,
   playerGetStats,
+  playerSetAspectLock,
   savePlayerSettings,
   type ItemDetail,
   type PlayerSettings,
@@ -24,7 +25,15 @@ import PlaylistPanel from './PlaylistPanel';
 import SpeedSelector from './SpeedSelector';
 import SubtitlePanel from './SubtitlePanel';
 import VideoSurface from './VideoSurface';
-import { buildPlaylist, fileNameFromPath, formatSpeed, type PlaylistEntry } from './labels';
+import {
+  buildPlaylist,
+  chapterIndexAt,
+  fileNameFromPath,
+  formatOsdChapterTime,
+  formatOsdClock,
+  formatSpeed,
+  type PlaylistEntry,
+} from './labels';
 import { usePlayerState, type PlaybackFinishedInfo } from './usePlayerState';
 
 type ActivePanel = PlayerMenu | 'playlist' | null;
@@ -52,18 +61,23 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const [showPerfMonitor, setShowPerfMonitor] = useState(false);
   const [perfStats, setPerfStats] = useState<PlayerStats | null>(null);
   const [playerSettings, setPlayerSettings] = useState<PlayerSettings | null>(null);
+  const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<TabKey>('video');
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [osd, setOsd] = useState<string[] | null>(null);
 
   const noticeTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
   const closingRef = useRef(false);
   const stageDragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const stagePointerDownRef = useRef(false);
   const suppressStageClickRef = useRef(false);
   const finishedRef = useRef<(info: PlaybackFinishedInfo) => void>(() => undefined);
   const playlistRef = useRef<PlaylistEntry[]>([]);
   const autoNextRef = useRef(autoNext);
+  const pausedRef = useRef(false);
 
   const lastFinishedRef = useRef<{ itemId: string; episode: number; at: number } | null>(null);
   const playerSettingsRef = useRef<PlayerSettings | null>(null);
@@ -77,6 +91,17 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       noticeTimerRef.current = null;
       setNotice(null);
     }, NOTICE_MS);
+  }, []);
+
+  // 左上角 PotPlayer 风格透明底 OSD：快捷键反馈 / 暂停信息 / 窗口尺寸。
+  const showOsd = useCallback((lines: string[], duration = 2600) => {
+    if (lines.length === 0) return;
+    setOsd(lines);
+    if (osdTimerRef.current !== null) window.clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = window.setTimeout(() => {
+      osdTimerRef.current = null;
+      setOsd(null);
+    }, duration);
   }, []);
 
   // 右键菜单 / 设置中心共用的设置保存：乐观更新 + 串行落库，失败时回读后端配置。
@@ -153,6 +178,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     return () => {
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
+      if (osdTimerRef.current !== null) window.clearTimeout(osdTimerRef.current);
     };
   }, []);
 
@@ -195,6 +221,65 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     status === 'opening' ||
     (status === 'idle' && stageError === null);
   const ended = status === 'ended' && stageError === null;
+
+  // 暂停瞬间在左上角 OSD 展示文件序号、进度百分比与当前章节（类似 PotPlayer）。
+  useEffect(() => {
+    const pausedNow = status === 'paused' && !loading;
+    const wasPaused = pausedRef.current;
+    pausedRef.current = pausedNow;
+    if (!pausedNow || wasPaused) return;
+    const lines: string[] = [];
+    if (currentFileName) {
+      const total = playlist.length > 0 ? playlist.length : 1;
+      const index = currentIndex >= 0 ? currentIndex : 0;
+      lines.push(`[${index + 1}/${total}] ${fileNameFromPath(currentFileName)}`);
+    }
+    const dur = player.duration;
+    const pos = player.position;
+    if (dur > 0) {
+      const pct = Math.floor(Math.min(1, Math.max(0, pos / dur)) * 100);
+      lines.push(`${formatOsdClock(pos)}/${formatOsdClock(dur)}(${pct}%)`);
+    } else if (pos > 0) {
+      lines.push(formatOsdClock(pos));
+    }
+    const chapters = player.chapters;
+    if (chapters.length > 0) {
+      const chapterIndex = chapterIndexAt(chapters, pos);
+      if (chapterIndex >= 0) {
+        const chapter = chapters[chapterIndex];
+        lines.push(`${chapter.title} [${formatOsdChapterTime(chapter.timeSeconds)}]`);
+      }
+    }
+    if (lines.length > 0) showOsd(lines, 3600);
+  }, [
+    status,
+    loading,
+    currentFileName,
+    currentIndex,
+    playlist.length,
+    player.duration,
+    player.position,
+    player.chapters,
+    showOsd,
+  ]);
+
+  // 窗口缩放时实时显示当前窗口尺寸（拖动结束 1.4 秒后淡出）。
+  useEffect(() => {
+    const handleResize = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const physicalW = Math.round(window.innerWidth * dpr);
+      const physicalH = Math.round(window.innerHeight * dpr);
+      const lines = [`窗口尺寸 ${physicalW} × ${physicalH}`];
+      if (Math.abs(dpr - 1) > 0.01) {
+        lines.push(
+          `逻辑尺寸 ${window.innerWidth} × ${window.innerHeight}（缩放 ${Math.round(dpr * 100)}%）`,
+        );
+      }
+      showOsd(lines, 1400);
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [showOsd]);
 
   // 播放中由统一播放结束事件驱动自动连播；下一集由 HASHITA 条目解析结果决定（后端 player_next）。
   finishedRef.current = (info) => {
@@ -247,6 +332,15 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     };
   }, [playingNow, activePanel, contextMenu, hoveringChrome]);
 
+  function armChromeHideTimer() {
+    if (!playingNow || activePanel !== null || contextMenu !== null || hoveringChrome) return;
+    if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
+      setChromeVisible(false);
+    }, CHROME_HIDE_MS);
+  }
+
   function handlePointerMove() {
     if (!playingNow) {
       setChromeVisible(true);
@@ -257,20 +351,20 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       hideTimerRef.current = null;
     }
     if (!chromeVisible) setChromeVisible(true);
-    if (activePanel === null && contextMenu === null && !hoveringChrome) {
-      hideTimerRef.current = window.setTimeout(() => {
-        hideTimerRef.current = null;
-        setChromeVisible(false);
-      }, CHROME_HIDE_MS);
-    }
+    armChromeHideTimer();
   }
 
-  // 在视频画面空白处按住并拖动超过阈值 -> 拖动整个窗口（不吞掉普通点击播放 / 双击全屏）。
+  // 在视频画面空白处或（全屏时的）顶栏空白处按住拖动超过阈值 -> 拖动整个窗口；
+  // 全屏时先退出全屏恢复进入前的窗口尺寸并同步状态，再尝试继续拖动。
   function handleRootPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     suppressStageClickRef.current = false;
+    stagePointerDownRef.current = false;
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (!target || !target.closest('[data-player-stage]')) return;
+    if (!target) return;
+    const inStage = Boolean(target.closest('[data-player-stage]'));
+    const inHeaderDrag = Boolean(state?.fullscreen && target.closest('[data-player-header]'));
+    if (!inStage && !inHeaderDrag) return;
     if (
       target.closest(
         'button, a, input, select, textarea, label, [role="dialog"], [data-player-controls]',
@@ -278,6 +372,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     ) {
       return;
     }
+    stagePointerDownRef.current = true;
     stageDragRef.current = {
       pointerId: event.pointerId,
       x: event.clientX,
@@ -294,6 +389,18 @@ export default function PlayerPage({ itemId, onClose }: Props) {
     if (dx * dx + dy * dy < 36) return;
     stageDragRef.current = null;
     suppressStageClickRef.current = true;
+    if (player.state?.fullscreen) {
+      showOsd(['退出全屏'], 1600);
+      void player.setFullscreen(false).then(() => {
+        if (!suppressStageClickRef.current || !stagePointerDownRef.current) return;
+        void getCurrentWindow()
+          .startDragging()
+          .catch(() => {
+            suppressStageClickRef.current = false;
+          });
+      });
+      return;
+    }
     void getCurrentWindow()
       .startDragging()
       .catch(() => {
@@ -302,6 +409,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   }
 
   function handleRootPointerEnd() {
+    stagePointerDownRef.current = false;
     stageDragRef.current = null;
   }
 
@@ -366,7 +474,14 @@ export default function PlayerPage({ itemId, onClose }: Props) {
   const handleToggleFullscreen = useCallback(() => {
     const target = !(player.state?.fullscreen ?? false);
     void player.setFullscreen(target);
-  }, [player]);
+    showOsd([target ? '进入全屏' : '退出全屏'], 1600);
+  }, [player, showOsd]);
+
+  const handleMinimize = useCallback(() => {
+    void getCurrentWindow()
+      .minimize()
+      .catch(() => undefined);
+  }, []);
 
   const handleToggleAutoNext = useCallback((checked: boolean) => {
     setAutoNext(checked);
@@ -420,21 +535,29 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       const next = Math.min(4, Math.max(0.25, Math.round((current + delta) * 100) / 100));
       if (Math.abs(next - current) < 0.0001) return;
       void player.setSpeed(next);
-      flashNotice(`倍速 ${formatSpeed(next)}`);
+      showOsd([`倍速 ${formatSpeed(next)}`], 1800);
     },
-    [flashNotice, player],
+    [player, showOsd],
   );
 
   const seekRelative = useCallback(
-    (step: number) => {
+    (step: number, label: string) => {
       const max = player.duration;
       const targetTime =
         max > 0
           ? Math.min(Math.max(displayPosition + step, 0), max)
           : Math.max(displayPosition + step, 0);
       void player.seek(targetTime);
+      const lines = [label];
+      if (max > 0) {
+        const pct = Math.floor(Math.min(1, Math.max(0, targetTime / max)) * 100);
+        lines.push(`${formatOsdClock(targetTime)}/${formatOsdClock(max)}(${pct}%)`);
+      } else {
+        lines.push(formatOsdClock(targetTime));
+      }
+      showOsd(lines, 1800);
     },
-    [displayPosition, player],
+    [displayPosition, player, showOsd],
   );
 
   // 键盘快捷键：绑定来自可自定义配置（playerShortcuts），通过 ref 读最新闭包。
@@ -454,6 +577,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       } else if (activePanel !== null) {
         setActivePanel(null);
       } else if (player.state?.fullscreen) {
+        showOsd(['退出全屏'], 1600);
         void player.setFullscreen(false);
       } else {
         void handleClose();
@@ -472,21 +596,34 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         (event.code === 'ArrowLeft' || event.code === 'ArrowRight')
       ) {
         event.preventDefault();
-        seekRelative((event.code === 'ArrowLeft' ? -1 : 1) * 30);
+        seekRelative(
+          (event.code === 'ArrowLeft' ? -1 : 1) * 30,
+          event.code === 'ArrowLeft' ? '快退 30 秒' : '快进 30 秒',
+        );
       }
       return;
     }
 
     switch (action) {
-      case 'togglePlay':
+      case 'togglePlay': {
         event.preventDefault();
-        if (!event.repeat) handleTogglePlay();
+        if (event.repeat) break;
+        const previousStatus = player.state?.status ?? 'idle';
+        const panelOpen = activePanel !== null;
+        handleTogglePlay();
+        if (!panelOpen && (previousStatus === 'paused' || previousStatus === 'ended')) {
+          showOsd([previousStatus === 'ended' ? '重新播放' : '播放'], 1600);
+        }
         break;
+      }
       case 'seekBack':
       case 'seekForward': {
         if (status === 'idle') return;
         event.preventDefault();
-        seekRelative((action === 'seekBack' ? -1 : 1) * 5);
+        seekRelative(
+          (action === 'seekBack' ? -1 : 1) * 5,
+          action === 'seekBack' ? '快退 5 秒' : '快进 5 秒',
+        );
         break;
       }
       case 'volumeUp':
@@ -494,13 +631,19 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         if (status === 'idle') return;
         event.preventDefault();
         const base = player.state?.volume ?? 100;
-        player.setVolume(Math.min(100, Math.max(0, base + (action === 'volumeUp' ? 5 : -5))));
+        const next = Math.min(100, Math.max(0, base + (action === 'volumeUp' ? 5 : -5)));
+        player.setVolume(next);
+        showOsd([`音量 ${next}%${player.state?.muted ? '（静音中）' : ''}`], 1600);
         break;
       }
-      case 'mute':
+      case 'mute': {
         event.preventDefault();
-        if (!event.repeat) player.toggleMute();
+        if (event.repeat) break;
+        const nextMuted = !(player.state?.muted ?? false);
+        player.toggleMute();
+        showOsd([nextMuted ? '静音' : '取消静音'], 1500);
         break;
+      }
       case 'fullscreen':
         event.preventDefault();
         if (!event.repeat) handleToggleFullscreen();
@@ -513,6 +656,19 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         event.preventDefault();
         if (!event.repeat && status !== 'idle') adjustSpeed(0.1);
         break;
+      case 'toggleChrome': {
+        event.preventDefault();
+        if (event.repeat) break;
+        const nextVisible = !chromeVisible;
+        if (hideTimerRef.current !== null) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+        setChromeVisible(nextVisible);
+        if (nextVisible) armChromeHideTimer();
+        showOsd([nextVisible ? '显示播放器界面' : '隐藏播放器界面'], 1500);
+        break;
+      }
       default:
         break;
     }
@@ -562,6 +718,53 @@ export default function PlayerPage({ itemId, onClose }: Props) {
       cancelled = true;
     };
   }, []);
+
+  // 画面填充方式：lock-aspect 需要视频显示宽高比来锁定窗口比例。
+  const lockAspectMode = playerSettings?.fillMode === 'lock-aspect';
+  const videoLoaded = status === 'playing' || status === 'paused';
+  useEffect(() => {
+    if (!lockAspectMode || !videoLoaded || !currentFileName) {
+      setVideoAspect(null);
+      return;
+    }
+    let cancelled = false;
+    let attempts = 0;
+    let retryTimer: number | null = null;
+    const poll = () => {
+      if (cancelled) return;
+      attempts += 1;
+      playerGetStats()
+        .then((stats) => {
+          if (cancelled) return;
+          const aspect =
+            stats.aspect ?? (stats.width && stats.height ? stats.width / stats.height : null);
+          if (aspect && aspect > 0.1 && aspect < 10) {
+            setVideoAspect(aspect);
+            return;
+          }
+          if (attempts < 12) retryTimer = window.setTimeout(poll, 250);
+        })
+        .catch(() => {
+          if (!cancelled && attempts < 12) retryTimer = window.setTimeout(poll, 250);
+        });
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [lockAspectMode, videoLoaded, currentFileName]);
+
+  useEffect(() => {
+    if (!lockAspectMode || videoAspect === null) {
+      void playerSetAspectLock(null).catch(() => undefined);
+      return;
+    }
+    void playerSetAspectLock(videoAspect).catch(() => undefined);
+    return () => {
+      void playerSetAspectLock(null).catch(() => undefined);
+    };
+  }, [lockAspectMode, videoAspect]);
 
   useEffect(() => {
     if (!showPerfMonitor || !live) {
@@ -635,8 +838,9 @@ export default function PlayerPage({ itemId, onClose }: Props) {
 
       {/* 顶栏：返回、作品与当前集信息 */}
       <header
-        data-tauri-drag-region
-        className={`absolute inset-x-0 top-0 z-40 flex items-start gap-4 bg-gradient-to-b from-[color-mix(in_oklch,var(--bg-void)_92%,transparent)] via-[color-mix(in_oklch,var(--bg-void)_52%,transparent)] to-transparent px-[clamp(16px,3.2vw,56px)] pt-4 pb-16 transition-opacity duration-300 sm:pt-5 ${headerInteractive}`}
+        data-player-header
+        data-tauri-drag-region={state?.fullscreen ? undefined : ''}
+        className={`absolute inset-x-0 top-0 z-40 flex items-start gap-4 px-[clamp(16px,3.2vw,56px)] pt-4 pb-16 transition-opacity duration-300 [text-shadow:0_1px_3px_rgba(0,0,0,0.8)] sm:pt-5 ${headerInteractive}`}
         onPointerEnter={() => setHoveringChrome(true)}
         onPointerLeave={() => setHoveringChrome(false)}
       >
@@ -649,20 +853,18 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         </PlayerIconButton>
 
         <div className="pointer-events-none min-w-0">
-          <div className="font-mono-tech flex items-center gap-1.5 text-[10px] font-bold tracking-[0.2em] text-[var(--text-muted)] uppercase">
+          <div className="font-mono-tech flex items-center gap-1.5 text-[10px] font-bold tracking-[0.2em] text-white/70 uppercase">
             <span className="h-1.5 w-1.5 rotate-45 bg-[var(--accent-primary)]" />
             NOW PLAYING // 内嵌播放器
           </div>
           <h1
-            className="font-display mt-0.5 max-w-[46vw] truncate text-base font-extrabold tracking-wide text-[var(--text-primary)] sm:text-lg"
+            className="font-display mt-0.5 max-w-[46vw] truncate text-base font-extrabold tracking-wide text-white sm:text-lg"
             title={title}
           >
             {title || '正在播放'}
           </h1>
-          <div className="mt-0.5 flex items-center gap-2 truncate text-[11px] text-[var(--text-muted)]">
-            {currentEntry && (
-              <span className="font-bold text-[var(--text-primary)]">{currentEntry.label}</span>
-            )}
+          <div className="mt-0.5 flex items-center gap-2 truncate text-[11px] text-white/70">
+            {currentEntry && <span className="font-bold text-white">{currentEntry.label}</span>}
             {currentEntry && currentFileName && <span className="opacity-50">·</span>}
             <span className="truncate">
               {currentFileName ? fileNameFromPath(currentFileName) : ' '}
@@ -670,8 +872,11 @@ export default function PlayerPage({ itemId, onClose }: Props) {
           </div>
         </div>
 
-        {/* 顶栏空白可拖动无边框窗口 */}
-        <div data-tauri-drag-region className="min-w-6 flex-1 self-stretch" />
+        {/* 顶栏空白可拖动无边框窗口（全屏时交给自定义拖动先退出全屏） */}
+        <div
+          data-tauri-drag-region={state?.fullscreen ? undefined : ''}
+          className="min-w-6 flex-1 self-stretch"
+        />
 
         <div className="flex shrink-0 items-center gap-2">
           {autoNext && (
@@ -685,22 +890,52 @@ export default function PlayerPage({ itemId, onClose }: Props) {
               {state.hwdec.toUpperCase()}
             </span>
           )}
+          <PlayerIconButton label="最小化" tone="glass" onClick={handleMinimize}>
+            <Minus className="h-[19px] w-[19px]" />
+          </PlayerIconButton>
+          <PlayerIconButton
+            label={state?.fullscreen ? '退出全屏' : '全屏'}
+            tone="glass"
+            onClick={handleToggleFullscreen}
+          >
+            {state?.fullscreen ? (
+              <Minimize className="h-[19px] w-[19px]" />
+            ) : (
+              <Maximize className="h-[19px] w-[19px]" />
+            )}
+          </PlayerIconButton>
         </div>
       </header>
+
+      {/* 左上角透明底 OSD：快捷键反馈 / 暂停信息 / 窗口尺寸 */}
+      {osd && (
+        <div
+          data-player-osd
+          className={`font-mono-tech player-fade-in pointer-events-none absolute z-[60] max-w-[min(72vw,640px)] bg-black/40 px-2.5 py-1.5 text-[12px] leading-[1.5] font-semibold text-[#a9c7ff] [text-shadow:0_1px_2px_rgba(0,0,0,0.95)] ${
+            chromeShown ? 'top-[88px] left-[clamp(16px,3.2vw,56px)]' : 'top-3 left-3'
+          }`}
+        >
+          {osd.map((line, index) => (
+            <div key={index} className="truncate">
+              {line}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* 性能监控浮层（可在播放器设置中心 → 性能设置里开关） */}
       {showPerfMonitor && live && perfStats && (
         <aside
-          className="clip-chamfer-sm font-mono-tech pointer-events-none absolute top-24 right-4 z-30 hidden min-w-[190px] border border-[var(--border-subtle)] bg-[color-mix(in_oklch,var(--bg-panel)_90%,transparent)] px-3 py-2.5 text-[10px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-float)] sm:block"
+          className="font-mono-tech pointer-events-none absolute top-24 right-4 z-30 hidden min-w-[190px] px-3 py-2.5 text-[10px] leading-relaxed text-white/90 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)] sm:block"
           aria-label="播放性能监控"
         >
-          <div className="mb-1 flex items-center gap-1.5 text-[9px] font-bold tracking-[0.18em] text-[var(--accent-secondary)] uppercase">
+          <div className="mb-1 flex items-center gap-1.5 text-[9px] font-bold tracking-[0.18em] text-white/75 uppercase">
             <span className="h-1.5 w-1.5 rotate-45 bg-[var(--ok)]" />
             PERF // MONITOR
           </div>
           <div className="flex justify-between gap-4">
-            <span className="text-[var(--text-muted)]">FPS</span>
-            <span className="font-bold text-[var(--text-primary)]">
+            <span className="text-white/65">FPS</span>
+            <span className="font-bold text-white/95">
               {(() => {
                 const fps = perfStats.fps ?? perfStats.containerFps;
                 return fps != null ? fps.toFixed(1) : '—';
@@ -708,27 +943,27 @@ export default function PlayerPage({ itemId, onClose }: Props) {
             </span>
           </div>
           <div className="flex justify-between gap-4">
-            <span className="text-[var(--text-muted)]">分辨率</span>
-            <span className="font-bold text-[var(--text-primary)]">
+            <span className="text-white/65">分辨率</span>
+            <span className="font-bold text-white/95">
               {perfStats.width && perfStats.height ? `${perfStats.width}×${perfStats.height}` : '—'}
               {perfStats.pixelFormat ? ` · ${perfStats.pixelFormat}` : ''}
             </span>
           </div>
           <div className="flex justify-between gap-4">
-            <span className="text-[var(--text-muted)]">视频编码</span>
-            <span className="max-w-[150px] truncate font-bold text-[var(--text-primary)]">
+            <span className="text-white/65">视频编码</span>
+            <span className="max-w-[150px] truncate font-bold text-white/95">
               {perfStats.videoCodec ? perfStats.videoCodec.split(' ')[0] : '—'}
             </span>
           </div>
           <div className="flex justify-between gap-4">
-            <span className="text-[var(--text-muted)]">硬件解码</span>
-            <span className="font-bold text-[var(--text-primary)]">
+            <span className="text-white/65">硬件解码</span>
+            <span className="font-bold text-white/95">
               {perfStats.hwdec && perfStats.hwdec !== 'no' ? perfStats.hwdec.toUpperCase() : '软件'}
             </span>
           </div>
           <div className="flex justify-between gap-4">
-            <span className="text-[var(--text-muted)]">缓存</span>
-            <span className="font-bold text-[var(--text-primary)]">
+            <span className="text-white/65">缓存</span>
+            <span className="font-bold text-white/95">
               {perfStats.cacheDurationSeconds != null
                 ? `${perfStats.cacheDurationSeconds.toFixed(1)}s`
                 : '—'}
@@ -866,6 +1101,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         state={state}
         position={displayPosition}
         duration={player.duration}
+        chapters={player.chapters}
         switching={player.switching}
         hasPrevious={hasPrevious}
         hasNext={hasNext}
@@ -887,7 +1123,6 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         onToggleMute={player.toggleMute}
         onToggleMenu={handleToggleMenu}
         onTogglePlaylist={handleTogglePlaylist}
-        onToggleFullscreen={handleToggleFullscreen}
         onChromeEnter={() => setHoveringChrome(true)}
         onChromeLeave={() => setHoveringChrome(false)}
         chromeVisible={chromeShown}

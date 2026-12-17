@@ -133,12 +133,22 @@ pub struct MpvStats {
     pub audio_codec: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// 显示宽高比（`video-params/aspect`）；窗口比例锁定用。
+    pub aspect: Option<f64>,
     pub pixel_format: Option<String>,
     pub hwdec: Option<String>,
     /// 缓存读取速度（字节/秒）。
     pub cache_speed_bytes: Option<f64>,
     /// 解复用缓存可播放时长（秒）。
     pub cache_duration_seconds: Option<f64>,
+}
+
+/// 媒体章节（mpv `chapter-list` 的只读投影）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvChapter {
+    pub title: String,
+    pub time_seconds: f64,
 }
 
 enum Command {
@@ -169,6 +179,10 @@ enum ControlMessage {
     /// 读取性能监控快照（只在控制线程访问 libmpv 属性）。
     Stats {
         reply: SyncSender<Result<MpvStats>>,
+    },
+    /// 读取当前文件的章节列表（只在控制线程访问 libmpv 属性）。
+    Chapters {
+        reply: SyncSender<Result<Vec<MpvChapter>>>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -587,6 +601,22 @@ impl MpvEngine {
         reply_rx.recv().map_err(|_| PlayerError::MpvShutdown)?
     }
 
+    /// 读取当前文件的章节列表；无章节或没有文件时返回空列表。
+    pub fn chapters(&self) -> Result<Vec<MpvChapter>> {
+        let tx = {
+            let guard = self
+                .shared
+                .control_tx
+                .lock()
+                .map_err(|_| PlayerError::LockPoisoned)?;
+            guard.clone().ok_or(PlayerError::MpvShutdown)?
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<Vec<MpvChapter>>>(1);
+        tx.send(ControlMessage::Chapters { reply: reply_tx })
+            .map_err(|_| PlayerError::MpvShutdown)?;
+        reply_rx.recv().map_err(|_| PlayerError::MpvShutdown)?
+    }
+
     fn send_command(&self, command: Command) -> Result<()> {
         let tx = {
             let guard = self
@@ -666,6 +696,9 @@ fn control_main(
             }
             Ok(ControlMessage::Stats { reply }) => {
                 let _ = reply.send(collect_stats(&api, handle));
+            }
+            Ok(ControlMessage::Chapters { reply }) => {
+                let _ = reply.send(collect_chapters(&api, handle));
             }
             Ok(ControlMessage::Shutdown { reply }) => {
                 shutdown_control(&api, &shared, handle, event_join);
@@ -1254,6 +1287,10 @@ fn collect_stats(api: &MpvApi, handle: RawMpvHandle) -> Result<MpvStats> {
     let audio_codec = properties::get_string(api, handle, "audio-codec")
         .ok()
         .flatten();
+    let mut aspect = properties::get_double(api, handle, "video-params/aspect")
+        .ok()
+        .flatten()
+        .filter(|value| value.is_finite() && *value > 0.01);
     let (mut width, mut height, mut pixel_format) = (None, None, None);
     if let Ok(node) = properties::get_node(api, handle, "video-params") {
         width = node
@@ -1268,6 +1305,13 @@ fn collect_stats(api: &MpvApi, handle: RawMpvHandle) -> Result<MpvStats> {
             .get("pixelformat")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+    }
+    if aspect.is_none() {
+        if let (Some(w), Some(h)) = (width, height) {
+            if w > 0 && h > 0 {
+                aspect = Some(f64::from(w) / f64::from(h));
+            }
+        }
     }
     let hwdec = properties::get_string(api, handle, "hwdec-current")
         .ok()
@@ -1285,11 +1329,45 @@ fn collect_stats(api: &MpvApi, handle: RawMpvHandle) -> Result<MpvStats> {
         audio_codec,
         width,
         height,
+        aspect,
         pixel_format,
         hwdec,
         cache_speed_bytes,
         cache_duration_seconds,
     })
+}
+
+fn collect_chapters(api: &MpvApi, handle: RawMpvHandle) -> Result<Vec<MpvChapter>> {
+    let node = match properties::get_node(api, handle, "chapter-list") {
+        Ok(node) => node,
+        Err(err) => {
+            tracing::debug!(error = %err.message, "读取 chapter-list 失败");
+            return Ok(Vec::new());
+        }
+    };
+    let properties::NodeValue::Array(entries) = node else {
+        return Ok(Vec::new());
+    };
+    let mut chapters: Vec<MpvChapter> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let time = entry.get("time").and_then(properties::NodeValue::as_f64)?;
+            let title = entry
+                .get("title")
+                .and_then(properties::NodeValue::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("章节 {}", index + 1));
+            Some(MpvChapter {
+                title,
+                time_seconds: time.max(0.0),
+            })
+        })
+        .collect();
+    chapters.sort_by(|left, right| left.time_seconds.total_cmp(&right.time_seconds));
+    Ok(chapters)
 }
 
 // ---------------------------------------------------------------------------
