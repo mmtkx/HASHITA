@@ -1,4 +1,5 @@
 use library_core::model::{ItemKind, MediaFile, NsfwState, ScanReport};
+use player_adapter::MpvStats;
 use serde::Serialize;
 
 /// 设置页数据。`defaultMetadataCacheDir` 让前端能展示「恢复默认」。
@@ -17,6 +18,8 @@ pub struct SettingsDto {
     pub player_path: Option<String>,
     /// 生效中的播放器参数模板（已应用默认值）。
     pub player_args: String,
+    /// 播放方式：`embedded`（内嵌 libmpv）/ `external`（外部或系统默认播放器）。
+    pub playback_mode: String,
     /// Bangumi App ID（`client_id`），未配置为 None。
     pub bangumi_client_id: Option<String>,
     /// OAuth 回调地址，未配置为 None。
@@ -45,7 +48,7 @@ pub struct SettingsDto {
 pub struct ResourceRootDto {
     /// 绝对路径，同时充当标识（同一路径只允许出现一次）。
     pub path: String,
-    /// `anime` / `game`。
+    /// `anime` / `game` / `video`。
     pub kind: String,
     /// 展示用目录名（路径最后一段）。
     pub label: String,
@@ -128,6 +131,8 @@ pub struct ItemSummaryDto {
     pub collection_updated_at: Option<String>,
     /// 成人内容标记：unknown / safe / adult。
     pub nsfw: NsfwState,
+    /// 条目级自动连播生效值（动画默认开、本地视频默认关，可被条目设置覆盖）。
+    pub auto_next: bool,
     pub media: MediaSummaryDto,
 }
 
@@ -146,6 +151,35 @@ pub struct ItemCandidateDto {
     pub nsfw: NsfwState,
 }
 
+/// Bangumi 剧集标题（封面模式卡片底部显示）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeTitleDto {
+    pub episode: u32,
+    pub title: String,
+}
+
+/// 条目文件媒体元数据（详情页文件清单列使用；后台探测缓存）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetadataDto {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub modified_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub container: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub fps: Option<f64>,
+    /// 上次观看时间（来自 play_history.updated_at；没播过为 None）。
+    pub last_watched_at: Option<String>,
+    /// 是否已有缓存的封面缩略图。
+    pub has_thumbnail: bool,
+}
+
 /// 详情页数据：条目 + 实时探测到的文件列表。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +194,7 @@ pub struct ItemDetailDto {
 pub struct ScanSummaryDto {
     pub anime: Option<ScanReport>,
     pub game: Option<ScanReport>,
+    pub video: Option<ScanReport>,
     pub total_created: usize,
     pub total_updated: usize,
     pub total_unchanged: usize,
@@ -219,6 +254,27 @@ pub struct ProgressDto {
     pub episode: u32,
     pub watched_seconds: u64,
     pub source: String,
+    pub updated_at: String,
+    /// 是否已播放到结尾（已完成的一集下次从头重播）。
+    pub completed: bool,
+}
+
+/// 播放历史一行：条目 + 剧集 + 观看状态（位置取自 progress）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryDto {
+    pub item_id: String,
+    pub item_title: String,
+    pub item_kind: ItemKind,
+    pub episode: u32,
+    pub file_name: String,
+    pub special: bool,
+    pub special_index: Option<u32>,
+    /// `watching`（观看中/已开始）或 `watched`（已看完）。
+    pub status: String,
+    pub watched_seconds: u64,
+    pub completed: bool,
+    pub started_at: String,
     pub updated_at: String,
 }
 
@@ -596,4 +652,93 @@ pub struct AppFolderDto {
     /// app（软件自身用） / resource（资源根目录）。
     pub kind: String,
     pub exists: bool,
+}
+
+/// 播放器轨道 DTO。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerTrackDto {
+    pub id: i64,
+    /// `video` / `audio` / `subtitle` / `unknown`。
+    pub kind: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub default: bool,
+    pub forced: bool,
+    pub external: bool,
+    pub external_file_name: Option<String>,
+}
+
+/// 统一播放器状态 DTO：内嵌引擎状态 + 当前会话信息；外部模式返回活动会话概览。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStateDto {
+    /// 当前设置选择的播放方式：`embedded` / `external`。
+    pub mode: String,
+    /// 是否有正在播放/加载/暂停中的会话。
+    pub active: bool,
+    /// `idle` / `opening` / `playing` / `paused` / `stopped` / `ended` / `error`。
+    pub status: String,
+    pub item_id: Option<String>,
+    pub episode: Option<u32>,
+    pub file_name: Option<String>,
+    pub position_seconds: Option<f64>,
+    pub duration_seconds: Option<f64>,
+    pub paused: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub fullscreen: bool,
+    pub audio_track_id: Option<i64>,
+    pub subtitle_track_id: Option<i64>,
+    pub video_track_id: Option<i64>,
+    pub hwdec: Option<String>,
+    pub error: Option<String>,
+    pub tracks: Vec<PlayerTrackDto>,
+}
+
+/// 媒体章节 DTO（播放器进度条与左上角 OSD 使用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerChapterDto {
+    pub title: String,
+    pub time_seconds: f64,
+}
+
+/// 播放性能监控快照（播放器设置中心「性能监控」浮层使用）。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStatsDto {
+    pub fps: Option<f64>,
+    pub container_fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// 显示宽高比；窗口比例锁定模式使用。
+    pub aspect: Option<f64>,
+    pub pixel_format: Option<String>,
+    pub hwdec: Option<String>,
+    pub cache_speed_bytes: Option<f64>,
+    pub cache_duration_seconds: Option<f64>,
+}
+
+impl From<MpvStats> for PlayerStatsDto {
+    fn from(stats: MpvStats) -> Self {
+        Self {
+            fps: stats.fps,
+            container_fps: stats.container_fps,
+            video_codec: stats.video_codec,
+            audio_codec: stats.audio_codec,
+            width: stats.width,
+            height: stats.height,
+            aspect: stats.aspect,
+            pixel_format: stats.pixel_format,
+            hwdec: stats.hwdec,
+            cache_speed_bytes: stats.cache_speed_bytes,
+            cache_duration_seconds: stats.cache_duration_seconds,
+        }
+    }
 }

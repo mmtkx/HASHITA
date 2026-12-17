@@ -736,6 +736,88 @@ impl BangumiClient for BangumiHttpClient {
         })
     }
 
+    fn fetch_episodes(
+        &self,
+        subject_id: i64,
+    ) -> BoxFut<'_, SyncResult<Vec<crate::types::EpisodeTitle>>> {
+        Box::pin(async move {
+            let token = self.access_token().await?;
+            let http = self.http()?;
+            let mut out = Vec::new();
+            let mut offset = 0_i64;
+            // 常规番剧一页内即可取完；上限 5 页避免异常响应导致无限翻页。
+            for _ in 0..5 {
+                let url = self.api_url("/v0/episodes");
+                let response = http
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .query(&[
+                        ("subject_id", subject_id.to_string()),
+                        ("type", "0".to_owned()),
+                        ("limit", "100".to_owned()),
+                        ("offset", offset.to_string()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(transport)?;
+                let status = response.status();
+                let text = response.text().await.map_err(transport)?;
+                if !status.is_success() {
+                    tracing::debug!(body = %text, "拉取剧集列表失败正文");
+                    return Err(SyncError::Api(format!(
+                        "拉取剧集列表失败：HTTP {status} {}",
+                        brief(&text)
+                    )));
+                }
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                    tracing::debug!(body = %text, "解析剧集列表失败正文");
+                    SyncError::Api(format!("解析剧集列表失败：{err}"))
+                })?;
+                let rows = value
+                    .get("data")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if rows.is_empty() {
+                    break;
+                }
+                for row in &rows {
+                    let Some(episode) = episode_number(row) else {
+                        continue;
+                    };
+                    let name_cn = row
+                        .get("name_cn")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    let name = row
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    let title = if !name_cn.is_empty() {
+                        name_cn.to_owned()
+                    } else {
+                        name.to_owned()
+                    };
+                    out.push(crate::types::EpisodeTitle { episode, title });
+                }
+                let total = value
+                    .get("total")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(rows.len() as i64);
+                offset += rows.len() as i64;
+                if offset >= total || (rows.len() as i64) < 100 {
+                    break;
+                }
+            }
+            out.sort_by_key(|item| item.episode);
+            out.dedup_by_key(|item| item.episode);
+            Ok(out)
+        })
+    }
+
     fn search_subjects(
         &self,
         keyword: String,

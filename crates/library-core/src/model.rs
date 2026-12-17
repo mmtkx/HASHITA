@@ -8,6 +8,8 @@ use crate::error::{CoreError, Result};
 pub enum ItemKind {
     Anime,
     Game,
+    /// 本地视频（课程 / 录屏等）：根目录第一层子目录为一个条目，直属散放视频整体为一个条目。
+    Video,
 }
 
 impl ItemKind {
@@ -15,6 +17,7 @@ impl ItemKind {
         match self {
             Self::Anime => "anime",
             Self::Game => "game",
+            Self::Video => "video",
         }
     }
 
@@ -22,6 +25,7 @@ impl ItemKind {
         match raw {
             "anime" => Ok(Self::Anime),
             "game" => Ok(Self::Game),
+            "video" => Ok(Self::Video),
             other => Err(CoreError::InvalidKind(other.to_owned())),
         }
     }
@@ -31,6 +35,7 @@ impl ItemKind {
         match self {
             Self::Anime => "动画",
             Self::Game => "游戏",
+            Self::Video => "本地视频",
         }
     }
 }
@@ -91,6 +96,8 @@ pub struct LibraryItem {
     pub file_filter: Option<String>,
     /// 成人内容标记（0004 迁移新增）：未判定 / 正常 / 成人。
     pub nsfw: NsfwState,
+    /// 条目级自动连播覆盖（0010 迁移新增）：None 按类型默认（动画开、本地视频关）。
+    pub auto_next: Option<bool>,
 }
 
 /// 扫描器交给仓储写入的最小字段集合。
@@ -209,6 +216,24 @@ pub struct Progress {
     pub watched_seconds: i64,
     /// `local` 或 `cloud`。
     pub source: String,
+    pub updated_at: String,
+    /// 是否已播放到结尾（EOF）；已完成的一集下次从 0 重新播放（0008 迁移新增）。
+    pub completed: bool,
+}
+
+/// `play_history` 一行（0009 迁移新增）。
+///
+/// 每个 `(item_id, episode)` 只保留一行：重复播放只刷新 `updated_at`，不新增记录。
+/// 播放位置与完成状态仍以 `progress` 为准，这里只记录播过哪一集、对应哪个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryEntry {
+    pub item_id: String,
+    pub episode: i64,
+    pub file_name: String,
+    pub special: bool,
+    pub special_index: Option<u32>,
+    pub started_at: String,
     pub updated_at: String,
 }
 
@@ -352,7 +377,7 @@ mod tests {
 
     #[test]
     fn item_kind_round_trip() {
-        for kind in [ItemKind::Anime, ItemKind::Game] {
+        for kind in [ItemKind::Anime, ItemKind::Game, ItemKind::Video] {
             assert_eq!(ItemKind::parse(kind.as_str()).expect("kind"), kind);
         }
         assert!(ItemKind::parse("movie").is_err());
@@ -374,6 +399,7 @@ mod tests {
             collection_updated_at: None,
             file_filter: None,
             nsfw: NsfwState::Unknown,
+            auto_next: None,
         };
         report.record(&UpsertOutcome::Created(item.clone()));
         report.record(&UpsertOutcome::Unchanged(item));

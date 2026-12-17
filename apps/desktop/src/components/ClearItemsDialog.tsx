@@ -19,7 +19,8 @@ export default function ClearItemsDialog({ kind, onClose, onCleared }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   const canConfirm = confirm.trim() === '清空';
-  const label = kind === 'anime' ? '动画' : kind === 'game' ? '游戏' : '全部';
+  const label =
+    kind === 'anime' ? '动画' : kind === 'game' ? '游戏' : kind === 'video' ? '本地视频' : '全部';
 
   async function handleConfirm() {
     setBusy(true);

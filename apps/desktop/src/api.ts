@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
-export type ItemKind = 'anime' | 'game';
+export type ItemKind = 'anime' | 'game' | 'video';
 
 export type NsfwState = 'unknown' | 'safe' | 'adult';
 
@@ -37,12 +37,76 @@ export interface ItemSummary {
   collectionUpdatedAt: string | null;
   /** 成人内容标记：未判定 / 正常 / 成人。 */
   nsfw: NsfwState;
+  /** 条目级自动连播生效值（动画默认开、本地视频默认关）。 */
+  autoNext: boolean;
   media: MediaSummary;
 }
 
 export interface ItemDetail {
   item: ItemSummary;
   files: MediaFile[];
+}
+
+/** 条目文件媒体元数据（后台探测缓存，用于详情页文件清单列）。 */
+export interface FileMetadata {
+  fileName: string;
+  sizeBytes: number;
+  modifiedMs: number | null;
+  durationMs: number | null;
+  width: number | null;
+  height: number | null;
+  container: string | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  audioChannels: number | null;
+  fps: number | null;
+  lastWatchedAt: string | null;
+  hasThumbnail: boolean;
+}
+
+/** 文件清单视图配置（每个条目库各自保存在 app_settings 中）。 */
+export interface FileViewConfig {
+  mode: 'list' | 'compact' | 'cover';
+  columns: string[];
+  hidden: string[];
+  sort: { key: string; direction: 'asc' | 'desc' }[];
+}
+
+/** 保存本地视频自定义封面（data 为 base64，不含 data URL 前缀），返回新的封面 data URL。 */
+export function setItemCoverImage(itemId: string, fileName: string, data: string): Promise<string> {
+  return call<string>('set_item_cover_image', { itemId, fileName, data });
+}
+
+/** Bangumi 剧集标题（封面模式用）。 */
+export interface EpisodeTitle {
+  episode: number;
+  title: string;
+}
+
+export function itemEpisodeTitles(itemId: string): Promise<EpisodeTitle[]> {
+  return call<EpisodeTitle[]>('item_episode_titles', { itemId });
+}
+
+/** 文件封面缩略图（JPEG data URL；首次生成后缓存）。 */
+export function itemFileThumbnail(itemId: string, fileName: string): Promise<string | null> {
+  return call<string | null>('item_file_thumbnail', { itemId, fileName });
+}
+
+export function getFileMetadata(itemId: string): Promise<FileMetadata[]> {
+  return call<FileMetadata[]>('get_file_metadata', { itemId });
+}
+
+/** 后台补齐缺失/过期的文件元数据并返回全部缓存结果。 */
+export function probeItemFiles(itemId: string): Promise<FileMetadata[]> {
+  return call<FileMetadata[]>('probe_item_files', { itemId });
+}
+
+export function getFileViewConfig(): Promise<FileViewConfig | null> {
+  return call<FileViewConfig | null>('get_file_view_config');
+}
+
+export function saveFileViewConfig(config: FileViewConfig): Promise<void> {
+  return call<void>('save_file_view_config', { config });
 }
 
 export interface ScanReport {
@@ -57,16 +121,20 @@ export interface ScanReport {
 export interface ScanSummary {
   anime: ScanReport | null;
   game: ScanReport | null;
+  video: ScanReport | null;
   totalCreated: number;
   totalUpdated: number;
   totalUnchanged: number;
   messages: string[];
 }
 
+/** 播放方式：内嵌 libmpv / 外部（或系统默认）播放器。 */
+export type PlaybackMode = 'embedded' | 'external';
+
 /** 一个资源根目录：扫描从它开始，拖入导入也落到它下面。路径本身就是标识。 */
 export interface ResourceRoot {
   path: string;
-  kind: 'anime' | 'game';
+  kind: 'anime' | 'game' | 'video';
   label: string;
 }
 
@@ -81,6 +149,8 @@ export interface Settings {
   playerPath: string | null;
   /** 生效中的播放器参数模板，含 {file} 与 {seconds} 占位符。 */
   playerArgs: string;
+  /** 播放方式：内嵌播放器 / 外部（系统默认）播放器。 */
+  playbackMode: PlaybackMode;
   bangumiClientId: string | null;
   bangumiHasSecret: boolean;
   /** 当前构建内置了 Bangumi 应用：凭据不可见、不可修改。 */
@@ -104,6 +174,8 @@ export interface SettingsInput {
   metadataCacheDir: string | null;
   playerPath: string | null;
   playerArgs: string | null;
+  /** 省略或 null 表示保留已保存的播放方式。 */
+  playbackMode?: PlaybackMode | null;
   pluginsDir: string | null;
   closeToTray: boolean;
   hideNsfw: boolean;
@@ -179,6 +251,8 @@ export interface ProgressRow {
   watchedSeconds: number;
   source: string;
   updatedAt: string;
+  /** 是否已播放到结尾；已完成的一集下次从头重播。 */
+  completed: boolean;
 }
 
 export interface AppEventEnvelope {
@@ -273,6 +347,15 @@ export function listItems(kind: ItemKind | null): Promise<ItemSummary[]> {
   return call<ItemSummary[]>('list_items', { kind });
 }
 
+export function getItemAutoNext(itemId: string): Promise<boolean> {
+  return call<boolean>('get_item_auto_next', { itemId });
+}
+
+/** 设置当前条目的自动连播开关（持久化在条目库中，只影响该条目）。 */
+export function setItemAutoNext(itemId: string, enabled: boolean): Promise<boolean> {
+  return call<boolean>('set_item_auto_next', { itemId, enabled });
+}
+
 export function getItem(id: string): Promise<ItemDetail> {
   return call<ItemDetail>('get_item', { id });
 }
@@ -318,6 +401,223 @@ export function playNextEpisode(itemId: string, episode: number): Promise<Playin
   return call<PlayingSession | null>('play_next_episode', { itemId, episode });
 }
 
+// ---- 统一播放器命令（阶段三：内嵌 libmpv / 外部播放器兼容） ----
+
+export type PlayerTrackKind = 'video' | 'audio' | 'subtitle' | 'unknown';
+
+export interface PlayerTrack {
+  id: number;
+  kind: PlayerTrackKind;
+  title: string | null;
+  lang: string | null;
+  codec: string | null;
+  selected: boolean;
+  default: boolean;
+  forced: boolean;
+  external: boolean;
+  externalFileName: string | null;
+}
+
+export interface PlayerState {
+  mode: PlaybackMode;
+  active: boolean;
+  /** idle / opening / playing / paused / stopped / ended / error。 */
+  status: string;
+  itemId: string | null;
+  episode: number | null;
+  fileName: string | null;
+  positionSeconds: number | null;
+  durationSeconds: number | null;
+  paused: boolean;
+  volume: number;
+  muted: boolean;
+  speed: number;
+  fullscreen: boolean;
+  audioTrackId: number | null;
+  subtitleTrackId: number | null;
+  videoTrackId: number | null;
+  hwdec: string | null;
+  error: string | null;
+  tracks: PlayerTrack[];
+}
+
+export function playerOpen(itemId: string, fileName: string): Promise<PlayingSession> {
+  return call<PlayingSession>('player_open', { itemId, fileName });
+}
+
+export function playerPlay(): Promise<PlayerState> {
+  return call<PlayerState>('player_play');
+}
+
+export function playerPause(): Promise<PlayerState> {
+  return call<PlayerState>('player_pause');
+}
+
+export function playerStop(): Promise<PlayerState> {
+  return call<PlayerState>('player_stop');
+}
+
+export function playerSeek(seconds: number): Promise<PlayerState> {
+  return call<PlayerState>('player_seek', { seconds });
+}
+
+export function playerSetVolume(volume: number): Promise<PlayerState> {
+  return call<PlayerState>('player_set_volume', { volume });
+}
+
+export function playerSetMute(muted: boolean): Promise<PlayerState> {
+  return call<PlayerState>('player_set_mute', { muted });
+}
+
+export function playerSetSpeed(speed: number): Promise<PlayerState> {
+  return call<PlayerState>('player_set_speed', { speed });
+}
+
+export function playerGetState(): Promise<PlayerState> {
+  return call<PlayerState>('player_get_state');
+}
+
+export function playerGetTracks(): Promise<PlayerTrack[]> {
+  return call<PlayerTrack[]>('player_get_tracks');
+}
+
+export function playerSelectTrack(
+  kind: 'audio' | 'subtitle' | 'video',
+  trackId: number | null,
+): Promise<PlayerState> {
+  return call<PlayerState>('player_select_track', { kind, trackId });
+}
+
+export function playerAddSubtitle(path: string): Promise<PlayerState> {
+  return call<PlayerState>('player_add_subtitle', { path });
+}
+
+export function playerNext(
+  itemId?: string | null,
+  episode?: number | null,
+): Promise<PlayingSession | null> {
+  return call<PlayingSession | null>('player_next', {
+    itemId: itemId ?? null,
+    episode: episode ?? null,
+  });
+}
+
+export function playerPrevious(
+  itemId?: string | null,
+  episode?: number | null,
+): Promise<PlayingSession | null> {
+  return call<PlayingSession | null>('player_previous', {
+    itemId: itemId ?? null,
+    episode: episode ?? null,
+  });
+}
+
+export function playerFullscreen(enabled: boolean): Promise<PlayerState> {
+  return call<PlayerState>('player_fullscreen', { enabled });
+}
+
+/** 锁定 / 解除主窗口宽高比（fillMode=lock-aspect 时由播放页调用）。 */
+export function playerSetAspectLock(ratio: number | null): Promise<void> {
+  return call<void>('player_set_aspect_lock', { ratio });
+}
+
+export type PlayerQualityPreset = 'standard' | 'high' | 'performance' | 'custom';
+export type PlayerScaleAlgorithm =
+  | 'bilinear'
+  | 'bicubic'
+  | 'lanczos'
+  | 'spline36'
+  | 'mitchell'
+  | 'catmull_rom'
+  | 'ewa_lanczos'
+  | 'ewa_lanczossharp';
+export type PlayerSubtitlePosition = 'bottom' | 'center' | 'top';
+export type PlayerHwdecMode = 'auto-safe' | 'd3d11va' | 'no';
+
+export type PlayerFillMode = 'contain' | 'cover' | 'lock-aspect';
+
+export interface PlayerSettings {
+  qualityPreset: PlayerQualityPreset;
+  scale: PlayerScaleAlgorithm;
+  deband: boolean;
+  fillMode: PlayerFillMode;
+  colorManagement: 'auto' | 'limited' | 'full';
+  hdr: 'auto' | 'off';
+  toneMapping: 'auto' | 'bt.2390' | 'hable' | 'mobius' | 'reinhard' | 'clip';
+  hwdec: PlayerHwdecMode;
+  subtitleFont: string;
+  subtitleFontSize: number;
+  subtitleColor: string;
+  subtitlePosition: PlayerSubtitlePosition;
+  audioLanguage: 'auto' | 'jpn' | 'chi' | 'eng';
+  defaultVolume: number;
+  audioOutput: 'auto' | 'wasapi';
+  defaultSpeed: number;
+  resumePlayback: boolean;
+  gpuShaderCache: boolean;
+  gpuDumbMode: boolean;
+  framedrop: 'no' | 'vo' | 'decoder';
+  demuxerMaxMb: number;
+  cacheSecs: number;
+  showPerfMonitor: boolean;
+  extraArgs: string;
+}
+
+export interface PlayerSettingsUpdate {
+  settings: PlayerSettings;
+  /** 需要重新初始化 / 重新打开视频 / 重启应用才能完全生效的提示。 */
+  hints: string[];
+}
+
+export interface PlayerChapter {
+  title: string;
+  timeSeconds: number;
+}
+
+export interface PlayerStats {
+  fps: number | null;
+  containerFps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  width: number | null;
+  height: number | null;
+  aspect: number | null;
+  pixelFormat: string | null;
+  hwdec: string | null;
+  cacheSpeedBytes: number | null;
+  cacheDurationSeconds: number | null;
+}
+
+export function getPlayerSettings(): Promise<PlayerSettings> {
+  return call<PlayerSettings>('get_player_settings');
+}
+
+export function savePlayerSettings(settings: PlayerSettings): Promise<PlayerSettingsUpdate> {
+  return call<PlayerSettingsUpdate>('save_player_settings', { settings });
+}
+
+export function resetPlayerSettings(): Promise<PlayerSettingsUpdate> {
+  return call<PlayerSettingsUpdate>('reset_player_settings');
+}
+
+export function playerGetStats(): Promise<PlayerStats> {
+  return call<PlayerStats>('player_get_stats');
+}
+
+/** 当前媒体文件的章节列表（无章节返回空数组）。 */
+export function playerGetChapters(): Promise<PlayerChapter[]> {
+  return call<PlayerChapter[]>('player_get_chapters');
+}
+
+/** 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。 */
+export function playerPreviewFrame(timeSeconds: number): Promise<string> {
+  return call<string>('player_preview_frame', { timeSeconds });
+}
+
+export function listSystemFonts(): Promise<string[]> {
+  return call<string[]>('list_system_fonts');
+}
+
 /** 批量取已缓存的封面（key = itemId）；缺的会在后台补齐并发事件。 */
 export function itemCovers(ids: string[]): Promise<Record<string, string>> {
   return call<Record<string, string>>('item_covers', { ids });
@@ -338,6 +638,27 @@ export function setProgress(
   watchedSeconds: number,
 ): Promise<ProgressRow> {
   return call<ProgressRow>('set_progress', { itemId, episode, watchedSeconds });
+}
+
+export interface PlayHistoryRow {
+  itemId: string;
+  itemTitle: string;
+  itemKind: ItemKind;
+  episode: number;
+  fileName: string;
+  special: boolean;
+  specialIndex: number | null;
+  /** `watching`（观看中）或 `watched`（已看完）。 */
+  status: 'watching' | 'watched';
+  watchedSeconds: number;
+  completed: boolean;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** 最近播放历史（每个条目每集一条，按最近播放时间倒序）。 */
+export function listPlayHistory(limit?: number): Promise<PlayHistoryRow[]> {
+  return call<PlayHistoryRow[]>('list_play_history', { limit: limit ?? null });
 }
 
 // ---- M3 同步 ----
@@ -597,7 +918,7 @@ export interface ImportReport {
 /** 导入拖进窗口的目录 / zip；返回逐项结果。 */
 /** 拖入前的落点候选：识别出的类型 + 可选资源目录。 */
 export interface ImportTargets {
-  kind: 'anime' | 'game' | null;
+  kind: 'anime' | 'game' | 'video' | null;
   roots: ResourceRoot[];
 }
 
@@ -941,7 +1262,7 @@ export interface CategoryDirNode {
 export interface CategoryDirRoot {
   rootPath: string;
   rootLabel: string;
-  kind: 'anime' | 'game';
+  kind: 'anime' | 'game' | 'video';
   /** 根目录本身作为一级分类节点（depth 为 1）。 */
   node: CategoryDirNode;
 }

@@ -9,6 +9,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 mod logging;
+#[cfg(windows)]
+mod render_host;
 
 /// 把主窗口显示出来并置前。托盘左键、托盘菜单都走这里。
 fn show_main_window(app: &AppHandle) {
@@ -25,6 +27,65 @@ fn show_main_window(app: &AppHandle) {
     if let Err(err) = window.set_focus() {
         tracing::warn!(error = %err, "聚焦主窗口失败");
     }
+}
+
+/// 锁定 / 解除主窗口宽高比（「锁定窗口比例」填充方式使用）。
+///
+/// `ratio = Some(aspect)` 时在 `WM_SIZING` 里约束拖动缩放的比例，并把当前窗口（非全屏）
+/// 调整到视频比例；`None` 时恢复自由缩放。
+#[tauri::command]
+async fn player_set_aspect_lock(app: AppHandle, ratio: Option<f64>) -> Result<(), String> {
+    let ratio = ratio.filter(|value| value.is_finite() && (0.2..=5.0).contains(value));
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    {
+        window
+            .run_on_main_thread(move || render_host::set_aspect_lock(ratio))
+            .map_err(|err| format!("设置窗口比例锁定失败：{err}"))?;
+    }
+    if let Some(ratio) = ratio {
+        if window.is_fullscreen().unwrap_or(false) {
+            return Ok(());
+        }
+        if let Ok(size) = window.inner_size() {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let min_width = 1024.0 * scale;
+            let min_height = 680.0 * scale;
+            let mut width = f64::from(size.width.max(1));
+            let mut height = width / ratio;
+            if height < min_height {
+                height = min_height;
+                width = height * ratio;
+            }
+            if width < min_width {
+                width = min_width;
+                height = width / ratio;
+            }
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let monitor_size = monitor.size();
+                let max_width = f64::from(monitor_size.width) * 0.94;
+                let max_height = f64::from(monitor_size.height) * 0.90;
+                if width > max_width {
+                    width = max_width;
+                    height = width / ratio;
+                }
+                if height > max_height {
+                    height = max_height;
+                    width = height * ratio;
+                }
+            }
+            let next_width = width.round().max(1.0) as u32;
+            let next_height = height.round().max(1.0) as u32;
+            if (next_width, next_height) != (size.width, size.height) {
+                window
+                    .set_size(tauri::PhysicalSize::new(next_width, next_height))
+                    .map_err(|err| format!("调整窗口到视频比例失败：{err}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 首次隐藏到托盘时的系统通知。失败不影响主流程。
@@ -98,6 +159,11 @@ fn exe_dir() -> std::path::PathBuf {
 }
 
 fn main() {
+    // WebView2 Composition Hosting：必须在创建主窗口/WebView2 之前启用 patched wry 的 composition 路径。
+    // 透明窗口 + WebView2 RootVisualTarget + 视频 visual 同窗合成，见 render_host.rs。
+    #[cfg(windows)]
+    std::env::set_var("WRY_COMPOSITION", "1");
+
     // 日志在拿到 Tauri 路径之前就要可用，所以先按 exe 位置解析目录：
     // release 优先 `<exe>\data`（便携，整目录可搬走），不可写时回退用户目录。
     let dirs = app_services::app_dirs::AppDirs::resolve(&exe_dir());
@@ -111,7 +177,7 @@ fn main() {
         "应用启动"
     );
 
-    let result = tauri::Builder::default()
+    let app_result = tauri::Builder::default()
         // 单实例插件必须是第一个注册的：第二次启动时它会在已有实例里回调，
         // 然后把新进程关掉。没有它，留驻托盘期间双击 exe 就会开出第二个进程抢同一个库。
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -155,6 +221,25 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| std::io::Error::other("找不到主窗口"))?;
+
+            // 内嵌播放器：在 UI 线程预先初始化 libmpv 并把渲染器挂到主窗口的 Composition 树上。
+            // DLL 缺失/初始化失败只告警不阻止启动：外部播放器模式仍可正常使用。
+            #[cfg(windows)]
+            match services.ensure_embedded_engine() {
+                Ok(engine) => match window.hwnd() {
+                    Ok(hwnd) => {
+                        if let Err(err) = render_host::attach(&engine, hwnd.0 as isize) {
+                            tracing::warn!(error = %err, "挂载内嵌视频渲染器失败");
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err, "读取主窗口句柄失败，跳过渲染器挂载"),
+                },
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "初始化内嵌 libmpv 引擎失败，内嵌模式将不可用（外部播放器不受影响）"
+                ),
+            }
+
             let closing_window = window.clone();
             let close_handle = app.handle().clone();
             window.on_window_event(move |event| {
@@ -194,6 +279,29 @@ fn main() {
             commands::active_sessions,
             commands::play_episode,
             commands::play_next_episode,
+            commands::player_open,
+            commands::player_play,
+            commands::player_pause,
+            commands::player_stop,
+            commands::player_seek,
+            commands::player_set_volume,
+            commands::player_set_mute,
+            commands::player_set_speed,
+            commands::player_get_state,
+            commands::player_get_tracks,
+            commands::player_select_track,
+            commands::player_add_subtitle,
+            commands::player_next,
+            commands::player_previous,
+            commands::player_fullscreen,
+            player_set_aspect_lock,
+            commands::get_player_settings,
+            commands::save_player_settings,
+            commands::reset_player_settings,
+            commands::player_get_stats,
+            commands::player_get_chapters,
+            commands::player_preview_frame,
+            commands::list_system_fonts,
             commands::item_cover,
             commands::item_covers,
             commands::import_drop,
@@ -202,7 +310,17 @@ fn main() {
             commands::import_category_dirs,
             commands::prune_resource_roots,
             commands::list_progress,
+            commands::get_file_metadata,
+            commands::item_episode_titles,
+            commands::item_file_thumbnail,
+            commands::get_file_view_config,
+            commands::get_item_auto_next,
+            commands::probe_item_files,
+            commands::save_file_view_config,
+            commands::set_item_auto_next,
+            commands::set_item_cover_image,
             commands::set_progress,
+            commands::list_play_history,
             commands::set_collection,
             commands::list_sync_queue,
             commands::sync_stats,
@@ -272,10 +390,24 @@ fn main() {
             commands::category_cover_preview,
             commands::ui_ready,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = result {
-        tracing::error!(error = %err, "应用退出（异常）");
-        eprintln!("应用启动失败：{err}");
+    match app_result {
+        Ok(app) => app.run(|handle, event| {
+            // 所有退出路径（托盘退出、直接关窗且未留驻、系统退出）统一落盘进度并释放内嵌播放器。
+            if let tauri::RunEvent::Exit = event {
+                // 先释放 UI 线程上的渲染器（停止 mpv 输出并移除视频 visual），再收尾播放会话与引擎 shutdown；
+                // 顺序反了会让引擎因为 render context 仍挂载而拒绝销毁。
+                #[cfg(windows)]
+                render_host::detach();
+                if let Some(services) = handle.try_state::<Arc<Services>>() {
+                    services.flush_before_exit();
+                }
+            }
+        }),
+        Err(err) => {
+            tracing::error!(error = %err, "应用启动失败");
+            eprintln!("应用启动失败：{err}");
+        }
     }
 }

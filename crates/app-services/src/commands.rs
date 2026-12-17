@@ -3,21 +3,23 @@ use std::sync::Arc;
 use launcher::RunningGame;
 use library_core::model::{ItemKind, NsfwState};
 use player_adapter::{ActiveSession, PlayingSession};
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::dirs;
 use crate::dto::{
     AccountDto, AppFolderDto, AutoMatchReportDto, BangumiStatusDto, BatchDeleteDto,
     BatchRefreshDto, CacheClearDto, CacheStatsDto, CategoryDirRootDto, CategoryDto,
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
-    DirListingDto, FileEntryDto, GameStatusDto, ImportReportDto, ImportTargetsDto,
-    ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto, NsfwRescanDto,
-    PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto, PullReportDto,
-    PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    DirListingDto, EpisodeTitleDto, FileEntryDto, FileMetadataDto, GameStatusDto, ImportReportDto,
+    ImportTargetsDto, ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MetadataCacheDto,
+    NsfwRescanDto, PlayHistoryDto, PlayerChapterDto, PlayerStateDto, PlayerStatsDto,
+    PlayerTrackDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto, ProgressDto,
+    PullReportDto, PushReportDto, ResolveReportDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
     SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
 use crate::error::{ApiResult, AppError};
 use crate::logs::LogInfoDto;
+use crate::player_settings::{PlayerSettings, PlayerSettingsUpdate};
 use crate::services::Services;
 use crate::settings::{BangumiConfigInput, SettingsInput};
 
@@ -186,6 +188,203 @@ pub async fn play_next_episode(
     run_blocking(move || services.play_next_episode(&item_id, episode)).await
 }
 
+// ---- 统一播放器命令（阶段三：内嵌 libmpv / 外部播放器兼容） ----
+
+/// 打开条目内指定文件播放（按设置选择内嵌 / 外部 / 系统默认播放器）。
+#[tauri::command]
+pub async fn player_open(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    file_name: String,
+) -> ApiResult<PlayingSession> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_open(&item_id, &file_name)).await
+}
+
+#[tauri::command]
+pub async fn player_play(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_play()).await
+}
+
+#[tauri::command]
+pub async fn player_pause(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_pause()).await
+}
+
+#[tauri::command]
+pub async fn player_stop(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_stop()).await
+}
+
+#[tauri::command]
+pub async fn player_seek(
+    services: State<'_, Arc<Services>>,
+    seconds: f64,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_seek(seconds)).await
+}
+
+#[tauri::command]
+pub async fn player_set_volume(
+    services: State<'_, Arc<Services>>,
+    volume: f64,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_set_volume(volume)).await
+}
+
+#[tauri::command]
+pub async fn player_set_mute(
+    services: State<'_, Arc<Services>>,
+    muted: bool,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_set_mute(muted)).await
+}
+
+#[tauri::command]
+pub async fn player_set_speed(
+    services: State<'_, Arc<Services>>,
+    speed: f64,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_set_speed(speed)).await
+}
+
+#[tauri::command]
+pub async fn player_get_state(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_state()).await
+}
+
+#[tauri::command]
+pub async fn player_get_tracks(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Vec<PlayerTrackDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_tracks()).await
+}
+
+#[tauri::command]
+pub async fn player_select_track(
+    services: State<'_, Arc<Services>>,
+    kind: String,
+    track_id: Option<i64>,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_select_track(&kind, track_id)).await
+}
+
+#[tauri::command]
+pub async fn player_add_subtitle(
+    services: State<'_, Arc<Services>>,
+    path: String,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_add_subtitle(&path)).await
+}
+
+/// 下一集；省略 itemId/episode 时以当前活动会话为准。
+#[tauri::command]
+pub async fn player_next(
+    services: State<'_, Arc<Services>>,
+    item_id: Option<String>,
+    episode: Option<u32>,
+) -> ApiResult<Option<PlayingSession>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_next(item_id.as_deref(), episode)).await
+}
+
+/// 上一集；省略 itemId/episode 时以当前活动会话为准。
+#[tauri::command]
+pub async fn player_previous(
+    services: State<'_, Arc<Services>>,
+    item_id: Option<String>,
+    episode: Option<u32>,
+) -> ApiResult<Option<PlayingSession>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_previous(item_id.as_deref(), episode)).await
+}
+
+/// 切换内嵌播放器全屏标记并同步主窗口全屏状态。
+#[tauri::command]
+pub async fn player_fullscreen(
+    app: tauri::AppHandle,
+    services: State<'_, Arc<Services>>,
+    enabled: bool,
+) -> ApiResult<PlayerStateDto> {
+    let services = Arc::clone(services.inner());
+    let state = run_blocking(move || services.player_fullscreen(enabled)).await?;
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .set_fullscreen(enabled)
+            .map_err(|err| AppError::Internal(format!("切换窗口全屏失败：{err}")))?;
+    }
+    Ok(state)
+}
+
+/// 读取独立播放器设置中心配置（播放器设置持久化在 app_settings）。
+#[tauri::command]
+pub async fn get_player_settings(services: State<'_, Arc<Services>>) -> ApiResult<PlayerSettings> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_player_settings()).await
+}
+
+/// 保存播放器设置并即时应用到内嵌播放器（返回需要重新初始化才生效的提示）。
+#[tauri::command]
+pub async fn save_player_settings(
+    services: State<'_, Arc<Services>>,
+    settings: PlayerSettings,
+) -> ApiResult<PlayerSettingsUpdate> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.save_player_settings(settings)).await
+}
+
+/// 恢复播放器设置默认值。
+#[tauri::command]
+pub async fn reset_player_settings(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<PlayerSettingsUpdate> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.reset_player_settings()).await
+}
+
+/// 播放性能监控快照（FPS / 分辨率 / 编码 / 缓存）。
+#[tauri::command]
+pub async fn player_get_stats(services: State<'_, Arc<Services>>) -> ApiResult<PlayerStatsDto> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_stats()).await
+}
+
+/// 当前媒体文件的章节列表（进度条刻度与左上角 OSD 使用）。
+#[tauri::command]
+pub async fn player_get_chapters(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Vec<PlayerChapterDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_get_chapters()).await
+}
+
+/// 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。
+#[tauri::command]
+pub async fn player_preview_frame(
+    services: State<'_, Arc<Services>>,
+    time_seconds: f64,
+) -> ApiResult<String> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_preview_frame(time_seconds)).await
+}
+
+/// 扫描系统已安装字体列表（播放器设置中心「字幕字体」下拉选择）。
+#[tauri::command]
+pub async fn list_system_fonts() -> ApiResult<Vec<String>> {
+    run_blocking(|| Ok(crate::player_settings::list_system_fonts())).await
+}
+
 /// 批量取已缓存的封面（data URL，key = itemId），并触发后台补齐缺失项。
 #[tauri::command]
 pub async fn item_covers(
@@ -238,6 +437,109 @@ pub async fn set_progress(
 ) -> ApiResult<ProgressDto> {
     let services = Arc::clone(services.inner());
     run_blocking(move || services.set_progress(&item_id, episode, watched_seconds)).await
+}
+
+/// 保存本地视频自定义封面（base64 图片字节），返回新的封面 data URL。
+#[tauri::command]
+pub async fn set_item_cover_image(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    file_name: String,
+    data: String,
+) -> ApiResult<String> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.set_item_cover_image(&item_id, &file_name, &data)).await
+}
+
+/// Bangumi 剧集标题（封面模式卡片标题；未绑定/本地视频返回空数组）。
+#[tauri::command]
+pub async fn item_episode_titles(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<EpisodeTitleDto>> {
+    let services = Arc::clone(services.inner());
+    services.item_episode_titles(&item_id).await
+}
+
+/// 文件封面缩略图（JPEG data URL，首次生成后缓存）。
+#[tauri::command]
+pub async fn item_file_thumbnail(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    file_name: String,
+) -> ApiResult<Option<String>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.item_file_thumbnail(&item_id, &file_name)).await
+}
+
+/// 读取已缓存的条目文件元数据（不触发探测）。
+#[tauri::command]
+pub async fn get_file_metadata(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<FileMetadataDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_file_metadata(&item_id)).await
+}
+
+/// 后台补齐条目内缺失/过期的文件元数据并返回全部缓存结果。
+#[tauri::command]
+pub async fn probe_item_files(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<Vec<FileMetadataDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.probe_item_files(&item_id)).await
+}
+
+/// 读取条目文件清单视图配置（表头显隐/顺序/排序）。
+#[tauri::command]
+pub async fn get_file_view_config(
+    services: State<'_, Arc<Services>>,
+) -> ApiResult<Option<serde_json::Value>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.get_file_view_config()).await
+}
+
+/// 保存条目文件清单视图配置到当前条目库。
+#[tauri::command]
+pub async fn save_file_view_config(
+    services: State<'_, Arc<Services>>,
+    config: serde_json::Value,
+) -> ApiResult<()> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.save_file_view_config(&config)).await
+}
+
+/// 条目级自动连播开关（生效值；未显式设置时动画默认开、本地视频默认关）。
+#[tauri::command]
+pub async fn get_item_auto_next(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+) -> ApiResult<bool> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.item_auto_next_enabled(&item_id)).await
+}
+
+/// 设置条目级自动连播开关（持久化在条目库中，只影响当前条目）。
+#[tauri::command]
+pub async fn set_item_auto_next(
+    services: State<'_, Arc<Services>>,
+    item_id: String,
+    enabled: bool,
+) -> ApiResult<bool> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.set_item_auto_next(&item_id, enabled)).await
+}
+
+/// 最近播放历史（每个条目每集一条，位置与完成状态取自进度）。
+#[tauri::command]
+pub async fn list_play_history(
+    services: State<'_, Arc<Services>>,
+    limit: Option<u32>,
+) -> ApiResult<Vec<PlayHistoryDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.list_play_history(limit)).await
 }
 
 // ---- M3 同步 ----

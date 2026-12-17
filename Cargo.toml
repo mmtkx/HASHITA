@@ -5,6 +5,7 @@ members = [
     "crates/library-core",
     "crates/scanner-anime",
     "crates/scanner-game",
+    "crates/scanner-video",
     "crates/launcher",
     "crates/player-adapter",
     "crates/bangumi-sync",
@@ -12,10 +13,17 @@ members = [
     "crates/app-services",
 ]
 # plugins 下的示例插件是独立的 wasm 产物，不参与主工作区构建。
-exclude = ["plugins"]
+# vendor/wry 是打通的 WebView2 Composition Hosting 补丁源码，作为 path 依赖参与构建但不是工作区成员，
+# 避免 cargo fmt/clippy/test --workspace 把第三方 crate 一并纳入。
+exclude = ["plugins", "vendor/wry"]
+
+# WebView2 Composition Hosting 需要 patched wry（0.57.1，新增 webview2/composition.rs）；
+# Tauri 核心 crate 保持不变，仅替换 wry 依赖。
+[patch.crates-io]
+wry = { path = "vendor/wry" }
 
 [workspace.package]
-version = "0.0.8"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
@@ -24,6 +32,7 @@ rust-version = "1.95"
 library-core = { path = "crates/library-core" }
 scanner-anime = { path = "crates/scanner-anime" }
 scanner-game = { path = "crates/scanner-game" }
+scanner-video = { path = "crates/scanner-video" }
 launcher = { path = "crates/launcher" }
 player-adapter = { path = "crates/player-adapter" }
 bangumi-sync = { path = "crates/bangumi-sync" }
@@ -45,6 +54,8 @@ tauri-build = { version = "2.7", features = [] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 进度条预览帧以 data URL 返回前端，编码 JPEG 字节用。
+base64 = "0.23"
 rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 walkdir = "2"

@@ -16,6 +16,8 @@ use crate::error::{PlayerError, Result};
 const DEFAULT_TICK: Duration = Duration::from_secs(1);
 
 struct TrackedSession {
+    /// 创建会话时的后端快照：切换播放模式不影响仍在运行的旧会话收尾。
+    backend: Arc<dyn PlayerBackend>,
     item_id: String,
     episode: u32,
     file_name: String,
@@ -30,6 +32,8 @@ struct TrackedSession {
     last_reported: Option<u64>,
     /// 上一次写进数据库的进度值，未变化时跳过写库与事件。
     last_written: Option<u64>,
+    /// 最近一次 seek / 手动校正的目标；引擎异步执行期间忽略旧的上报位置，避免写回旧值。
+    pending_seek: Option<(Instant, u64)>,
 }
 
 /// 决定这一轮写入的进度值（会话仍在运行）。
@@ -49,6 +53,27 @@ fn resolve_position(
         Some(position) if position < start_seconds && elapsed_seconds < 3 => start_seconds,
         Some(position) => position,
         None => start_seconds.saturating_add(elapsed_seconds),
+    }
+}
+
+/// 引擎的 seek 是异步的：目标生效前它可能仍上报旧位置。
+///
+/// 在目标附近（±2 秒）或 3 秒宽限期内忽略上报值，退回以目标为基线的估算，
+/// 避免手动校正 / seek 刚写入的值被旧位置覆盖；达到目标或超时后恢复正常读取。
+fn settle_pending_seek(
+    pending: Option<(Instant, u64)>,
+    reported: Option<u64>,
+) -> (Option<u64>, Option<(Instant, u64)>) {
+    let Some((at, target)) = pending else {
+        return (reported, None);
+    };
+    let reached = reported
+        .map(|position| position.abs_diff(target) <= 2)
+        .unwrap_or(false);
+    if reached || at.elapsed() >= Duration::from_secs(3) {
+        (reported, None)
+    } else {
+        (None, Some((at, target)))
     }
 }
 
@@ -82,6 +107,7 @@ fn finalize_position(
 /// 轮询时对会话做的只读快照，避免持锁访问进程表。
 struct SessionSnapshot {
     pid: u32,
+    backend: Arc<dyn PlayerBackend>,
     item_id: String,
     episode: u32,
     file_name: String,
@@ -93,6 +119,7 @@ struct SessionSnapshot {
     resume_applied: bool,
     last_reported: Option<u64>,
     last_written: Option<u64>,
+    pending_seek: Option<(Instant, u64)>,
 }
 
 /// 播放门面：启动播放器 → 会话计时 → 周期写入 progress → 结束时收尾并广播事件。
@@ -161,7 +188,43 @@ impl Player {
         start_seconds: u64,
     ) -> Result<PlayingSession> {
         let backend = self.current_backend()?;
-        let pid = backend.play(uri, start_seconds)?;
+        let embedded = backend.is_embedded();
+
+        // 单会话后端（内嵌引擎）开新文件会替换当前会话：先取出旧会话并在新文件加载前
+        // 用旧引擎状态算出最终进度，避免旧进度被新文件的 0 秒状态覆盖或残留成双会话。
+        let replaced = match backend.single_session_pid() {
+            Some(reserved_pid) => {
+                let removed = {
+                    let mut guard = self
+                        .sessions
+                        .lock()
+                        .map_err(|_| PlayerError::LockPoisoned)?;
+                    guard.remove(&reserved_pid)
+                };
+                removed.map(|old| {
+                    let elapsed = old.started.elapsed().as_secs();
+                    let reported = old.backend.get_position(reserved_pid).ok().flatten();
+                    let position = if old.backend.session_alive(reserved_pid) {
+                        resolve_position(old.start_seconds, elapsed, reported, old.last_reported)
+                    } else {
+                        finalize_position(old.start_seconds, elapsed, reported, old.last_reported)
+                    };
+                    (old, position)
+                })
+            }
+            None => None,
+        };
+
+        let pid = match backend.play(uri, start_seconds) {
+            Ok(pid) => pid,
+            Err(err) => {
+                if let Some((old, position)) = replaced {
+                    self.finalize_replaced_session(old, position, "error");
+                }
+                return Err(err);
+            }
+        };
+
         // 传了起点不代表播放器真的跳过去了（模板没 {seconds}、或系统默认播放器不支持）。
         let resume_applied = start_seconds > 0 && backend.resume_applied();
         let started_at = library_core::time::now_iso8601();
@@ -174,6 +237,7 @@ impl Player {
             guard.insert(
                 pid,
                 TrackedSession {
+                    backend: Arc::clone(&backend),
                     item_id: item_id.to_owned(),
                     episode,
                     file_name: file_name.to_owned(),
@@ -185,8 +249,13 @@ impl Player {
                     last_reported: None,
                     // play() 已经把起点写进库，这里同步记录，避免下一轮重复写。
                     last_written: Some(start_seconds),
+                    pending_seek: None,
                 },
             );
+        }
+
+        if let Some((old, position)) = replaced {
+            self.finalize_replaced_session(old, position, "switch");
         }
 
         self.bus.publish(AppEvent::PlayerSessionStarted {
@@ -194,6 +263,7 @@ impl Player {
             episode,
             file_name: file_name.to_owned(),
             pid,
+            embedded,
         });
         // 写回起点：新集创建 0 秒记录，已有进度的集保持原值（不会被清零）。
         self.write_progress(item_id, episode, start_seconds);
@@ -204,6 +274,7 @@ impl Player {
             file = file_name,
             start_seconds,
             resume_applied,
+            embedded,
             "播放会话开始"
         );
 
@@ -219,10 +290,39 @@ impl Player {
         })
     }
 
-    /// 手动校正进度时调用：把运行中会话的起点重置为校正值。
+    /// 收尾被替换掉的旧会话：写最终进度并广播结束事件（原因固定为 switch，前端不触发自动连播）。
+    fn finalize_replaced_session(&self, old: TrackedSession, position: u64, reason: &str) {
+        if progress_changed(old.last_written, position) {
+            self.write_progress(&old.item_id, old.episode, position);
+        }
+        let embedded = old.backend.is_embedded();
+        self.bus.publish(AppEvent::PlayerSessionFinished {
+            item_id: old.item_id.clone(),
+            episode: old.episode,
+            watched_seconds: position,
+            embedded,
+        });
+        self.bus.publish(AppEvent::PlayerPlaybackFinished {
+            item_id: old.item_id,
+            episode: old.episode,
+            watched_seconds: position,
+            reason: reason.to_owned(),
+            embedded,
+        });
+        tracing::info!(
+            episode = old.episode,
+            position,
+            reason,
+            embedded,
+            "旧播放会话已收尾"
+        );
+    }
+
+    /// 手动校正进度或显式 seek 后调用：把运行中会话的基线重置到目标位置。
     ///
-    /// 否则下一轮轮询会用「旧起点 + 时长」把用户刚改的值覆盖掉。
+    /// 否则下一轮轮询会用「旧起点 + 时长」或引擎里尚未刷新的旧位置把校正值覆盖掉。
     pub fn rebase(&self, item_id: &str, episode: u32, seconds: u64) -> Result<()> {
+        let now = Instant::now();
         let mut guard = self
             .sessions
             .lock()
@@ -230,14 +330,15 @@ impl Player {
         for session in guard.values_mut() {
             if session.item_id == item_id && session.episode == episode {
                 session.start_seconds = seconds;
-                session.started = Instant::now();
+                session.started = now;
+                session.last_reported = None;
+                session.pending_seek = Some((now, seconds));
             }
         }
         Ok(())
     }
 
     pub fn active(&self) -> Result<Vec<ActiveSession>> {
-        let backend = self.current_backend()?;
         let snapshot: Vec<SessionSnapshot> = {
             let guard = self
                 .sessions
@@ -247,6 +348,7 @@ impl Player {
                 .iter()
                 .map(|(pid, session)| SessionSnapshot {
                     pid: *pid,
+                    backend: Arc::clone(&session.backend),
                     item_id: session.item_id.clone(),
                     episode: session.episode,
                     file_name: session.file_name.clone(),
@@ -257,6 +359,7 @@ impl Player {
                     resume_applied: session.resume_applied,
                     last_reported: session.last_reported,
                     last_written: session.last_written,
+                    pending_seek: session.pending_seek,
                 })
                 .collect()
         };
@@ -264,7 +367,7 @@ impl Player {
         let mut sessions: Vec<ActiveSession> = snapshot
             .into_iter()
             .map(|session| {
-                let reported = backend.get_position(session.pid).ok().flatten();
+                let reported = session.backend.get_position(session.pid).ok().flatten();
                 ActiveSession {
                     item_id: session.item_id,
                     episode: session.episode,
@@ -287,12 +390,6 @@ impl Player {
 
     /// 轮询一次：存活会话推进进度，已退出的会话写最终进度并广播结束事件。
     pub fn check_once(&self) -> Result<Vec<PlayingSession>> {
-        let backend = self.current_backend()?;
-        let Some(table) = process_table() else {
-            tracing::warn!("无法获取进程表，跳过本轮播放会话检查");
-            return Ok(Vec::new());
-        };
-
         let snapshot: Vec<SessionSnapshot> = {
             let guard = self
                 .sessions
@@ -302,6 +399,7 @@ impl Player {
                 .iter()
                 .map(|(pid, session)| SessionSnapshot {
                     pid: *pid,
+                    backend: Arc::clone(&session.backend),
                     item_id: session.item_id.clone(),
                     episode: session.episode,
                     file_name: session.file_name.clone(),
@@ -312,14 +410,32 @@ impl Player {
                     resume_applied: session.resume_applied,
                     last_reported: session.last_reported,
                     last_written: session.last_written,
+                    pending_seek: session.pending_seek,
                 })
                 .collect()
+        };
+
+        // 只有存在外部进程后端会话时才需要进程表；纯内嵌会话不依赖系统进程表。
+        let needs_process_table = snapshot
+            .iter()
+            .any(|session| session.backend.uses_process_liveness());
+        let table = if needs_process_table {
+            match process_table() {
+                Some(table) => table,
+                None => {
+                    tracing::warn!("无法获取进程表，跳过本轮播放会话检查");
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            HashMap::new()
         };
 
         let mut finished = Vec::new();
         for session in snapshot {
             let SessionSnapshot {
                 pid,
+                backend,
                 item_id,
                 episode,
                 file_name,
@@ -330,9 +446,16 @@ impl Player {
                 resume_applied,
                 last_reported,
                 last_written,
+                pending_seek,
             } = session;
-            let alive = table.contains_key(&pid);
-            let reported = backend.get_position(pid).ok().flatten();
+            let alive = if backend.uses_process_liveness() {
+                table.contains_key(&pid)
+            } else {
+                backend.session_alive(pid)
+            };
+            let embedded = backend.is_embedded();
+            let raw_reported = backend.get_position(pid).ok().flatten();
+            let (reported, pending_seek) = settle_pending_seek(pending_seek, raw_reported);
             let position = if alive {
                 resolve_position(start_seconds, elapsed_seconds, reported, last_reported)
             } else {
@@ -346,12 +469,13 @@ impl Player {
             }
 
             if alive {
-                if reported.is_some() || changed {
+                if reported.is_some() || changed || pending_seek.is_none() {
                     let mut guard = self
                         .sessions
                         .lock()
                         .map_err(|_| PlayerError::LockPoisoned)?;
                     if let Some(tracked) = guard.get_mut(&pid) {
+                        tracked.pending_seek = pending_seek;
                         if let Some(reported) = reported {
                             tracked.last_reported = Some(reported);
                         }
@@ -365,6 +489,7 @@ impl Player {
                         item_id: item_id.clone(),
                         episode,
                         watched_seconds: position,
+                        embedded,
                     });
                 }
                 continue;
@@ -377,16 +502,46 @@ impl Player {
                     .map_err(|_| PlayerError::LockPoisoned)?;
                 guard.remove(&pid);
             }
+            let reason = if embedded {
+                backend.finish_reason(pid).to_owned()
+            } else {
+                "process_exited".to_owned()
+            };
+            // 真正播到结尾才算「完成」：已完成的一集下次从头重播，同时作为可同步的完成事件。
+            // 中途停止 / 切换 / 错误只保留进度，不置完成标记。
+            if reason == "eof" {
+                if let Err(err) =
+                    self.progress
+                        .mark_completed(&item_id, episode, ProgressSource::Local)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        item = %item_id,
+                        episode,
+                        "标记单集播放完成失败"
+                    );
+                }
+            }
             self.bus.publish(AppEvent::PlayerSessionFinished {
                 item_id: item_id.clone(),
                 episode,
                 watched_seconds: position,
+                embedded,
+            });
+            self.bus.publish(AppEvent::PlayerPlaybackFinished {
+                item_id: item_id.clone(),
+                episode,
+                watched_seconds: position,
+                reason: reason.clone(),
+                embedded,
             });
             tracing::info!(
                 item = %item_id,
                 episode,
                 pid,
                 position,
+                reason = %reason,
+                embedded,
                 "播放会话结束"
             );
             finished.push(PlayingSession {
@@ -690,6 +845,36 @@ mod tests {
         assert!(
             stored.watched_seconds >= 900,
             "播放中的校正不应被覆盖：{stored:?}"
+        );
+        std::fs::remove_file(media).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebase_ignores_stale_reported_position_until_target_applied() {
+        // 引擎异步 seek：手动校正到 100 秒后，引擎在生效前仍上报旧位置 300 秒。
+        let (player, progress, id, _backend) = setup_with(FakeBackend::new(5, Some(300)));
+        let media = temp_media("rebase-stale.mkv");
+        progress
+            .upsert(&id, 1, 300, ProgressSource::Local)
+            .expect("seed");
+        player.play(&id, 1, "01.mkv", &media, 300).expect("play");
+
+        progress
+            .upsert(&id, 1, 100, ProgressSource::Local)
+            .expect("manual");
+        player.rebase(&id, 1, 100).expect("rebase");
+        player.check_once().expect("tick");
+
+        let stored = progress
+            .list_by_item(&id)
+            .expect("list")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(
+            stored.watched_seconds, 100,
+            "旧上报位置不应在 seek 生效前覆盖手动校正：{stored:?}"
         );
         std::fs::remove_file(media).ok();
     }

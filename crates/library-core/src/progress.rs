@@ -7,7 +7,7 @@ use crate::error::{CoreError, Result};
 use crate::model::{Progress, ProgressSource};
 use crate::time::now_iso8601;
 
-const COLUMNS: &str = "item_id, episode, watched_seconds, source, updated_at";
+const COLUMNS: &str = "item_id, episode, watched_seconds, source, updated_at, completed";
 
 /// 观看进度仓储。
 ///
@@ -23,6 +23,9 @@ pub trait ProgressRepository: Send + Sync {
     ) -> Result<Progress>;
 
     fn get(&self, item_id: &str, episode: u32, source: ProgressSource) -> Result<Option<Progress>>;
+
+    /// 标记某集已播放到结尾（EOF）；下一次写入进度（`upsert`）会自动清除该标记。
+    fn mark_completed(&self, item_id: &str, episode: u32, source: ProgressSource) -> Result<()>;
 
     fn list_by_item(&self, item_id: &str) -> Result<Vec<Progress>>;
 
@@ -50,6 +53,7 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<Progress> {
         watched_seconds: row.get(2)?,
         source: row.get(3)?,
         updated_at: row.get(4)?,
+        completed: row.get(5)?,
     })
 }
 
@@ -64,10 +68,12 @@ impl ProgressRepository for SqliteProgressRepository {
         let now = now_iso8601();
         self.db.with_conn(|conn| {
             let affected = conn.execute(
-                "INSERT INTO progress (item_id, episode, watched_seconds, source, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO progress (item_id, episode, watched_seconds, source, updated_at, completed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)
                  ON CONFLICT(item_id, episode, source)
-                 DO UPDATE SET watched_seconds = excluded.watched_seconds, updated_at = excluded.updated_at",
+                 DO UPDATE SET watched_seconds = excluded.watched_seconds,
+                               updated_at = excluded.updated_at,
+                               completed = 0",
                 params![
                     item_id,
                     episode as i64,
@@ -102,6 +108,20 @@ impl ProgressRepository for SqliteProgressRepository {
                     map_row,
                 )
                 .optional()?)
+        })
+    }
+
+    fn mark_completed(&self, item_id: &str, episode: u32, source: ProgressSource) -> Result<()> {
+        self.db.with_conn(|conn| {
+            let affected = conn.execute(
+                "UPDATE progress SET completed = 1
+                 WHERE item_id = ?1 AND episode = ?2 AND source = ?3",
+                params![item_id, episode as i64, source.as_str()],
+            )?;
+            if affected == 0 {
+                return Err(CoreError::ItemNotFound(format!("{item_id}#{episode}")));
+            }
+            Ok(())
         })
     }
 

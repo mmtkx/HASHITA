@@ -7,6 +7,7 @@ use library_core::settings::{keys, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiResult, AppError};
+use crate::player_settings::{normalize_player_settings, PlayerSettings};
 
 /// ADR-009 中的 `<AppName>`。
 pub const APP_NAME: &str = "HASHITA";
@@ -57,6 +58,35 @@ pub struct CachedAccount {
     pub avatar_url: Option<String>,
 }
 
+/// 播放方式。内部播放器用 `Embedded`；`External` 仍按 `player_path` 区分外部程序或系统默认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackMode {
+    External,
+    Embedded,
+}
+
+impl PlaybackMode {
+    /// 默认保持现有行为（外部/系统默认播放器），内嵌模式需显式启用。
+    pub const DEFAULT: Self = Self::External;
+
+    pub fn parse(raw: &str) -> ApiResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "embedded" => Ok(Self::Embedded),
+            "external" => Ok(Self::External),
+            other => Err(AppError::Validation(format!(
+                "播放方式只能是 embedded 或 external：{other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
 /// 设置页提交的输入。空字符串/null 表示「清除该配置」。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +99,9 @@ pub struct SettingsInput {
     pub metadata_cache_dir: Option<String>,
     pub player_path: Option<String>,
     pub player_args: Option<String>,
+    /// 播放方式：`embedded` / `external`；缺省/None 表示保留已保存值。
+    #[serde(default)]
+    pub playback_mode: Option<String>,
     pub plugins_dir: Option<String>,
     /// 关闭窗口时留驻托盘；缺省为 true（老前端不带该字段时保持默认行为）。
     #[serde(default = "default_close_to_tray")]
@@ -93,6 +126,7 @@ impl Default for SettingsInput {
             metadata_cache_dir: None,
             player_path: None,
             player_args: None,
+            playback_mode: None,
             plugins_dir: None,
             close_to_tray: default_close_to_tray(),
             hide_nsfw: default_close_to_tray(),
@@ -123,6 +157,8 @@ pub struct AppSettings {
     pub metadata_cache_dir_is_default: bool,
     pub player_path: Option<PathBuf>,
     pub player_args: Option<String>,
+    /// 播放方式；默认外部（兼容旧配置），设置里可切换为内嵌 libmpv。
+    pub playback_mode: PlaybackMode,
     pub bangumi_client_id: Option<String>,
     pub bangumi_client_secret: Option<String>,
     pub bangumi_redirect_uri: Option<String>,
@@ -163,6 +199,15 @@ impl SettingsService {
             store,
             default_metadata_dir,
         }
+    }
+
+    /// 读取/写入任意设置键（条目详情文件清单的表头偏好等 JSON 配置复用同一存储）。
+    pub fn get_raw_value(&self, key: &str) -> ApiResult<Option<String>> {
+        Ok(self.store.get(key)?)
+    }
+
+    pub fn set_raw_value(&self, key: &str, value: &str) -> ApiResult<()> {
+        Ok(self.store.set(key, value)?)
     }
 
     /// 读取多根列表：优先 JSON；缺失或损坏时回退到旧的两个单根键。
@@ -274,6 +319,16 @@ impl SettingsService {
             non_empty(self.store.get(keys::PLAYER_ARGS)?),
             player_path.as_deref(),
         );
+        let playback_mode = match non_empty(self.store.get(keys::PLAYBACK_MODE)?) {
+            Some(raw) => match PlaybackMode::parse(&raw) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    tracing::warn!(error = %err, value = %raw, "播放方式配置无效，回退为 external");
+                    PlaybackMode::DEFAULT
+                }
+            },
+            None => PlaybackMode::DEFAULT,
+        };
 
         Ok(AppSettings {
             anime_root,
@@ -283,6 +338,7 @@ impl SettingsService {
             metadata_cache_dir_is_default: is_default,
             player_path,
             player_args,
+            playback_mode,
             bangumi_client_id: non_empty(self.store.get(keys::BANGUMI_CLIENT_ID)?),
             bangumi_client_secret: non_empty(self.store.get(keys::BANGUMI_CLIENT_SECRET)?),
             bangumi_redirect_uri: non_empty(self.store.get(keys::BANGUMI_REDIRECT_URI)?),
@@ -298,6 +354,44 @@ impl SettingsService {
                 None => true,
             },
         })
+    }
+
+    /// 读取独立播放器设置；未保存或存储内容损坏时回退默认值。
+    pub fn load_player_settings(&self) -> ApiResult<PlayerSettings> {
+        let Some(raw) = self.store.get(keys::PLAYER_SETTINGS)? else {
+            return Ok(PlayerSettings::default());
+        };
+        if raw.trim().is_empty() {
+            return Ok(PlayerSettings::default());
+        }
+        let parsed: PlayerSettings = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(error = %err, "解析播放器设置失败，回退默认值");
+                return Ok(PlayerSettings::default());
+            }
+        };
+        match normalize_player_settings(parsed) {
+            Ok(settings) => Ok(settings),
+            Err(err) => {
+                tracing::warn!(error = %err, "播放器设置内容无效，回退默认值");
+                Ok(PlayerSettings::default())
+            }
+        }
+    }
+
+    /// 持久化已校验的播放器设置（整份 JSON 覆盖写入）。
+    pub fn store_player_settings(&self, settings: &PlayerSettings) -> ApiResult<()> {
+        let json = serde_json::to_string(settings)
+            .map_err(|err| AppError::Internal(format!("序列化播放器设置失败：{err}")))?;
+        self.store.set(keys::PLAYER_SETTINGS, &json)?;
+        Ok(())
+    }
+
+    /// 清除播放器设置（恢复默认时调用，下次读取得到默认值）。
+    pub fn clear_player_settings(&self) -> ApiResult<()> {
+        self.store.remove(keys::PLAYER_SETTINGS)?;
+        Ok(())
     }
 
     /// 快速切换「隐藏成人内容」。设置页整表单保存那条路径仍然照旧。
@@ -478,6 +572,11 @@ impl SettingsService {
 
     /// 保存设置。全部校验通过后才落库，避免出现「一半新一半旧」的配置。
     pub fn save(&self, input: &SettingsInput) -> ApiResult<AppSettings> {
+        // ---- 第一阶段：只做校验，不写库也不建目录（自动保存时可能收到暂时无效的输入） ----
+        let playback_mode = match input.playback_mode.as_deref() {
+            Some(raw) => Some(PlaybackMode::parse(raw)?),
+            None => None,
+        };
         // 多根列表优先；老前端只传单根时按单根转换成列表（并允许两根本身嵌套）。
         let resource_roots = match &input.resource_roots {
             Some(list) => validate_roots(list)?,
@@ -499,50 +598,8 @@ impl SettingsService {
             }
         };
 
-        let cache_dir = match non_empty(input.metadata_cache_dir.clone()) {
-            Some(raw) => {
-                let path = PathBuf::from(raw);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    return Err(AppError::Core(library_core::CoreError::PathUnavailable {
-                        path,
-                        reason: err.to_string(),
-                    }));
-                }
-                Some(path)
-            }
-            None => None,
-        };
-
-        let plugins_dir = match non_empty(input.plugins_dir.clone()) {
-            Some(raw) => {
-                let path = PathBuf::from(raw);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    return Err(AppError::Core(library_core::CoreError::PathUnavailable {
-                        path,
-                        reason: err.to_string(),
-                    }));
-                }
-                Some(path)
-            }
-            None => None,
-        };
-
-        // 多根列表落库；同时把两种类型的第一条写回旧键，保持老调用方可读。
-        let roots_json = serde_json::to_string(&resource_roots)
-            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
-        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
-        let first_anime = resource_roots
-            .iter()
-            .find(|root| root.kind == ItemKind::Anime)
-            .map(|root| root.path.clone());
-        let first_game = resource_roots
-            .iter()
-            .find(|root| root.kind == ItemKind::Game)
-            .map(|root| root.path.clone());
-        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
-        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
-        write_optional(&*self.store, keys::METADATA_CACHE_DIR, cache_dir.as_deref())?;
-        write_optional(&*self.store, keys::PLUGINS_DIR, plugins_dir.as_deref())?;
+        let cache_dir = non_empty(input.metadata_cache_dir.clone()).map(PathBuf::from);
+        let plugins_dir = non_empty(input.plugins_dir.clone()).map(PathBuf::from);
 
         let player_path = match non_empty(input.player_path.clone()) {
             Some(raw) => {
@@ -562,6 +619,36 @@ impl SettingsService {
             }
             None => None,
         };
+
+        // 自定义目录在写入前创建；创建失败同样不落库。
+        for dir in [cache_dir.as_ref(), plugins_dir.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                return Err(AppError::Core(library_core::CoreError::PathUnavailable {
+                    path: dir.clone(),
+                    reason: err.to_string(),
+                }));
+            }
+        }
+
+        // ---- 第二阶段：校验全部通过后再落库 ----
+        let roots_json = serde_json::to_string(&resource_roots)
+            .map_err(|err| AppError::Internal(format!("序列化资源根目录失败：{err}")))?;
+        self.store.set(keys::RESOURCE_ROOTS, &roots_json)?;
+        let first_anime = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Anime)
+            .map(|root| root.path.clone());
+        let first_game = resource_roots
+            .iter()
+            .find(|root| root.kind == ItemKind::Game)
+            .map(|root| root.path.clone());
+        write_optional(&*self.store, keys::ANIME_ROOT, first_anime.as_deref())?;
+        write_optional(&*self.store, keys::GAME_ROOT, first_game.as_deref())?;
+        write_optional(&*self.store, keys::METADATA_CACHE_DIR, cache_dir.as_deref())?;
+        write_optional(&*self.store, keys::PLUGINS_DIR, plugins_dir.as_deref())?;
         write_optional(&*self.store, keys::PLAYER_PATH, player_path.as_deref())?;
 
         // 参数模板：trim 后为空表示「恢复默认」，此时不下发占位符替换，由上层用默认模板。
@@ -569,6 +656,10 @@ impl SettingsService {
         match &player_args {
             Some(args) => self.store.set(keys::PLAYER_ARGS, args)?,
             None => self.store.remove(keys::PLAYER_ARGS)?,
+        }
+
+        if let Some(mode) = playback_mode {
+            self.store.set(keys::PLAYBACK_MODE, mode.as_str())?;
         }
 
         self.store.set(

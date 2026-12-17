@@ -7,6 +7,7 @@ import {
   Film,
   FolderOpen,
   Gamepad2,
+  ImagePlus,
   Link2,
   Play,
   Search,
@@ -14,7 +15,7 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   ApiError,
@@ -38,7 +39,9 @@ import {
   searchBangumi,
   setCollection,
   setGameBinding,
+  setItemAutoNext,
   setItemCategories,
+  setItemCoverImage,
   setProgress as saveProgress,
   startGame,
   subscribeAppEvents,
@@ -52,6 +55,7 @@ import {
 } from '../api';
 import DeleteItemDialog from '../components/DeleteItemDialog';
 import ExePicker from '../components/ExePicker';
+import ItemFilesPanel from '../components/ItemFilesPanel';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
 import ChamferBox from '../components/ui/ChamferBox';
@@ -87,6 +91,18 @@ interface Props {
   id: string;
   onBack: () => void;
   onChanged: () => void;
+  /** 内嵌播放：打开全窗口播放器浮层（真正的播放已由 playEpisode 启动）。 */
+  onOpenPlayer: (itemId: string) => void;
+}
+
+function toBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return window.btoa(binary);
 }
 
 function payloadString(payload: Record<string, unknown>, key: string): string | null {
@@ -110,7 +126,7 @@ function parseDuration(input: string): number | null {
   return Math.floor(minutes) * 60 + Math.floor(seconds);
 }
 
-export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
+export default function ItemDetailPage({ id, onBack, onChanged, onOpenPlayer }: Props) {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
   const [game, setGame] = useState<GameStatus | null>(null);
   const [progress, setProgress] = useState<ProgressRow[]>([]);
@@ -134,9 +150,11 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [autoNext, setAutoNext] = useState(() => localStorage.getItem('hashita.autoNext') === '1');
+  const [autoNext, setAutoNext] = useState(false);
   const [activeEpisode, setActiveEpisode] = useState<number | null>(null);
   const [cover, setCover] = useState<string | null>(null);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -152,10 +170,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
       cancelled = true;
     };
   }, [id, detail?.item.bangumiSubjectId]);
-
-  useEffect(() => {
-    localStorage.setItem('hashita.autoNext', autoNext ? '1' : '0');
-  }, [autoNext]);
 
   const [editing, setEditing] = useState<{ episode: number; value: string } | null>(null);
   const [collectionStatus, setCollectionStatus] = useState('');
@@ -178,15 +192,6 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
   const [categoryPick, setCategoryPick] = useState('');
   const [savingCategories, setSavingCategories] = useState(false);
 
-  const groups = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const file of detail?.files ?? []) {
-      const key = file.group ?? '主目录';
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    return Array.from(counts.entries());
-  }, [detail]);
-
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -199,6 +204,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         data.item.collectionStatus === null ? '' : String(data.item.collectionStatus),
       );
       setRating(data.item.rating === null ? '' : String(data.item.rating));
+      setAutoNext(data.item.autoNext);
       if (data.item.kind === 'game') {
         setGame(await fetchGameStatus(id));
       } else {
@@ -464,6 +470,25 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
     }
   }
 
+  async function handleCoverFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setCoverBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = toBase64(await file.arrayBuffer());
+      const url = await setItemCoverImage(id, file.name, data);
+      setCover(url);
+      setNotice('封面已更新');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCoverBusy(false);
+    }
+  }
+
   async function handleOpenFolder() {
     setError(null);
     try {
@@ -507,6 +532,14 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
     setNotice(null);
     try {
       const session = await playEpisode(id, fileName);
+      if (session.pid === 0) {
+        // 内嵌 libmpv 会话（pid 固定为 0）：播放已由后端启动，交给全窗口播放器界面接管。
+        setNotice(null);
+        setActiveEpisode(session.episode);
+        onOpenPlayer(id);
+        await refreshPlayback();
+        return;
+      }
       let resumeHint = '';
       if (session.startSeconds > 0) {
         resumeHint = session.resumeApplied
@@ -661,6 +694,7 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
 
   const { item, files } = detail;
   const isGame = item.kind === 'game';
+  const isVideo = item.kind === 'video';
   const collectionLabels = isGame ? GAME_COLLECTION_LABELS : COLLECTION_LABELS;
   const progressByEpisode = new Map(progress.map((row) => [row.episode, row]));
   const activeSession = sessions[0];
@@ -694,8 +728,8 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                 返回
               </button>
               <div className="flex flex-wrap items-center gap-2">
-                <StatusBadge tone={isGame ? 'clash' : 'primary'}>
-                  {isGame ? '游戏 // GAL' : '动画 // ANIME'}
+                <StatusBadge tone={isGame ? 'clash' : isVideo ? 'ok' : 'primary'}>
+                  {isGame ? '游戏 // GAL' : isVideo ? '本地视频 // VIDEO' : '动画 // ANIME'}
                 </StatusBadge>
                 {item.bangumiSubjectId !== null && (
                   <StatusBadge tone="clash">BGM #{item.bangumiSubjectId}</StatusBadge>
@@ -737,6 +771,17 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                 <Copy className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
                 复制路径
               </button>
+              {isVideo && (
+                <button
+                  type="button"
+                  onClick={() => coverInputRef.current?.click()}
+                  disabled={coverBusy}
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)] disabled:opacity-50"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
+                  {coverBusy ? '保存中…' : '自定义封面'}
+                </button>
+              )}
 
               {!isGame && detail.files.some((file) => file.episode !== null) && (
                 <div
@@ -744,7 +789,21 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                   title="播完自动播放下一集"
                 >
                   <span className="text-xs font-bold text-[var(--text-primary)]">自动连播</span>
-                  <TechSwitch checked={autoNext} onCheckedChange={setAutoNext} label="自动连播" />
+                  <TechSwitch
+                    checked={autoNext}
+                    onCheckedChange={(checked) => {
+                      setAutoNext(checked);
+                      void setItemAutoNext(item.id, checked)
+                        .then((saved) => setAutoNext(saved))
+                        .catch((err: unknown) => {
+                          setAutoNext(!checked);
+                          setError(
+                            `保存自动连播设置失败：${err instanceof Error ? err.message : String(err)}`,
+                          );
+                        });
+                    }}
+                    label="自动连播"
+                  />
                 </div>
               )}
             </div>
@@ -813,8 +872,8 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
         </div>
       </ChamferBox>
 
-      {/* 游戏启动 or 动画播放提示 */}
-      {isGame ? (
+      {/* 游戏启动与可执行绑定 */}
+      {isGame && (
         <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
           <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
             游戏启动与可执行绑定
@@ -873,348 +932,328 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
             运行状态由进程树轮询判定（每 2 秒）。退出游戏窗口后，状态会自动变为未运行。
           </p>
         </ChamferBox>
-      ) : (
-        <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-2.5">
-          <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
-            播放进度与压制组来源
-          </h2>
-          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-            进度优先读取播放器上报的真实位置（目前支持
-            PotPlayer，拖动进度条也会同步）；其他播放器退化为按进程时长估算，可用「校正」修正。
-            {activeSession && (
-              <span className="ml-2 font-bold text-[var(--accent-secondary)]">
-                正在播放第 {activeSession.episode} 集 · 已{' '}
-                {formatDuration(activeSession.positionSeconds)}
-              </span>
-            )}
-          </p>
-          {groups.length > 1 && (
-            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-              <span className="text-[var(--text-muted)]">来源目录：</span>
-              {groups.map(([group, count]) => (
-                <StatusBadge key={group} tone="neutral">
-                  {group} · {count}
-                </StatusBadge>
-              ))}
-            </div>
-          )}
-        </ChamferBox>
       )}
 
-      {/* Bangumi 绑定与搜索预览 */}
-      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
-        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
-          Bangumi 绑定
-        </h2>
-        <p className="text-xs text-[var(--text-muted)]">
-          保存条目 ID；收藏、评分与播放进度会进入本地同步队列，联网推送需完成 OAuth
-          授权后在「同步」页手动触发。
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            className="clip-chamfer-sm w-56 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-            inputMode="numeric"
-            placeholder="Bangumi subject id，例如 400602"
-            value={subjectInput}
-            onChange={(event) => setSubjectInput(event.target.value)}
-          />
-          <button
-            type="button"
-            onClick={handleBind}
-            disabled={savingSubject}
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
-          >
-            <Link2 className="h-3.5 w-3.5" />
-            {savingSubject ? '保存中…' : '绑定'}
-          </button>
-          <button
-            type="button"
-            onClick={() => void submitSubject(null)}
-            disabled={savingSubject || item.bangumiSubjectId === null}
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--danger)] hover:text-[var(--danger)] disabled:opacity-40"
-          >
-            <Unlink className="h-3.5 w-3.5" />
-            解除绑定
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSearchBangumi()}
-            disabled={searching}
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
-          >
-            <Search className="h-3.5 w-3.5" />
-            {searching ? '搜索中…' : '搜索 Bangumi'}
-          </button>
-          {candidates && (
-            <button
-              type="button"
-              onClick={() => {
-                setCandidates(null);
-                setPreview(null);
-                setPreviewError(null);
-              }}
-              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              收起结果
-            </button>
-          )}
-        </div>
-
-        {candidates && candidates.length > 0 && (
-          <div className="grid gap-4 pt-2 lg:grid-cols-2">
-            <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
-              {candidates.map((hit) => (
-                <div
-                  key={hit.id}
-                  onClick={() => void handlePreview(hit.id)}
-                  className={`clip-chamfer-sm flex cursor-pointer items-center justify-between gap-3 border p-3 transition ${
-                    preview?.id === hit.id
-                      ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary-soft)]'
-                      : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--accent-primary)]'
-                  }`}
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="truncate text-xs font-bold text-[var(--text-primary)]">
-                      {hit.nameCn ?? hit.name}
-                    </div>
-                    <div className="font-mono-tech flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                      {hit.nameCn && hit.name !== hit.nameCn && (
-                        <span className="truncate">{hit.name}</span>
-                      )}
-                      <span>#{hit.id}</span>
-                      {hit.score !== null && <span>★ {hit.score.toFixed(1)}</span>}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {previewLoadingId === hit.id && (
-                      <span className="text-[11px] text-[var(--text-muted)]">读取中…</span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void handleBindCandidate(hit.id);
-                      }}
-                      className="clip-chamfer-sm bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-on-primary)] hover:brightness-110"
-                    >
-                      绑定
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <aside className="clip-chamfer-md border border-[var(--border-clash)] bg-[var(--bg-panel)] p-4">
-              {previewLoadingId !== null ? (
-                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                  正在读取条目概览…
-                </div>
-              ) : previewError ? (
-                <div className="space-y-3">
-                  <p className="text-xs text-[var(--danger)]">{previewError}</p>
-                  {previewTarget !== null && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleOpenSubjectPage(`https://bgm.tv/subject/${previewTarget}`)
-                      }
-                      className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      在浏览器打开
-                    </button>
-                  )}
-                </div>
-              ) : !preview ? (
-                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                  点左侧任意结果查看概览
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex gap-3">
-                    {preview.cover ? (
-                      <img
-                        src={preview.cover}
-                        alt={preview.name}
-                        className="clip-chamfer-sm h-28 w-20 shrink-0 object-cover"
-                      />
-                    ) : (
-                      <div className="clip-chamfer-sm flex h-28 w-20 shrink-0 items-center justify-center bg-[var(--bg-deep)] text-[10px] text-[var(--text-muted)]">
-                        无封面
-                      </div>
-                    )}
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-sm font-extrabold text-[var(--text-primary)]">
-                        {preview.nameCn || preview.name}
-                      </div>
-                      {preview.nameCn !== '' && preview.name !== preview.nameCn && (
-                        <div className="truncate text-xs text-[var(--text-muted)]">
-                          {preview.name}
-                        </div>
-                      )}
-                      <div className="font-mono-tech text-[11px] text-[var(--text-muted)]">
-                        {SUBJECT_TYPE_LABEL[preview.subjectType] ?? '其他'}
-                        {preview.eps !== null ? ` · ${preview.eps} 话` : ''}
-                        {preview.date ? ` · ${preview.date}` : ''}
-                      </div>
-                      <div className="font-mono-tech text-xs font-bold text-[var(--accent-tertiary)]">
-                        {preview.score !== null ? `★ ${preview.score.toFixed(1)}` : '暂无评分'}
-                        {preview.rank !== null ? ` · Rank #${preview.rank}` : ''}
-                        {preview.ratingTotal > 0 ? ` · ${preview.ratingTotal} 人` : ''}
-                      </div>
-                    </div>
-                  </div>
-
-                  {preview.tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {preview.tags.map((tag) => (
-                        <span
-                          key={tag.name}
-                          className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]"
-                        >
-                          {tag.name}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {preview.summary !== '' && (
-                    <p className="line-clamp-4 text-xs leading-relaxed text-[var(--text-muted)]">
-                      {preview.summary}
-                    </p>
-                  )}
-
-                  {preview.related.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-bold text-[var(--text-muted)]">关联条目</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {preview.related.slice(0, 10).map((row) => (
-                          <button
-                            key={row.id}
-                            type="button"
-                            onClick={() => void handlePreview(row.id)}
-                            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] hover:border-[var(--accent-secondary)]"
-                          >
-                            <span className="mr-1 text-[var(--accent-secondary)]">
-                              {row.relation || '关联'}
-                            </span>
-                            <span>{row.nameCn || row.name}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenSubjectPage(preview.url)}
-                      className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      在浏览器打开
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleBindCandidate(preview.id)}
-                      className="clip-chamfer-sm bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
-                    >
-                      绑定此条目
-                    </button>
-                  </div>
-                </div>
-              )}
-            </aside>
-          </div>
-        )}
-      </ChamferBox>
-
-      {/* 收藏与评分 */}
-      <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
-        <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
-          收藏与评分
-        </h2>
-        {item.bangumiSubjectId === null ? (
-          <p className="text-xs text-[var(--text-muted)]">
-            先绑定 Bangumi 条目 ID，才能记录收藏状态与评分。
-          </p>
-        ) : (
-          <>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <label className="flex items-center gap-2 text-xs">
-                <span className="font-bold text-[var(--text-muted)]">收藏状态</span>
-                <select
-                  value={collectionStatus}
-                  onChange={(event) => setCollectionStatus(event.target.value)}
-                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-                >
-                  <option value="">未设置</option>
-                  {[1, 2, 3, 4, 5].map((value) => (
-                    <option key={value} value={value}>
-                      {collectionLabels[value]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex items-center gap-2 text-xs">
-                <span className="font-bold text-[var(--text-muted)]">评分</span>
-                <select
-                  value={rating}
-                  onChange={(event) => setRating(event.target.value)}
-                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-                >
-                  <option value="">未评分</option>
-                  {Array.from({ length: 11 }, (_, index) => index).map((value) => (
-                    <option key={value} value={value}>
-                      {value} 分
-                    </option>
-                  ))}
-                </select>
-              </label>
-
+      {/* Bangumi 绑定与搜索预览（本地视频不参与 Bangumi） */}
+      {!isVideo && (
+        <>
+          <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+            <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+              Bangumi 绑定
+            </h2>
+            <p className="text-xs text-[var(--text-muted)]">
+              保存条目 ID；收藏、评分与播放进度会进入本地同步队列，联网推送需完成 OAuth
+              授权后在「同步」页手动触发。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                className="clip-chamfer-sm w-56 border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                inputMode="numeric"
+                placeholder="Bangumi subject id，例如 400602"
+                value={subjectInput}
+                onChange={(event) => setSubjectInput(event.target.value)}
+              />
               <button
                 type="button"
-                onClick={() => void handleSaveCollection()}
-                disabled={savingCollection}
+                onClick={handleBind}
+                disabled={savingSubject}
                 className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
               >
-                <Check className="h-3.5 w-3.5" />
-                {savingCollection ? '保存中…' : '保存'}
+                <Link2 className="h-3.5 w-3.5" />
+                {savingSubject ? '保存中…' : '绑定'}
               </button>
-
               <button
                 type="button"
-                onClick={() => void handlePullCloud()}
-                disabled={pullingCloud}
-                className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
+                onClick={() => void submitSubject(null)}
+                disabled={savingSubject || item.bangumiSubjectId === null}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-muted)] hover:border-[var(--danger)] hover:text-[var(--danger)] disabled:opacity-40"
               >
-                {pullingCloud ? '拉取中…' : '从 Bangumi 拉取'}
+                <Unlink className="h-3.5 w-3.5" />
+                解除绑定
               </button>
-
               <button
                 type="button"
-                onClick={() => void handleCacheMetadata()}
-                disabled={cachingMeta}
-                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)] disabled:opacity-50"
+                onClick={() => void handleSearchBangumi()}
+                disabled={searching}
+                className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
               >
-                <Database className="h-3.5 w-3.5" />
-                {cachingMeta ? '缓存中…' : '缓存元数据'}
+                <Search className="h-3.5 w-3.5" />
+                {searching ? '搜索中…' : '搜索 Bangumi'}
               </button>
+              {candidates && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCandidates(null);
+                    setPreview(null);
+                    setPreviewError(null);
+                  }}
+                  className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-xs font-bold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  收起结果
+                </button>
+              )}
             </div>
 
-            <p className="text-xs text-[var(--text-muted)]">
-              当前：
-              {item.collectionStatus === null
-                ? '未设置收藏'
-                : (collectionLabels[item.collectionStatus] ?? `#${item.collectionStatus}`)}
-              {' · '}
-              {item.rating === null ? '未评分' : `${item.rating} 分`}
-              {item.collectionUpdatedAt ? ` · 上次同步 ${item.collectionUpdatedAt}` : ''}
-            </p>
-          </>
-        )}
-      </ChamferBox>
+            {candidates && candidates.length > 0 && (
+              <div className="grid gap-4 pt-2 lg:grid-cols-2">
+                <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                  {candidates.map((hit) => (
+                    <div
+                      key={hit.id}
+                      onClick={() => void handlePreview(hit.id)}
+                      className={`clip-chamfer-sm flex cursor-pointer items-center justify-between gap-3 border p-3 transition ${
+                        preview?.id === hit.id
+                          ? 'border-[var(--accent-secondary)] bg-[var(--accent-secondary-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--accent-primary)]'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                          {hit.nameCn ?? hit.name}
+                        </div>
+                        <div className="font-mono-tech flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                          {hit.nameCn && hit.name !== hit.nameCn && (
+                            <span className="truncate">{hit.name}</span>
+                          )}
+                          <span>#{hit.id}</span>
+                          {hit.score !== null && <span>★ {hit.score.toFixed(1)}</span>}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {previewLoadingId === hit.id && (
+                          <span className="text-[11px] text-[var(--text-muted)]">读取中…</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleBindCandidate(hit.id);
+                          }}
+                          className="clip-chamfer-sm bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-on-primary)] hover:brightness-110"
+                        >
+                          绑定
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <aside className="clip-chamfer-md border border-[var(--border-clash)] bg-[var(--bg-panel)] p-4">
+                  {previewLoadingId !== null ? (
+                    <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                      正在读取条目概览…
+                    </div>
+                  ) : previewError ? (
+                    <div className="space-y-3">
+                      <p className="text-xs text-[var(--danger)]">{previewError}</p>
+                      {previewTarget !== null && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleOpenSubjectPage(`https://bgm.tv/subject/${previewTarget}`)
+                          }
+                          className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          在浏览器打开
+                        </button>
+                      )}
+                    </div>
+                  ) : !preview ? (
+                    <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                      点左侧任意结果查看概览
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex gap-3">
+                        {preview.cover ? (
+                          <img
+                            src={preview.cover}
+                            alt={preview.name}
+                            className="clip-chamfer-sm h-28 w-20 shrink-0 object-cover"
+                          />
+                        ) : (
+                          <div className="clip-chamfer-sm flex h-28 w-20 shrink-0 items-center justify-center bg-[var(--bg-deep)] text-[10px] text-[var(--text-muted)]">
+                            无封面
+                          </div>
+                        )}
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-sm font-extrabold text-[var(--text-primary)]">
+                            {preview.nameCn || preview.name}
+                          </div>
+                          {preview.nameCn !== '' && preview.name !== preview.nameCn && (
+                            <div className="truncate text-xs text-[var(--text-muted)]">
+                              {preview.name}
+                            </div>
+                          )}
+                          <div className="font-mono-tech text-[11px] text-[var(--text-muted)]">
+                            {SUBJECT_TYPE_LABEL[preview.subjectType] ?? '其他'}
+                            {preview.eps !== null ? ` · ${preview.eps} 话` : ''}
+                            {preview.date ? ` · ${preview.date}` : ''}
+                          </div>
+                          <div className="font-mono-tech text-xs font-bold text-[var(--accent-tertiary)]">
+                            {preview.score !== null ? `★ ${preview.score.toFixed(1)}` : '暂无评分'}
+                            {preview.rank !== null ? ` · Rank #${preview.rank}` : ''}
+                            {preview.ratingTotal > 0 ? ` · ${preview.ratingTotal} 人` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      {preview.tags.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {preview.tags.map((tag) => (
+                            <span
+                              key={tag.name}
+                              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]"
+                            >
+                              {tag.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {preview.summary !== '' && (
+                        <p className="line-clamp-4 text-xs leading-relaxed text-[var(--text-muted)]">
+                          {preview.summary}
+                        </p>
+                      )}
+
+                      {preview.related.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-bold text-[var(--text-muted)]">
+                            关联条目
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {preview.related.slice(0, 10).map((row) => (
+                              <button
+                                key={row.id}
+                                type="button"
+                                onClick={() => void handlePreview(row.id)}
+                                className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] hover:border-[var(--accent-secondary)]"
+                              >
+                                <span className="mr-1 text-[var(--accent-secondary)]">
+                                  {row.relation || '关联'}
+                                </span>
+                                <span>{row.nameCn || row.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenSubjectPage(preview.url)}
+                          className="clip-chamfer-sm inline-flex items-center gap-1 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-bold"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          在浏览器打开
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleBindCandidate(preview.id)}
+                          className="clip-chamfer-sm bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110"
+                        >
+                          绑定此条目
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </aside>
+              </div>
+            )}
+          </ChamferBox>
+
+          {/* 收藏与评分 */}
+          <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
+            <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+              收藏与评分
+            </h2>
+            {item.bangumiSubjectId === null ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                先绑定 Bangumi 条目 ID，才能记录收藏状态与评分。
+              </p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="flex items-center gap-2 text-xs">
+                    <span className="font-bold text-[var(--text-muted)]">收藏状态</span>
+                    <select
+                      value={collectionStatus}
+                      onChange={(event) => setCollectionStatus(event.target.value)}
+                      className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    >
+                      <option value="">未设置</option>
+                      {[1, 2, 3, 4, 5].map((value) => (
+                        <option key={value} value={value}>
+                          {collectionLabels[value]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="flex items-center gap-2 text-xs">
+                    <span className="font-bold text-[var(--text-muted)]">评分</span>
+                    <select
+                      value={rating}
+                      onChange={(event) => setRating(event.target.value)}
+                      className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+                    >
+                      <option value="">未评分</option>
+                      {Array.from({ length: 11 }, (_, index) => index).map((value) => (
+                        <option key={value} value={value}>
+                          {value} 分
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCollection()}
+                    disabled={savingCollection}
+                    className="clip-chamfer-sm inline-flex items-center gap-1.5 bg-[var(--accent-primary)] px-4 py-2 text-xs font-extrabold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-50"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {savingCollection ? '保存中…' : '保存'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handlePullCloud()}
+                    disabled={pullingCloud}
+                    className="clip-chamfer-sm border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
+                  >
+                    {pullingCloud ? '拉取中…' : '从 Bangumi 拉取'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCacheMetadata()}
+                    disabled={cachingMeta}
+                    className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)] disabled:opacity-50"
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    {cachingMeta ? '缓存中…' : '缓存元数据'}
+                  </button>
+                </div>
+
+                <p className="text-xs text-[var(--text-muted)]">
+                  当前：
+                  {item.collectionStatus === null
+                    ? '未设置收藏'
+                    : (collectionLabels[item.collectionStatus] ?? `#${item.collectionStatus}`)}
+                  {' · '}
+                  {item.rating === null ? '未评分' : `${item.rating} 分`}
+                  {item.collectionUpdatedAt ? ` · 上次同步 ${item.collectionUpdatedAt}` : ''}
+                </p>
+              </>
+            )}
+          </ChamferBox>
+        </>
+      )}
 
       {/* 文件与剧集表 */}
       <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-3">
@@ -1225,6 +1264,20 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
           <p className="text-xs text-[var(--text-muted)]">
             目录内没有可识别的文件，可能已被移动或删除。
           </p>
+        ) : !isGame ? (
+          <ItemFilesPanel
+            item={item}
+            files={files}
+            progress={progress}
+            activeSessionEpisode={activeSession?.episode ?? null}
+            activeEpisode={activeEpisode}
+            busy={busy}
+            editing={editing}
+            onEditingChange={setEditing}
+            onSaveProgress={(episode, value) => void handleSaveProgress(episode, value)}
+            onPlay={(fileName) => void handlePlay(fileName)}
+            onReveal={(fileName) => void handleRevealFile(fileName)}
+          />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
@@ -1287,7 +1340,11 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                           {row
                             ? row.source === 'cloud' && row.watchedSeconds <= 1
                               ? '看过（云端）'
-                              : formatDuration(row.watchedSeconds)
+                              : row.completed
+                                ? `${formatDuration(row.watchedSeconds)}（已看完）`
+                                : row.watchedSeconds > 0
+                                  ? `观看中 · ${formatDuration(row.watchedSeconds)}`
+                                  : '—'
                             : '—'}
                         </td>
                       )}
@@ -1333,13 +1390,19 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
                                   disabled={busy}
                                   title={
                                     row && row.watchedSeconds > 0
-                                      ? `从 ${formatDuration(row.watchedSeconds)} 继续播放`
+                                      ? row.completed
+                                        ? '已看完，从头重新播放'
+                                        : `从 ${formatDuration(row.watchedSeconds)} 继续播放`
                                       : '从头播放'
                                   }
                                   className="clip-chamfer-sm inline-flex items-center gap-1 bg-[var(--accent-primary)] px-2.5 py-1 font-bold text-[var(--text-on-primary)] hover:brightness-110 disabled:opacity-45"
                                 >
                                   <Play className="h-3 w-3 fill-current" />
-                                  {row && row.watchedSeconds > 0 ? '继续' : '播放'}
+                                  {row && row.completed
+                                    ? '重播'
+                                    : row && row.watchedSeconds > 0
+                                      ? '继续'
+                                      : '播放'}
                                 </button>
                                 <button
                                   type="button"
@@ -1437,6 +1500,14 @@ export default function ItemDetailPage({ id, onBack, onChanged }: Props) {
           onClose={() => setPickerOpen(false)}
         />
       )}
+
+      <input
+        ref={coverInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
+        className="hidden"
+        onChange={(event) => void handleCoverFile(event)}
+      />
 
       {deleteOpen && (
         <DeleteItemDialog

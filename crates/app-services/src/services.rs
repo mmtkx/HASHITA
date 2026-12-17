@@ -13,6 +13,9 @@ use library_core::category::{
     item_key as category_item_key, parse_cover_kind, Category, CategoryRepository, COVER_IMAGE,
 };
 use library_core::db::Db;
+use library_core::events::PlayerTrackPayload;
+use library_core::file_meta::{FileMetadataRepository, NewFileMeta, SqliteFileMetadataRepository};
+use library_core::history::{PlayHistoryRepository, SqlitePlayHistoryRepository};
 use library_core::metadata::{MetadataIndexRepository, SqliteMetadataIndexRepository};
 use library_core::model::{
     ItemKind, LibraryItem, MediaProbe, NsfwState, ProgressSource, ScanReport,
@@ -20,14 +23,15 @@ use library_core::model::{
 use library_core::plugin::{PluginRegistryRepository, SqlitePluginRegistryRepository};
 use library_core::progress::{ProgressRepository, SqliteProgressRepository};
 use library_core::repo::{LibraryRepository, SqliteRepository};
-use library_core::settings::SqliteSettingsStore;
+use library_core::settings::{keys as setting_keys, SqliteSettingsStore};
 use library_core::sync::{
     ConflictRepository, SqliteConflictRepository, SqliteSyncQueueRepository, SyncQueueRepository,
 };
 use library_core::{AppEvent, CoreError, EventBus, GameBindingRepository};
 use player_adapter::{
-    ActiveSession, ExternalPlayerAdapter, Player, PlayerBackend, PlayerError, PlayingSession,
-    SystemDefaultPlayer,
+    ActiveSession, EmbeddedMpvAdapter, ExternalPlayerAdapter, MpvConfig, MpvEvent, MpvState,
+    MpvStatus, Player, PlayerBackend, PlayerError, PlayingSession, SystemDefaultPlayer, TrackInfo,
+    TrackKind, EMBEDDED_PID,
 };
 use plugin_host::{
     load_manifest, CapabilityRuntime, HostBridge, Permission, PluginHost, PluginKind,
@@ -35,6 +39,7 @@ use plugin_host::{
 };
 use scanner_anime::AnimeScanner;
 use scanner_game::GameScanner;
+use scanner_video::VideoScanner;
 
 use crate::category_import;
 use crate::delete::{DeleteMode, FolderRemover, SystemRemover};
@@ -44,14 +49,20 @@ use crate::dto::{
     CategoryImportItemDto, CategoryImportResultDto, CollectionDto, ConflictDto, DeleteItemDto,
     GameBindingDto, GameStatusDto, ImportReportDto, ImportTargetsDto, ImportedItemDto,
     ItemCandidateDto, ItemDetailDto, ItemSummaryDto, MediaSummaryDto, MetadataCacheDto,
-    NsfwRescanDto, PluginDto, PluginEntryDto, PluginInvocationDto, PluginOverviewDto,
-    PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto, ResolveReportDto,
-    ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto, SubjectSearchHitDto,
-    SyncQueueDto, SyncStatsDto, UpdateCheckDto,
+    NsfwRescanDto, PlayHistoryDto, PluginDto, PluginEntryDto, PluginInvocationDto,
+    PluginOverviewDto, PreviewRelatedDto, PreviewTagDto, ProgressDto, PullReportDto, PushReportDto,
+    ResolveReportDto, ResourceRootDto, ScanSummaryDto, SettingsDto, SubjectPreviewDto,
+    SubjectSearchHitDto, SyncQueueDto, SyncStatsDto, UpdateCheckDto,
 };
+use crate::dto::{PlayerChapterDto, PlayerStateDto, PlayerStatsDto, PlayerTrackDto};
 use crate::error::{ApiResult, AppError};
+use crate::playback::{EmbeddedPlayer, EmbeddedSessionInfo};
+use crate::player_settings::{
+    base_mpv_options, diff_extra_args, mpv_config, normalize_player_settings, parse_extra_args,
+    PlayerSettings, PlayerSettingsUpdate,
+};
 use crate::settings::{
-    AppSettings, BangumiConfigInput, ResourceRoot, SettingsInput, SettingsService,
+    AppSettings, BangumiConfigInput, PlaybackMode, ResourceRoot, SettingsInput, SettingsService,
     DEFAULT_BANGUMI_REDIRECT_URI,
 };
 
@@ -62,9 +73,29 @@ use crate::settings::{
 /// 播放后端选择：清空播放器路径时用系统默认关联程序。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlayerBackendChoice {
+    /// 内嵌 libmpv（单会话，pid=0）。
+    Embedded,
     System,
     /// 用户指定的播放器：可执行文件 + 参数模板。
     External(PathBuf, String),
+}
+
+impl PlayerBackendChoice {
+    fn from_settings(settings: &AppSettings) -> Self {
+        match settings.playback_mode {
+            PlaybackMode::Embedded => Self::Embedded,
+            PlaybackMode::External => match &settings.player_path {
+                Some(path) => {
+                    let template = settings
+                        .player_args
+                        .clone()
+                        .unwrap_or_else(|| crate::settings::DEFAULT_PLAYER_ARGS.to_owned());
+                    Self::External(path.clone(), template)
+                }
+                None => Self::System,
+            },
+        }
+    }
 }
 
 pub struct Services {
@@ -72,9 +103,11 @@ pub struct Services {
     bus: Arc<EventBus>,
     repo: Arc<SqliteRepository>,
     progress: Arc<SqliteProgressRepository>,
+    history: Arc<SqlitePlayHistoryRepository>,
     sync_queue: Arc<SqliteSyncQueueRepository>,
     conflicts: Arc<SqliteConflictRepository>,
     metadata_index: Arc<SqliteMetadataIndexRepository>,
+    file_metadata: Arc<SqliteFileMetadataRepository>,
     client: Arc<dyn BangumiClient>,
     sync_engine: Arc<SyncEngine>,
     token_store: Arc<dyn TokenStore>,
@@ -91,10 +124,21 @@ pub struct Services {
     plugin_runtime: CapabilityRuntime,
     anime: AnimeScanner,
     game: GameScanner,
+    video: VideoScanner,
     launcher: Arc<Launcher>,
     player: Arc<Player>,
     /// 当前注入给 player 的播放器路径，用于判断是否需要替换后端。
     player_backend_path: Mutex<Option<PlayerBackendChoice>>,
+    /// 内嵌 libmpv 播放器业务接口（惰性加载 DLL）。
+    embedded: Arc<dyn EmbeddedPlayer>,
+    /// 与 `embedded` 指向同一实例的 `PlayerBackend` 句柄（供 Player 管理会话）。
+    embedded_backend: Arc<dyn PlayerBackend>,
+    /// 当前/最近一次内嵌播放会话的业务标识（用于统一事件与上一集/下一集）。
+    embedded_session: Mutex<Option<EmbeddedSessionInfo>>,
+    /// 进度条预览帧生成器（首次拖动时惰性创建，独立无窗口 libmpv 句柄）。
+    thumbnailer: Mutex<Option<player_adapter::MpvThumbnailer>>,
+    /// 文件元数据探测 / 封面缩略图生成器（首次探测时惰性创建，独立无窗口 libmpv 句柄）。
+    inspector: Mutex<Option<player_adapter::FileInspector>>,
     /// 目录删除后端；生产用系统回收站，测试注入不写回收站的实现。
     remover: Arc<dyn FolderRemover>,
 }
@@ -220,6 +264,29 @@ impl Services {
         injected: Option<Arc<dyn BangumiClient>>,
         remover: Arc<dyn FolderRemover>,
     ) -> ApiResult<Self> {
+        let adapter = Arc::new(EmbeddedMpvAdapter::new(MpvConfig::default()));
+        let embedded: Arc<dyn EmbeddedPlayer> = adapter.clone();
+        let embedded_backend: Arc<dyn PlayerBackend> = adapter;
+        Self::build_full_with_embedded(
+            db_path,
+            cache_root,
+            token_store,
+            injected,
+            remover,
+            embedded,
+            embedded_backend,
+        )
+    }
+
+    fn build_full_with_embedded(
+        db_path: &Path,
+        cache_root: &Path,
+        token_store: Arc<dyn TokenStore>,
+        injected: Option<Arc<dyn BangumiClient>>,
+        remover: Arc<dyn FolderRemover>,
+        embedded: Arc<dyn EmbeddedPlayer>,
+        embedded_backend: Arc<dyn PlayerBackend>,
+    ) -> ApiResult<Self> {
         let data_root = db_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -230,13 +297,24 @@ impl Services {
         let bus = Arc::new(EventBus::new());
         let repo = Arc::new(SqliteRepository::new(Arc::clone(&db)));
         let progress = Arc::new(SqliteProgressRepository::new(Arc::clone(&db)));
+        let history = Arc::new(SqlitePlayHistoryRepository::new(Arc::clone(&db)));
         let sync_queue = Arc::new(SqliteSyncQueueRepository::new(Arc::clone(&db)));
         let conflicts = Arc::new(SqliteConflictRepository::new(Arc::clone(&db)));
         let metadata_index = Arc::new(SqliteMetadataIndexRepository::new(Arc::clone(&db)));
+        let file_metadata = Arc::new(SqliteFileMetadataRepository::new(Arc::clone(&db)));
         let bindings: Arc<dyn GameBindingRepository> =
             Arc::new(SqliteGameBindingRepository::new(Arc::clone(&db)));
         let store = Arc::new(SqliteSettingsStore::new(Arc::clone(&db)));
         let settings = SettingsService::new(store, cache_root.join("metadata"));
+        // 播放器设置中心：首次初始化引擎前先注入持久化配置（音频输出 / 解码 / 默认倍速 / 选项）。
+        let saved_player_settings = match settings.load_player_settings() {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(error = %err, "读取播放器设置失败，使用默认配置");
+                PlayerSettings::default()
+            }
+        };
+        embedded.configure(mpv_config(&saved_player_settings));
         // 内置应用构建下清掉旧版本残留的用户凭据（不会有任何界面入口再改它）。
         match settings.purge_saved_bangumi_credentials() {
             Ok(true) => tracing::info!("已清理旧版本保存的 Bangumi 应用凭据（当前使用内置应用）"),
@@ -279,9 +357,11 @@ impl Services {
             bus,
             repo,
             progress,
+            history,
             sync_queue,
             conflicts,
             metadata_index,
+            file_metadata,
             client,
             sync_engine,
             token_store,
@@ -294,9 +374,15 @@ impl Services {
             plugin_runtime: CapabilityRuntime::new()?,
             anime: AnimeScanner::new()?,
             game: GameScanner::new()?,
+            video: VideoScanner::new(),
             launcher,
             player,
             player_backend_path: Mutex::new(None),
+            embedded,
+            embedded_backend,
+            embedded_session: Mutex::new(None),
+            thumbnailer: Mutex::new(None),
+            inspector: Mutex::new(None),
             remover,
         };
         // 把插件根目录里已存在且清单合法的插件登记进注册表（默认禁用）。
@@ -315,6 +401,8 @@ impl Services {
         tauri::async_runtime::spawn(Self::run_startup_pull(Arc::clone(self)));
         // 播放会话结束后把「看过这一集」写入推送队列。
         tauri::async_runtime::spawn(Self::run_progress_sync(Arc::clone(self)));
+        // 内嵌播放器引擎事件 → 统一播放器事件 / 立即收尾进度。
+        tauri::async_runtime::spawn(Self::run_player_events(Arc::clone(self)));
         // 0004 迁移之后，老库所有条目都是 unknown：启动时按已有缓存补判一次。
         tauri::async_runtime::spawn(Self::run_nsfw_backfill(Arc::clone(self)));
     }
@@ -360,31 +448,68 @@ impl Services {
     /// 监听播放会话结束，把进度写进推送队列。
     ///
     /// 播放器 crate 不依赖同步队列（plan.md 3.2），所以这里订阅主干道事件再入队：
-    /// 事件里已经带了集号与本次观看时长，不需要再读库。
+    /// 事件里已经带了集号、观看时长与结束原因，不需要再读库。
     async fn run_progress_sync(self: Arc<Self>) {
         let mut receiver = self.bus.subscribe();
         loop {
             match receiver.recv().await {
-                Ok(event) => {
-                    let AppEvent::PlayerSessionFinished {
-                        item_id,
-                        episode,
-                        watched_seconds,
-                    } = event.as_ref()
-                    else {
-                        continue;
-                    };
-                    if let Err(err) =
-                        self.enqueue_session_progress(item_id, *episode, *watched_seconds)
-                    {
-                        tracing::warn!(error = %err, item = %item_id, "播放结束入队失败");
-                    }
-                }
+                Ok(event) => self.handle_progress_sync_event(event.as_ref()),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "进度同步订阅落后，已跳过部分事件");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
+        }
+    }
+
+    /// 统一播放结束事件 → 同步入队。
+    ///
+    /// - 内嵌播放器能区分结束原因：只有真正播到结尾（`eof`）才算完成并同步；
+    ///   中途停止、切换下一集、错误退出只保留本地进度，不把短暂播放误判为看完。
+    /// - 外部播放器只能感知进程退出，保持原有规则（看过时长 > 0 即入队），保证向后兼容。
+    fn handle_progress_sync_event(&self, event: &AppEvent) {
+        let AppEvent::PlayerPlaybackFinished {
+            item_id,
+            episode,
+            watched_seconds,
+            reason,
+            embedded,
+        } = event
+        else {
+            return;
+        };
+        // 内嵌播放加载失败且没有有效进度时不算一次观看：清掉 play_episode 开始时留下的空历史行，
+        // 避免损坏文件在播放历史里长期显示「观看中 0 秒」。已有进度或完成的记录保持不动。
+        if *embedded && reason == "error" {
+            let no_progress = match self.progress.get(item_id, *episode, ProgressSource::Local) {
+                Ok(Some(row)) => row.watched_seconds == 0 && !row.completed,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if no_progress {
+                if let Err(err) = self.history.remove(item_id, *episode) {
+                    tracing::warn!(error = %err, item = %item_id, episode, "移除失败播放的历史失败");
+                }
+                tracing::debug!(item = %item_id, episode, "播放失败且无有效进度，不记录播放历史");
+                return;
+            }
+        }
+        // 中途停止、切集、错误退出与 EOF 都算「播过这一集」，刷新历史最近播放时间；
+        // 完成状态不写在这里，由 progress.completed（EOF 时置位）统一提供。
+        if let Err(err) = self.history.touch(item_id, *episode) {
+            tracing::warn!(error = %err, item = %item_id, episode, "刷新播放历史失败");
+        }
+        if *embedded && reason != "eof" {
+            tracing::debug!(
+                item = %item_id,
+                episode,
+                reason = %reason,
+                "内嵌播放未以 EOF 结束，不进入完成同步"
+            );
+            return;
+        }
+        if let Err(err) = self.enqueue_session_progress(item_id, *episode, *watched_seconds) {
+            tracing::warn!(error = %err, item = %item_id, "播放结束入队失败");
         }
     }
 
@@ -433,16 +558,7 @@ impl Services {
         let saved = self.settings.save(input)?;
         // 播放器路径或参数变化立即生效：下次播放用新后端，无需重启应用。
         // 清空路径表示回到「系统默认播放器」。
-        let choice = match &saved.player_path {
-            Some(path) => {
-                let template = saved
-                    .player_args
-                    .clone()
-                    .unwrap_or_else(|| crate::settings::DEFAULT_PLAYER_ARGS.to_owned());
-                PlayerBackendChoice::External(path.clone(), template)
-            }
-            None => PlayerBackendChoice::System,
-        };
+        let choice = PlayerBackendChoice::from_settings(&saved);
         self.ensure_player_backend(choice)?;
         tracing::info!(
             anime = ?saved.anime_root,
@@ -450,6 +566,7 @@ impl Services {
             cache = %saved.metadata_cache_dir.display(),
             player = ?saved.player_path,
             args = ?saved.player_args,
+            playback_mode = saved.playback_mode.as_str(),
             "设置已更新"
         );
         // 插件目录可能变化：重新扫描并登记（best-effort）。
@@ -503,6 +620,7 @@ impl Services {
         let mut messages = Vec::new();
         let mut anime_report: Option<ScanReport> = None;
         let mut game_report: Option<ScanReport> = None;
+        let mut video_report: Option<ScanReport> = None;
 
         if !removed_roots.is_empty() {
             messages.push(format!(
@@ -533,6 +651,10 @@ impl Services {
                 ItemKind::Game => self
                     .game
                     .scan(&root.path, self.repo.as_ref(), self.bus.as_ref()),
+                ItemKind::Video => {
+                    self.video
+                        .scan(&root.path, self.repo.as_ref(), self.bus.as_ref())
+                }
             };
             match result {
                 Ok(report) => {
@@ -546,15 +668,12 @@ impl Services {
                     let slot = match kind {
                         ItemKind::Anime => &mut anime_report,
                         ItemKind::Game => &mut game_report,
+                        ItemKind::Video => &mut video_report,
                     };
                     merge_scan_report(slot, report);
                 }
                 Err(err) => {
-                    let label = if kind == ItemKind::Anime {
-                        "动画"
-                    } else {
-                        "游戏"
-                    };
+                    let label = kind_label(kind);
                     let message = format!("{label}扫描失败（{root_text}）：{err}");
                     tracing::warn!(error = %err, root = %root_text, "扫描失败");
                     self.bus.publish(AppEvent::ScannerJobFailed {
@@ -568,11 +687,14 @@ impl Services {
         }
 
         let total_created = anime_report.as_ref().map_or(0, |r| r.created)
-            + game_report.as_ref().map_or(0, |r| r.created);
+            + game_report.as_ref().map_or(0, |r| r.created)
+            + video_report.as_ref().map_or(0, |r| r.created);
         let total_updated = anime_report.as_ref().map_or(0, |r| r.updated)
-            + game_report.as_ref().map_or(0, |r| r.updated);
+            + game_report.as_ref().map_or(0, |r| r.updated)
+            + video_report.as_ref().map_or(0, |r| r.updated);
         let total_unchanged = anime_report.as_ref().map_or(0, |r| r.unchanged)
-            + game_report.as_ref().map_or(0, |r| r.unchanged);
+            + game_report.as_ref().map_or(0, |r| r.unchanged)
+            + video_report.as_ref().map_or(0, |r| r.unchanged);
 
         // 扫描会 prune 掉失效条目，分类归属按身份键记，可能因此留下孤儿。
         self.prune_category_links();
@@ -580,6 +702,7 @@ impl Services {
         Ok(ScanSummaryDto {
             anime: anime_report,
             game: game_report,
+            video: video_report,
             total_created,
             total_updated,
             total_unchanged,
@@ -587,9 +710,311 @@ impl Services {
         })
     }
 
+    /// 读取已缓存的条目文件元数据（不触发探测；快速路径）。
+    pub fn get_file_metadata(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let _ = self.require_item(item_id)?;
+        self.file_metadata_dtos(item_id)
+    }
+
+    fn file_metadata_dtos(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let records = self.file_metadata.list_by_item(item_id)?;
+        let history = self.history.list_for_item(item_id)?;
+        let watched: HashMap<String, String> = history
+            .into_iter()
+            .map(|entry| (entry.file_name, entry.updated_at))
+            .collect();
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let has_thumbnail = record
+                    .thumbnail_path
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).is_file());
+                crate::dto::FileMetadataDto {
+                    last_watched_at: watched.get(&record.file_name).cloned(),
+                    file_name: record.file_name,
+                    size_bytes: record.size_bytes,
+                    modified_ms: record.modified_ms,
+                    duration_ms: record.duration_ms,
+                    width: record.width,
+                    height: record.height,
+                    container: record.container,
+                    video_codec: record.video_codec,
+                    audio_codec: record.audio_codec,
+                    audio_channels: record.audio_channels,
+                    fps: record.fps,
+                    has_thumbnail,
+                }
+            })
+            .collect())
+    }
+
+    /// 后台补齐条目内缺失/过期的文件元数据（无窗口 libmpv 逐条探测后写入缓存）。
+    ///
+    /// 已按 (size_bytes, modified_ms) 命中缓存的文件跳过；探测失败也写入空结果避免反复重试。
+    pub fn probe_item_files(&self, item_id: &str) -> ApiResult<Vec<crate::dto::FileMetadataDto>> {
+        let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Game {
+            return Ok(Vec::new());
+        }
+        let folder = PathBuf::from(&item.folder_path);
+        let probe = self.probe_result(&item)?;
+        let cached: HashMap<String, _> = self
+            .file_metadata
+            .list_by_item(&item.id)?
+            .into_iter()
+            .map(|record| (record.file_name.clone(), record))
+            .collect();
+
+        for file in &probe.files {
+            let path = folder.join(&file.name);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let size_bytes = meta.len();
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64);
+            if let Some(record) = cached.get(&file.name) {
+                // 旧版探测在换文件时失败只写了空结果/半截字段：必须核心字段齐全才视为有效缓存。
+                let complete = record.duration_ms.is_some()
+                    && record.width.is_some()
+                    && record.height.is_some()
+                    && record.container.is_some()
+                    && record.video_codec.is_some()
+                    && record.fps.is_some()
+                    && (record.audio_codec.is_none() || record.audio_channels.is_some());
+                if record.size_bytes == size_bytes && record.modified_ms == modified_ms && complete
+                {
+                    continue;
+                }
+            }
+            let info = match self.inspect_media(&path) {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), error = %err, "探测文件元数据失败");
+                    player_adapter::MediaInfo::default()
+                }
+            };
+            let record = NewFileMeta {
+                item_id: item.id.clone(),
+                file_name: file.name.clone(),
+                size_bytes,
+                modified_ms,
+                duration_ms: info.duration_ms,
+                width: info.width,
+                height: info.height,
+                container: info.container,
+                video_codec: info.video_codec,
+                audio_codec: info.audio_codec,
+                audio_channels: info.audio_channels,
+                fps: info.fps,
+                thumbnail_path: None,
+            };
+            if let Err(err) = self.file_metadata.upsert(&record) {
+                tracing::warn!(error = %err, file = %file.name, "写入文件元数据缓存失败");
+            }
+        }
+        let names: Vec<String> = probe.files.iter().map(|file| file.name.clone()).collect();
+        if let Err(err) = self.file_metadata.retain_files(&item.id, &names) {
+            tracing::warn!(error = %err, item = %item.id, "清理过期文件元数据缓存失败");
+        }
+        self.file_metadata_dtos(&item.id)
+    }
+
+    fn inspect_media(&self, path: &Path) -> ApiResult<player_adapter::MediaInfo> {
+        let mut guard = self
+            .inspector
+            .lock()
+            .map_err(|_| AppError::Internal("媒体探测状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let dll_path = match self.embedded.engine_handle() {
+                Some(engine) => engine.dll_path().to_path_buf(),
+                None => player_adapter::resolve_libmpv_path(&MpvConfig::default())
+                    .map_err(AppError::Player)?,
+            };
+            let created =
+                player_adapter::FileInspector::new(&dll_path).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("媒体探测引擎不可用".to_owned()))?
+            .inspect(path)
+            .map_err(AppError::Player)
+    }
+
+    /// 读取条目文件清单视图配置（表头显隐/顺序/排序；JSON 存在当前条目库设置里）。
+    pub fn get_file_view_config(&self) -> ApiResult<Option<serde_json::Value>> {
+        let Some(raw) = self.settings.get_raw_value(setting_keys::ITEM_FILES_VIEW)? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => {
+                tracing::warn!(error = %err, "文件清单视图配置解析失败，按默认处理");
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn save_file_view_config(&self, config: &serde_json::Value) -> ApiResult<()> {
+        let raw = serde_json::to_string(config)
+            .map_err(|err| AppError::Internal(format!("序列化文件清单配置失败：{err}")))?;
+        if raw.len() > 64 * 1024 {
+            return Err(AppError::Validation(
+                "文件清单视图配置过大（上限 64KB）".to_owned(),
+            ));
+        }
+        self.settings
+            .set_raw_value(setting_keys::ITEM_FILES_VIEW, &raw)?;
+        Ok(())
+    }
+
+    /// 条目对应 Bangumi 剧集标题（封面模式用；绑定条目查询并缓存，未绑定/本地视频/未授权返回空）。
+    pub async fn item_episode_titles(
+        &self,
+        item_id: &str,
+    ) -> ApiResult<Vec<crate::dto::EpisodeTitleDto>> {
+        let item = self.require_item(item_id)?;
+        if item.kind != ItemKind::Anime {
+            return Ok(Vec::new());
+        }
+        let Some(subject_id) = item.bangumi_subject_id else {
+            return Ok(Vec::new());
+        };
+        let settings = self.settings.load()?;
+        let cache = MetadataCache::new(settings.metadata_cache_dir);
+        let episodes = if let Some(cached) = cache.load_episodes(subject_id) {
+            cached
+        } else if self.client.is_authorized() {
+            cache
+                .ensure_episodes(self.client.as_ref(), subject_id)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, subject = subject_id, "拉取剧集标题失败");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        Ok(episodes
+            .into_iter()
+            .map(|entry| crate::dto::EpisodeTitleDto {
+                episode: entry.episode,
+                title: entry.title,
+            })
+            .collect())
+    }
+
+    /// 文件封面缩略图（JPEG data URL，取时长 20% 处画面）：首次生成后缓存到元数据缓存目录的 thumbnails 下。
+    pub fn item_file_thumbnail(&self, item_id: &str, file_name: &str) -> ApiResult<Option<String>> {
+        let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Game {
+            return Ok(None);
+        }
+        let folder = PathBuf::from(&item.folder_path);
+        let target = folder.join(file_name);
+        if !target.is_file() {
+            return Err(AppError::Validation(format!(
+                "文件不存在：{}",
+                target.display()
+            )));
+        }
+        // 仅允许条目探测结果里的文件名，避免路径越界。
+        let probe = self.probe_result(&item)?;
+        if !probe.files.iter().any(|file| file.name == file_name) {
+            return Err(AppError::Validation("文件不在条目文件清单内".to_owned()));
+        }
+        let meta = std::fs::metadata(&target).ok();
+        let size_bytes = meta.as_ref().map(|value| value.len()).unwrap_or(0);
+        let modified_ms = meta
+            .as_ref()
+            .and_then(|value| value.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64);
+        // 版本前缀让取帧策略变更后不会命中旧缓存（当前：时长 20% 处）。
+        let cache_name = format!(
+            "{:016x}.jpg",
+            fnv1a64(format!("v2-20pct|{file_name}|{size_bytes}|{modified_ms:?}").as_bytes())
+        );
+        let settings = self.settings.load()?;
+        let dir = settings
+            .metadata_cache_dir
+            .join("thumbnails")
+            .join(&item.id);
+        let output = dir.join(&cache_name);
+        if !output.is_file() {
+            let duration_ms = self
+                .file_metadata
+                .list_by_item(&item.id)?
+                .into_iter()
+                .find(|record| record.file_name == file_name)
+                .and_then(|record| record.duration_ms)
+                .or_else(|| {
+                    self.inspect_media(&target)
+                        .ok()
+                        .and_then(|info| info.duration_ms)
+                });
+            let time_seconds = duration_ms
+                .map(|ms| (ms as f64 / 1000.0 * 0.20).max(0.0))
+                .unwrap_or(0.0);
+            if let Err(err) = self.snapshot_media(&target, time_seconds, &output) {
+                tracing::debug!(path = %target.display(), error = %err, "生成文件缩略图失败");
+                return Ok(None);
+            }
+            let _ =
+                self.file_metadata
+                    .set_thumbnail(&item.id, file_name, &output.to_string_lossy());
+        }
+        let bytes = std::fs::read(&output)
+            .map_err(|err| AppError::Internal(format!("读取缩略图失败：{err}")))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::cover::data_url(&bytes)))
+    }
+
+    fn snapshot_media(&self, media: &Path, time_seconds: f64, output: &Path) -> ApiResult<()> {
+        let mut guard = self
+            .inspector
+            .lock()
+            .map_err(|_| AppError::Internal("媒体探测状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let dll_path = match self.embedded.engine_handle() {
+                Some(engine) => engine.dll_path().to_path_buf(),
+                None => player_adapter::resolve_libmpv_path(&MpvConfig::default())
+                    .map_err(AppError::Player)?,
+            };
+            let created =
+                player_adapter::FileInspector::new(&dll_path).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("媒体探测引擎不可用".to_owned()))?
+            .snapshot_to(media, time_seconds, output)
+            .map_err(AppError::Player)
+    }
+
     pub fn list_items(&self, kind: Option<ItemKind>) -> ApiResult<Vec<ItemSummaryDto>> {
         let items = self.repo.list_items(kind)?;
         Ok(items.iter().map(|item| self.to_summary(item)).collect())
+    }
+
+    /// 条目级自动连播开关：None 按类型默认（动画开、本地视频关）。
+    pub fn item_auto_next_enabled(&self, item_id: &str) -> ApiResult<bool> {
+        let item = self.require_item(item_id)?;
+        Ok(auto_next_enabled(&item))
+    }
+
+    /// 设置条目级自动连播开关（持久化在条目库，和表头偏好一样属于数据目录）。
+    pub fn set_item_auto_next(&self, item_id: &str, enabled: bool) -> ApiResult<bool> {
+        let item = self.repo.set_auto_next(item_id, Some(enabled))?;
+        tracing::info!(item = %item.id, enabled, "已更新条目自动连播设置");
+        Ok(auto_next_enabled(&item))
     }
 
     pub fn get_item(&self, id: &str) -> ApiResult<ItemDetailDto> {
@@ -930,6 +1355,63 @@ impl Services {
         Ok(categories)
     }
 
+    /// 条目自定义封面文件（本地视频；保存在数据根目录 item-covers 下）。
+    fn item_cover_file(&self, item_id: &str) -> PathBuf {
+        self.data_root
+            .join("item-covers")
+            .join(format!("{item_id}.img"))
+    }
+
+    /// 保存本地视频条目的自定义封面（前端 `<input type=file>` 读字节，data 为 base64）。
+    ///
+    /// 返回新的封面 data URL 供详情页立即刷新。
+    pub fn set_item_cover_image(
+        &self,
+        item_id: &str,
+        file_name: &str,
+        data: &str,
+    ) -> ApiResult<String> {
+        let item = self.require_item(item_id)?;
+        if item.kind != ItemKind::Video {
+            return Err(AppError::Validation(
+                "只有本地视频条目支持自定义封面".to_owned(),
+            ));
+        }
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        const ALLOWED: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+        if !ALLOWED.contains(&ext.as_str()) {
+            return Err(AppError::Validation(
+                "只支持 png / jpg / webp / bmp / gif".to_owned(),
+            ));
+        }
+        let bytes = crate::cover::base64_decode(data)
+            .ok_or_else(|| AppError::Validation("图片数据无法解析".to_owned()))?;
+        if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+            return Err(AppError::Validation("图片为空或超过 12 MB".to_owned()));
+        }
+        let target = self.item_cover_file(&item.id);
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                AppError::Core(CoreError::Io {
+                    path: dir.to_path_buf(),
+                    reason: err.to_string(),
+                })
+            })?;
+        }
+        std::fs::write(&target, &bytes).map_err(|err| {
+            AppError::Core(CoreError::Io {
+                path: target.clone(),
+                reason: err.to_string(),
+            })
+        })?;
+        tracing::info!(item = %item.id, bytes = bytes.len(), "已保存本地视频自定义封面");
+        Ok(crate::cover::data_url(&bytes))
+    }
+
     /// 分类封面副本目录：跟着数据根目录走（便携模式下在 `<exe>\data\category-covers`）。
     fn category_cover_dir(&self) -> PathBuf {
         self.data_root.join("category-covers")
@@ -1129,6 +1611,13 @@ impl Services {
     /// 进度、绑定、同步队列、冲突由外键级联清理；元数据缓存目录保留，
     /// 因为它是按 subject_id 存的，与条目记录无关。
     pub fn clear_items(&self, kind: Option<ItemKind>) -> ApiResult<usize> {
+        // 运行中的播放会话会持续写进度并把条目当作外键引用，先拒绝清空，避免删到一半。
+        let active = self.player.active()?;
+        if !active.is_empty() {
+            return Err(AppError::Validation(
+                "有正在播放的条目，请先停止播放再清空记录".to_owned(),
+            ));
+        }
         let removed = self.repo.delete_all_items(kind)?;
         self.prune_category_links();
         tracing::info!(
@@ -1151,6 +1640,11 @@ impl Services {
                     "Bangumi 条目 ID 必须是正整数".to_owned(),
                 ));
             }
+        }
+        if self.require_item(id)?.kind == ItemKind::Video {
+            return Err(AppError::Validation(
+                "本地视频不支持绑定 Bangumi 条目".to_owned(),
+            ));
         }
         let item = self.repo.bind_bangumi_subject(id, subject_id)?;
         self.bus.publish(AppEvent::LibraryItemBound {
@@ -1215,14 +1709,22 @@ impl Services {
         finished_episode: u32,
     ) -> ApiResult<Option<PlayingSession>> {
         let item = self.require_item(item_id)?;
-        if item.kind != ItemKind::Anime {
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
             return Ok(None);
         }
-        let folder = PathBuf::from(&item.folder_path);
-        let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let probe = self.probe_result(&item)?;
+        // 自动连播只在同一内容类型内推进：正片播完不会自动跳进特典 / NCOP，
+        // 特典播完也不会倒灌正片；不同内容的进度键天然独立，不会互相覆盖。
+        let finished_special = probe
+            .files
+            .iter()
+            .find(|file| file.episode == Some(finished_episode))
+            .map(|file| file.special)
+            .unwrap_or(false);
         let mut ordered: Vec<(u32, String)> = probe
             .files
             .iter()
+            .filter(|file| file.special == finished_special)
             .filter_map(|file| file.episode.map(|episode| (episode, file.name.clone())))
             .collect();
         ordered.sort_by_key(|(episode, _)| *episode);
@@ -1230,6 +1732,36 @@ impl Services {
             .into_iter()
             .find(|(episode, _)| *episode > finished_episode)
         else {
+            return Ok(None);
+        };
+        self.play_episode(item_id, &file_name).map(Some)
+    }
+
+    /// 播放「指定集之前」的最后一集；已是第一集或找不到时返回 None。
+    pub fn play_previous_episode(
+        &self,
+        item_id: &str,
+        episode: u32,
+    ) -> ApiResult<Option<PlayingSession>> {
+        let item = self.require_item(item_id)?;
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
+            return Ok(None);
+        }
+        let probe = self.probe_result(&item)?;
+        let current_special = probe
+            .files
+            .iter()
+            .find(|file| file.episode == Some(episode))
+            .map(|file| file.special)
+            .unwrap_or(false);
+        let previous = probe
+            .files
+            .iter()
+            .filter(|file| file.special == current_special)
+            .filter_map(|file| file.episode.map(|ep| (ep, file.name.clone())))
+            .filter(|(ep, _)| *ep < episode)
+            .max_by_key(|(ep, _)| *ep);
+        let Some((_, file_name)) = previous else {
             return Ok(None);
         };
         self.play_episode(item_id, &file_name).map(Some)
@@ -1246,6 +1778,16 @@ impl Services {
             let Ok(item) = self.require_item(id) else {
                 continue;
             };
+            // 本地视频自定义封面优先于 Bangumi 缓存
+            let custom = self.item_cover_file(id);
+            if custom.is_file() {
+                if let Ok(bytes) = std::fs::read(&custom) {
+                    if !bytes.is_empty() {
+                        covers.insert(id.clone(), crate::cover::data_url(&bytes));
+                        continue;
+                    }
+                }
+            }
             let Some(subject_id) = item.bangumi_subject_id else {
                 continue;
             };
@@ -1314,6 +1856,14 @@ impl Services {
     /// 不该让详情页报错或转圈。
     pub async fn item_cover(&self, item_id: &str) -> ApiResult<Option<String>> {
         let item = self.require_item(item_id)?;
+        let custom = self.item_cover_file(item_id);
+        if custom.is_file() {
+            let bytes = std::fs::read(&custom)
+                .map_err(|err| AppError::Internal(format!("读取自定义封面失败：{err}")))?;
+            if !bytes.is_empty() {
+                return Ok(Some(crate::cover::data_url(&bytes)));
+            }
+        }
         let Some(subject_id) = item.bangumi_subject_id else {
             return Ok(None);
         };
@@ -1335,12 +1885,14 @@ impl Services {
 
     pub fn play_episode(&self, item_id: &str, file_name: &str) -> ApiResult<PlayingSession> {
         let item = self.require_item(item_id)?;
-        if item.kind != ItemKind::Anime {
-            return Err(AppError::Validation("只有动画条目可以播放".to_owned()));
+        if !matches!(item.kind, ItemKind::Anime | ItemKind::Video) {
+            return Err(AppError::Validation(
+                "只有动画或本地视频条目可以播放".to_owned(),
+            ));
         }
 
         let folder = PathBuf::from(&item.folder_path);
-        let probe = self.anime.probe(&folder, item.file_filter.as_deref())?;
+        let probe = self.probe_result(&item)?;
         let index = probe
             .files
             .iter()
@@ -1354,30 +1906,170 @@ impl Services {
         }
 
         // 先确认文件真实存在，再解析播放器：文件找不到时不该先报播放器的问题。
-        // 未指定播放器时交给系统默认关联程序（按扩展名查注册表）。
+        // 播放方式由设置决定：内嵌 libmpv；外部模式下 player_path 为空则交给系统默认关联程序。
         let settings = self.settings.load()?;
-        let choice = match settings.player_path.clone() {
-            Some(path) => {
-                let template = settings
-                    .player_args
-                    .clone()
-                    .unwrap_or_else(|| crate::settings::DEFAULT_PLAYER_ARGS.to_owned());
-                PlayerBackendChoice::External(path, template)
-            }
-            None => PlayerBackendChoice::System,
-        };
+        let player_settings = self.settings.load_player_settings()?;
+        let choice = PlayerBackendChoice::from_settings(&settings);
 
         // 断点续播：取本集已有进度作为起点，进度写入时按「起点 + 本次时长」累加。
-        let start_seconds = self
+        // 已完成（播放到 EOF）的一集不续到结尾，直接从 0 重播；开始播放后的首次写库会清掉完成标记。
+        let saved = self
             .progress
-            .get(&item.id, episode, ProgressSource::Local)?
-            .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
-            .unwrap_or(0);
+            .get(&item.id, episode, ProgressSource::Local)?;
+        let completed = saved.as_ref().map(|row| row.completed).unwrap_or(false);
+        let start_seconds = if !player_settings.resume_playback {
+            0
+        } else {
+            saved
+                .as_ref()
+                .filter(|row| !row.completed)
+                .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
+                .unwrap_or(0)
+        };
+        if completed {
+            tracing::info!(item = %item.id, episode, "该集已看完，从头开始播放");
+        }
 
+        let using_embedded = choice == PlayerBackendChoice::Embedded;
+        if !using_embedded {
+            // 从内嵌播放切到外部播放：先停止并收尾内嵌会话，避免旧引擎在后台继续出声/推进进度。
+            let embedded_active = self
+                .player
+                .active()?
+                .iter()
+                .any(|session| session.pid == EMBEDDED_PID);
+            if embedded_active {
+                if let Err(err) = self.embedded.stop_playback() {
+                    tracing::debug!(error = %err, "切换外部播放器前停止内嵌播放失败");
+                }
+                if let Err(err) = self.player.check_once() {
+                    tracing::warn!(error = %err, "切换外部播放器前收尾内嵌会话失败");
+                }
+            }
+        }
+        if using_embedded {
+            let mut info = self
+                .embedded_session
+                .lock()
+                .map_err(|_| AppError::Internal("内嵌播放会话状态不可用".to_owned()))?;
+            *info = Some(EmbeddedSessionInfo {
+                item_id: item.id.clone(),
+                episode,
+                file_name: file.name.clone(),
+            });
+        }
         self.ensure_player_backend(choice)?;
-        Ok(self
+        match self
             .player
-            .play(&item.id, episode, &file.name, &uri, start_seconds)?)
+            .play(&item.id, episode, &file.name, &uri, start_seconds)
+        {
+            Ok(session) => {
+                // 播放历史与进度键一致：同一个 (条目, 集号) 只保留一行，重复播放刷新而不是新增。
+                self.record_history_started(
+                    &item.id,
+                    episode,
+                    &file.name,
+                    file.special,
+                    file.special_index,
+                );
+                Ok(session)
+            }
+            Err(err) => {
+                if using_embedded {
+                    if let Ok(mut info) = self.embedded_session.lock() {
+                        *info = None;
+                    }
+                }
+                Err(AppError::Player(err))
+            }
+        }
+    }
+
+    /// 播放历史：记录一次播放开始（同一集重复播放只更新原记录，不产生重复历史）。
+    fn record_history_started(
+        &self,
+        item_id: &str,
+        episode: u32,
+        file_name: &str,
+        special: bool,
+        special_index: Option<u32>,
+    ) {
+        if let Err(err) =
+            self.history
+                .record_started(item_id, episode, file_name, special, special_index)
+        {
+            tracing::warn!(error = %err, item = item_id, episode, "记录播放历史失败");
+        }
+    }
+
+    /// 手动校正进度后同步历史：已有记录刷新时间；没有记录则按当前探测补齐文件信息。
+    fn ensure_history_for_episode(&self, item: &LibraryItem, episode: u32) {
+        match self.history.get(&item.id, episode) {
+            Ok(Some(_)) => {
+                if let Err(err) = self.history.touch(&item.id, episode) {
+                    tracing::warn!(error = %err, item = %item.id, episode, "刷新播放历史失败");
+                }
+            }
+            Ok(None) => match self.probe_result(item) {
+                Ok(probe) => {
+                    if let Some(file) = probe
+                        .files
+                        .iter()
+                        .find(|file| file.episode == Some(episode))
+                    {
+                        self.record_history_started(
+                            &item.id,
+                            episode,
+                            &file.name,
+                            file.special,
+                            file.special_index,
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, item = %item.id, "校正进度时探测文件失败");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, item = %item.id, episode, "读取播放历史失败");
+            }
+        }
+    }
+
+    /// 最近播放历史：位置与完成状态从 progress 读取，历史表只负责「播过哪一集、哪个文件」。
+    pub fn list_play_history(&self, limit: Option<u32>) -> ApiResult<Vec<PlayHistoryDto>> {
+        let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+        let entries = self.history.list_recent(limit)?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Ok(Some(item)) = self.repo.get_item(&entry.item_id) else {
+                continue;
+            };
+            let episode = u32::try_from(entry.episode).unwrap_or_default();
+            let progress = self
+                .progress
+                .get(&entry.item_id, episode, ProgressSource::Local)?;
+            let watched_seconds = progress
+                .as_ref()
+                .map(|row| u64::try_from(row.watched_seconds).unwrap_or_default())
+                .unwrap_or(0);
+            let completed = progress.as_ref().map(|row| row.completed).unwrap_or(false);
+            rows.push(PlayHistoryDto {
+                item_id: entry.item_id,
+                item_title: item.title,
+                item_kind: item.kind,
+                episode,
+                file_name: entry.file_name,
+                special: entry.special,
+                special_index: entry.special_index,
+                status: if completed { "watched" } else { "watching" }.to_owned(),
+                watched_seconds,
+                completed,
+                started_at: entry.started_at,
+                updated_at: entry.updated_at,
+            });
+        }
+        Ok(rows)
     }
 
     pub fn list_progress(&self, item_id: &str) -> ApiResult<Vec<ProgressDto>> {
@@ -1389,6 +2081,7 @@ impl Services {
                 watched_seconds: u64::try_from(row.watched_seconds).unwrap_or_default(),
                 source: row.source,
                 updated_at: row.updated_at,
+                completed: row.completed,
             })
             .collect())
     }
@@ -1403,12 +2096,43 @@ impl Services {
         if episode == 0 {
             return Err(AppError::Validation("集号必须大于 0".to_owned()));
         }
-        self.require_item(item_id)?;
+        let item = self.require_item(item_id)?;
         let row = self
             .progress
             .upsert(item_id, episode, watched_seconds, ProgressSource::Local)?;
+        // 历史跟随手动校正：0 秒 = 未看，移除历史；>0 则刷新时间或补齐记录。
+        if watched_seconds == 0 {
+            if let Err(err) = self.history.remove(item_id, episode) {
+                tracing::warn!(error = %err, item = %item_id, episode, "移除播放历史失败");
+            }
+        } else {
+            self.ensure_history_for_episode(&item, episode);
+        }
         // 播放中的会话要把起点一起校正，否则下一轮轮询会覆盖掉这次手动修改。
         self.player.rebase(item_id, episode, watched_seconds)?;
+        // 内嵌播放中：同时把引擎跳到校正位置，否则真实播放位置会继续推进并覆盖校正值。
+        let embedded_active = self
+            .player
+            .active()
+            .map(|sessions| {
+                sessions.iter().any(|session| {
+                    session.pid == EMBEDDED_PID
+                        && session.item_id == item_id
+                        && session.episode == episode
+                })
+            })
+            .unwrap_or(false);
+        if embedded_active {
+            let target = self
+                .embedded
+                .current_state()
+                .and_then(|state| state.duration_seconds)
+                .map(|duration| (watched_seconds as f64).min(duration))
+                .unwrap_or(watched_seconds as f64);
+            if let Err(err) = self.embedded.seek_to(target) {
+                tracing::warn!(error = %err, item = item_id, episode, target, "校正进度时内嵌播放器跳转失败");
+            }
+        }
         // 手动校正是最明确的一次「我看到第几集」，直接进推送队列；
         // Bangumi 只有「看过 / 未看」，watched_seconds > 0 折算成看过。
         self.enqueue_progress(item_id, episode, watched_seconds)?;
@@ -1417,6 +2141,7 @@ impl Services {
             watched_seconds,
             source: row.source,
             updated_at: row.updated_at,
+            completed: row.completed,
         })
     }
 
@@ -1425,6 +2150,696 @@ impl Services {
         self.launcher.check_once()?;
         self.player.check_once()?;
         Ok(())
+    }
+
+    // ---- 统一播放器命令（阶段三：内嵌 libmpv 后端） ----
+
+    /// 现有播放入口的统一别名：按设置选择内嵌/外部/系统默认播放器。
+    pub fn player_open(&self, item_id: &str, file_name: &str) -> ApiResult<PlayingSession> {
+        self.play_episode(item_id, file_name)
+    }
+
+    /// 播放下一集：未显式传 item/episode 时以当前会话为准。
+    pub fn player_next(
+        &self,
+        item_id: Option<&str>,
+        episode: Option<u32>,
+    ) -> ApiResult<Option<PlayingSession>> {
+        let (item_id, episode) = self.resolve_playback_target(item_id, episode)?;
+        self.play_next_episode(&item_id, episode)
+    }
+
+    /// 播放上一集：未显式传 item/episode 时以当前会话为准。
+    pub fn player_previous(
+        &self,
+        item_id: Option<&str>,
+        episode: Option<u32>,
+    ) -> ApiResult<Option<PlayingSession>> {
+        let (item_id, episode) = self.resolve_playback_target(item_id, episode)?;
+        self.play_previous_episode(&item_id, episode)
+    }
+
+    fn resolve_playback_target(
+        &self,
+        item_id: Option<&str>,
+        episode: Option<u32>,
+    ) -> ApiResult<(String, u32)> {
+        match (item_id, episode) {
+            (Some(item), Some(ep)) => Ok((item.to_owned(), ep)),
+            (None, None) => {
+                let sessions = self.player.active()?;
+                if let Some(session) = sessions
+                    .iter()
+                    .find(|session| session.pid == EMBEDDED_PID)
+                    .or_else(|| sessions.first())
+                {
+                    return Ok((session.item_id.clone(), session.episode));
+                }
+                Err(AppError::Player(PlayerError::MpvNotPlaying))
+            }
+            _ => Err(AppError::Validation(
+                "itemId 与 episode 必须同时提供或同时省略".to_owned(),
+            )),
+        }
+    }
+
+    /// 内嵌控制命令的可用性守卫：外部模式下无内嵌会话时返回明确不支持错误。
+    fn ensure_embedded_control(&self) -> ApiResult<()> {
+        let settings = self.settings.load()?;
+        if settings.playback_mode == PlaybackMode::Embedded {
+            return Ok(());
+        }
+        let embedded_active = self
+            .player
+            .active()
+            .map(|sessions| sessions.iter().any(|session| session.pid == EMBEDDED_PID))
+            .unwrap_or(false);
+        if embedded_active {
+            return Ok(());
+        }
+        Err(AppError::Player(PlayerError::Unsupported(
+            "当前使用外部播放器，内嵌播放控制不可用",
+        )))
+    }
+
+    /// 内嵌引擎句柄（供宿主挂载 DirectComposition 渲染器；未初始化时为 None）。
+    pub fn embedded_engine(&self) -> Option<Arc<player_adapter::MpvEngine>> {
+        self.embedded.engine_handle()
+    }
+
+    /// 确保内嵌引擎已初始化并返回句柄（宿主在 UI 线程挂载 `MpvRenderer` 前调用）。
+    ///
+    /// 初始化失败（例如 libmpv-2.dll 缺失）不影响外部播放器模式；
+    /// 宿主应记录告警并继续启动。
+    pub fn ensure_embedded_engine(&self) -> ApiResult<Arc<player_adapter::MpvEngine>> {
+        self.embedded
+            .ensure_initialized()
+            .map_err(AppError::Player)?;
+        self.embedded
+            .engine_handle()
+            .ok_or_else(|| AppError::Internal("内嵌引擎初始化完成但未返回可用句柄".to_owned()))
+    }
+
+    pub fn player_play(&self) -> ApiResult<PlayerStateDto> {
+        self.ensure_embedded_control()?;
+        self.embedded.play_resume().map_err(AppError::Player)?;
+        self.player_state_dto()
+    }
+
+    pub fn player_pause(&self) -> ApiResult<PlayerStateDto> {
+        self.ensure_embedded_control()?;
+        self.embedded.pause_playback().map_err(AppError::Player)?;
+        self.player_state_dto()
+    }
+
+    pub fn player_stop(&self) -> ApiResult<PlayerStateDto> {
+        self.ensure_embedded_control()?;
+        self.embedded.stop_playback().map_err(AppError::Player)?;
+        // 立即按现有 Player 规则写最终进度并广播结束事件；引擎随后还会发 Stop 事件，
+        // check_once 已无会话可收尾，因此不会重复发 finished。
+        if let Err(err) = self.player.check_once() {
+            tracing::warn!(error = %err, "停止内嵌播放后收尾会话失败");
+        }
+        let state = self.player_state_dto()?;
+        self.publish_player_state_event(&state);
+        Ok(state)
+    }
+
+    pub fn player_seek(&self, seconds: f64) -> ApiResult<PlayerStateDto> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "跳转位置必须是非负有限秒数".to_owned(),
+            )));
+        }
+        self.ensure_embedded_control()?;
+        self.embedded.seek_to(seconds).map_err(AppError::Player)?;
+        // seek 后进度同步：立即把本地进度写到目标位置并重置会话基线，
+        // 引擎异步完成跳转前的旧位置不会在下一轮轮询里把进度写回旧值。
+        if let Some(session) = self
+            .player
+            .active()?
+            .into_iter()
+            .find(|session| session.pid == EMBEDDED_PID)
+        {
+            let target = seconds.max(0.0) as u64;
+            if let Err(err) = self.progress.upsert(
+                &session.item_id,
+                session.episode,
+                target,
+                ProgressSource::Local,
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    item = %session.item_id,
+                    episode = session.episode,
+                    "记录 seek 后进度失败"
+                );
+            } else if let Err(err) = self
+                .player
+                .rebase(&session.item_id, session.episode, target)
+            {
+                tracing::warn!(error = %err, "seek 后重置播放会话基线失败");
+            }
+        }
+        self.player_state_dto()
+    }
+
+    pub fn player_set_volume(&self, volume: f64) -> ApiResult<PlayerStateDto> {
+        if !volume.is_finite() || !(0.0..=100.0).contains(&volume) {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "音量必须在 0 到 100 之间".to_owned(),
+            )));
+        }
+        self.ensure_embedded_control()?;
+        self.embedded.set_volume(volume).map_err(AppError::Player)?;
+        let state = self.player_state_dto()?;
+        self.publish_player_state_event(&state);
+        Ok(state)
+    }
+
+    pub fn player_set_mute(&self, muted: bool) -> ApiResult<PlayerStateDto> {
+        self.ensure_embedded_control()?;
+        self.embedded.set_mute(muted).map_err(AppError::Player)?;
+        let state = self.player_state_dto()?;
+        self.publish_player_state_event(&state);
+        Ok(state)
+    }
+
+    pub fn player_set_speed(&self, speed: f64) -> ApiResult<PlayerStateDto> {
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "倍速必须在 0.25 到 4.0 之间".to_owned(),
+            )));
+        }
+        self.ensure_embedded_control()?;
+        self.embedded.set_speed(speed).map_err(AppError::Player)?;
+        let state = self.player_state_dto()?;
+        self.publish_player_state_event(&state);
+        Ok(state)
+    }
+
+    pub fn player_get_state(&self) -> ApiResult<PlayerStateDto> {
+        self.player_state_dto()
+    }
+
+    pub fn player_get_tracks(&self) -> ApiResult<Vec<PlayerTrackDto>> {
+        let Some(state) = self.embedded.current_state() else {
+            return Ok(Vec::new());
+        };
+        Ok(state.tracks.iter().map(track_dto).collect())
+    }
+
+    /// 选择轨道：`kind` 为 `audio` / `subtitle` / `video`；`track_id=None` 表示音频自动、字幕关闭。
+    pub fn player_select_track(
+        &self,
+        kind: &str,
+        track_id: Option<i64>,
+    ) -> ApiResult<PlayerStateDto> {
+        let kind = parse_track_kind(kind)?;
+        if kind == TrackKind::Video && track_id.is_none() {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "视频轨道必须提供 trackId".to_owned(),
+            )));
+        }
+        self.ensure_embedded_control()?;
+        self.embedded
+            .select_track_kind(kind, track_id)
+            .map_err(AppError::Player)?;
+        self.wait_track_selection(kind, track_id);
+        self.player_state_dto()
+    }
+
+    pub fn player_add_subtitle(&self, path: &str) -> ApiResult<PlayerStateDto> {
+        if path.trim().is_empty() {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "字幕路径不能为空".to_owned(),
+            )));
+        }
+        self.ensure_embedded_control()?;
+        let before = self.embedded.current_state().map(|state| {
+            (
+                state
+                    .tracks
+                    .iter()
+                    .filter(|track| track.kind == TrackKind::Subtitle)
+                    .count(),
+                state.subtitle_track_id,
+            )
+        });
+        self.embedded
+            .add_subtitle_file(Path::new(path))
+            .map_err(AppError::Player)?;
+        if let Some((before_count, before_selected)) = before {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            loop {
+                let loaded = self
+                    .embedded
+                    .current_state()
+                    .map(|state| {
+                        state
+                            .tracks
+                            .iter()
+                            .filter(|track| track.kind == TrackKind::Subtitle)
+                            .count()
+                            > before_count
+                            || state.subtitle_track_id != before_selected
+                    })
+                    .unwrap_or(true);
+                if loaded || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        self.player_state_dto()
+    }
+
+    pub fn player_fullscreen(&self, enabled: bool) -> ApiResult<PlayerStateDto> {
+        self.ensure_embedded_control()?;
+        self.embedded
+            .ensure_initialized()
+            .map_err(AppError::Player)?;
+        self.embedded
+            .set_fullscreen_flag(enabled)
+            .map_err(AppError::Player)?;
+        let state = self.player_state_dto()?;
+        self.publish_player_state_event(&state);
+        Ok(state)
+    }
+
+    /// 读取独立播放器设置中心配置。
+    pub fn get_player_settings(&self) -> ApiResult<PlayerSettings> {
+        self.settings.load_player_settings()
+    }
+
+    /// 保存播放器设置：校验 → 校验高级参数 → 持久化 → 即时应用。
+    ///
+    /// 返回规范化后的设置与需要重新初始化才能完全生效的提示；
+    /// 音频输出等启动期参数已写入持久化配置，引擎下次创建时生效。
+    pub fn save_player_settings(&self, input: PlayerSettings) -> ApiResult<PlayerSettingsUpdate> {
+        let previous = self.settings.load_player_settings()?;
+        let next = normalize_player_settings(input)?;
+        let extra_options = parse_extra_args(&next.extra_args).map_err(AppError::Validation)?;
+        if let Some(engine) = self.embedded.engine_handle() {
+            engine
+                .validate_options(&extra_options)
+                .map_err(AppError::Player)?;
+        }
+        self.settings.store_player_settings(&next)?;
+        self.embedded.configure(mpv_config(&next));
+        let hints = self.apply_player_settings_runtime(&previous, &next, &extra_options);
+        Ok(PlayerSettingsUpdate {
+            settings: next,
+            hints,
+        })
+    }
+
+    /// 恢复播放器设置默认值，并即时应用可运行时调整的参数。
+    pub fn reset_player_settings(&self) -> ApiResult<PlayerSettingsUpdate> {
+        let previous = self.settings.load_player_settings()?;
+        let next = PlayerSettings::default();
+        self.settings.clear_player_settings()?;
+        self.embedded.configure(mpv_config(&next));
+        let hints = self.apply_player_settings_runtime(&previous, &next, &[]);
+        Ok(PlayerSettingsUpdate {
+            settings: next,
+            hints,
+        })
+    }
+
+    /// 把变更的播放器设置即时应用到已初始化的内嵌引擎；启动期参数只累计提示。
+    fn apply_player_settings_runtime(
+        &self,
+        previous: &PlayerSettings,
+        next: &PlayerSettings,
+        extra_options: &[(String, String)],
+    ) -> Vec<String> {
+        let mut hints = Vec::new();
+        let Some(engine) = self.embedded.engine_handle() else {
+            return hints;
+        };
+
+        let previous_options: std::collections::HashMap<String, String> =
+            base_mpv_options(previous).into_iter().collect();
+        for (name, value) in base_mpv_options(next) {
+            if previous_options.get(&name) == Some(&value) {
+                continue;
+            }
+            let applied = if name == "volume" {
+                engine.set_volume(f64::from(next.default_volume))
+            } else {
+                engine.set_property_string(&name, &value)
+            };
+            if let Err(err) = applied {
+                tracing::warn!(option = %name, error = %err, "运行时应用播放器参数失败");
+                hints.push(format!("设置「{name}」已保存，将在下次启动播放器时生效"));
+            }
+        }
+
+        if previous.hwdec != next.hwdec {
+            if let Err(err) = engine.set_property_string("hwdec", &next.hwdec) {
+                tracing::warn!(error = %err, "运行时应用硬件解码设置失败");
+            }
+            hints.push("硬件解码模式已切换，重新打开视频后生效".to_owned());
+        }
+
+        if previous.audio_output != next.audio_output {
+            let label = if next.audio_output == "wasapi" {
+                "WASAPI"
+            } else {
+                "自动"
+            };
+            hints.push(format!("音频输出已切换为「{label}」，重启应用后生效"));
+        }
+        if previous.audio_language != next.audio_language {
+            hints.push("默认音轨偏好将在下次打开视频时生效".to_owned());
+        }
+        if (previous.default_speed - next.default_speed).abs() > f64::EPSILON {
+            if let Err(err) = engine.set_default_speed(next.default_speed) {
+                tracing::warn!(error = %err, "更新引擎默认倍速失败");
+            }
+            if let Err(err) = engine.set_speed(next.default_speed) {
+                tracing::warn!(error = %err, "运行时应用默认倍速失败");
+            }
+        }
+
+        let (changed_extra, removed_extra) = diff_extra_args(previous, next);
+        for (name, value) in extra_options {
+            if !changed_extra
+                .iter()
+                .any(|(changed_name, changed_value)| changed_name == name && changed_value == value)
+            {
+                continue;
+            }
+            if let Err(err) = engine.set_property_string(name, value) {
+                tracing::warn!(option = %name, error = %err, "运行时应用高级参数失败");
+                hints.push(format!(
+                    "高级参数「{name}」已保存，将在下次启动播放器时生效"
+                ));
+            }
+        }
+        if !removed_extra.is_empty() {
+            hints.push(format!(
+                "已移除的高级参数（{}）将在下次启动播放器后失效",
+                removed_extra.join("、")
+            ));
+        }
+
+        self.publish_current_player_state();
+        hints
+    }
+
+    /// 读取当前内嵌引擎的性能监控快照；引擎未初始化时返回空字段。
+    pub fn player_get_stats(&self) -> ApiResult<PlayerStatsDto> {
+        let Some(engine) = self.embedded.engine_handle() else {
+            return Ok(PlayerStatsDto::default());
+        };
+        engine
+            .stats()
+            .map(PlayerStatsDto::from)
+            .map_err(AppError::Player)
+    }
+
+    /// 读取当前文件的章节列表；无章节/未播放时返回空列表。
+    pub fn player_get_chapters(&self) -> ApiResult<Vec<PlayerChapterDto>> {
+        let Some(engine) = self.embedded.engine_handle() else {
+            return Ok(Vec::new());
+        };
+        let chapters = engine.chapters().map_err(AppError::Player)?;
+        Ok(chapters
+            .into_iter()
+            .map(|chapter| PlayerChapterDto {
+                title: chapter.title,
+                time_seconds: chapter.time_seconds,
+            })
+            .collect())
+    }
+
+    /// 截取当前播放文件在 `time_seconds` 处的画面，返回 JPEG data URL（进度条拖动小窗用）。
+    pub fn player_preview_frame(&self, time_seconds: f64) -> ApiResult<String> {
+        if !time_seconds.is_finite() || time_seconds < 0.0 {
+            return Err(AppError::Player(PlayerError::MpvInvalidArgument(
+                "预览帧时间必须是非负有限秒数".to_owned(),
+            )));
+        }
+        let session = self
+            .embedded_session
+            .lock()
+            .map_err(|_| AppError::Internal("内嵌播放会话状态不可用".to_owned()))?
+            .clone()
+            .ok_or(AppError::Player(PlayerError::MpvNotPlaying))?;
+        let item = self.require_item(&session.item_id)?;
+        let media = PathBuf::from(&item.folder_path).join(&session.file_name);
+        if !media.is_file() {
+            return Err(AppError::Player(PlayerError::MediaNotFound(media)));
+        }
+
+        let mut guard = self
+            .thumbnailer
+            .lock()
+            .map_err(|_| AppError::Internal("预览帧状态不可用".to_owned()))?;
+        if guard.is_none() {
+            let engine = self
+                .embedded
+                .engine_handle()
+                .ok_or(AppError::Player(PlayerError::MpvNotPlaying))?;
+            let created =
+                player_adapter::MpvThumbnailer::new(engine.dll_path()).map_err(AppError::Player)?;
+            *guard = Some(created);
+        }
+        let bytes = guard
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("预览帧引擎不可用".to_owned()))?
+            .snapshot(&media, time_seconds)
+            .map_err(AppError::Player)?;
+        use base64::Engine as _;
+        Ok(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ))
+    }
+
+    fn wait_track_selection(&self, kind: TrackKind, track_id: Option<i64>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        loop {
+            let Some(state) = self.embedded.current_state() else {
+                return;
+            };
+            let matched = match (kind, track_id) {
+                (TrackKind::Audio, Some(id)) => state.audio_track_id == Some(id),
+                (TrackKind::Subtitle, Some(id)) => state.subtitle_track_id == Some(id),
+                (TrackKind::Video, Some(id)) => state.video_track_id == Some(id),
+                (TrackKind::Subtitle, None) => state.subtitle_track_id.is_none(),
+                (TrackKind::Video, None) => state.video_track_id.is_none(),
+                (TrackKind::Audio, None) => state
+                    .tracks
+                    .iter()
+                    .any(|track| track.kind == TrackKind::Audio && track.selected),
+                (TrackKind::Unknown, _) => true,
+            };
+            if matched || std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn embedded_session_ids(&self) -> (Option<String>, Option<u32>) {
+        self.embedded_session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|info| (Some(info.item_id), Some(info.episode)))
+            .unwrap_or((None, None))
+    }
+
+    fn player_state_dto(&self) -> ApiResult<PlayerStateDto> {
+        let settings = self.settings.load()?;
+        let mode = settings.playback_mode;
+        let embedded_state = self.embedded.current_state();
+        let session = self
+            .embedded_session
+            .lock()
+            .map_err(|_| AppError::Internal("内嵌播放会话状态不可用".to_owned()))?
+            .clone();
+        let embedded_active = embedded_state
+            .as_ref()
+            .map(|state| is_active_status(state.status))
+            .unwrap_or(false);
+        if mode == PlaybackMode::Embedded || embedded_active {
+            return Ok(player_state_from_engine(
+                mode.as_str(),
+                embedded_state.as_ref(),
+                session.as_ref(),
+            ));
+        }
+        let active = self.player.active()?;
+        if let Some(session) = active
+            .iter()
+            .find(|session| session.pid != EMBEDDED_PID)
+            .or_else(|| active.first())
+        {
+            return Ok(PlayerStateDto {
+                mode: mode.as_str().to_owned(),
+                active: true,
+                status: "playing".to_owned(),
+                item_id: Some(session.item_id.clone()),
+                episode: Some(session.episode),
+                file_name: Some(session.file_name.clone()),
+                position_seconds: Some(session.position_seconds as f64),
+                duration_seconds: None,
+                paused: false,
+                volume: 100.0,
+                muted: false,
+                speed: 1.0,
+                fullscreen: false,
+                audio_track_id: None,
+                subtitle_track_id: None,
+                video_track_id: None,
+                hwdec: None,
+                error: None,
+                tracks: Vec::new(),
+            });
+        }
+        Ok(player_state_from_engine(mode.as_str(), None, None))
+    }
+
+    fn publish_player_state_event(&self, state: &PlayerStateDto) {
+        self.bus.publish(AppEvent::PlayerStateChanged {
+            item_id: state.item_id.clone(),
+            episode: state.episode,
+            file_name: state.file_name.clone(),
+            status: state.status.clone(),
+            paused: state.paused,
+            volume: state.volume,
+            muted: state.muted,
+            speed: state.speed,
+            fullscreen: state.fullscreen,
+            audio_track_id: state.audio_track_id,
+            subtitle_track_id: state.subtitle_track_id,
+            video_track_id: state.video_track_id,
+            position_seconds: state.position_seconds,
+            duration_seconds: state.duration_seconds,
+        });
+    }
+
+    fn publish_current_player_state(&self) {
+        if let Ok(state) = self.player_state_dto() {
+            self.publish_player_state_event(&state);
+        }
+    }
+
+    /// 内嵌引擎事件 → 统一播放器事件 / 立即收尾会话（写最终进度并广播结束）。
+    ///
+    /// 同步纯函数式处理，由独立后台任务串行消费事件流；重复的 PlaybackEnded 只会收尾一次
+    /// （`Player::check_once` 会移除会话，二次调用为空操作）。
+    pub(crate) fn process_embedded_event(&self, event: MpvEvent) {
+        match event {
+            MpvEvent::FileLoading { .. } => {
+                self.publish_current_player_state();
+            }
+            MpvEvent::FileLoaded { path, .. } => {
+                self.publish_current_player_state();
+                let (item_id, episode) = self.embedded_session_ids();
+                let state = self.embedded.current_state();
+                let (video_track_id, codec) =
+                    state.as_ref().map(video_track_info).unwrap_or((None, None));
+                self.bus.publish(AppEvent::PlayerVideoChanged {
+                    item_id: item_id.clone(),
+                    episode,
+                    video_track_id,
+                    codec,
+                });
+                let file_name = self
+                    .embedded_session
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|info| info.file_name.clone()))
+                    .or_else(|| {
+                        Path::new(&path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    });
+                self.bus.publish(AppEvent::PlayerRenderReady {
+                    item_id,
+                    episode,
+                    file_name,
+                });
+            }
+            MpvEvent::TimeChanged {
+                position_seconds,
+                duration_seconds,
+            } => {
+                let (item_id, episode) = self.embedded_session_ids();
+                self.bus.publish(AppEvent::PlayerTimeUpdated {
+                    item_id,
+                    episode,
+                    position_seconds,
+                    duration_seconds,
+                });
+            }
+            MpvEvent::PausedChanged { .. } => {
+                self.publish_current_player_state();
+            }
+            MpvEvent::TracksChanged {
+                tracks,
+                audio_track_id,
+                subtitle_track_id,
+                video_track_id,
+            } => {
+                self.publish_current_player_state();
+                let (item_id, episode) = self.embedded_session_ids();
+                let payloads: Vec<PlayerTrackPayload> = tracks.iter().map(track_payload).collect();
+                self.bus.publish(AppEvent::PlayerTrackChanged {
+                    item_id: item_id.clone(),
+                    episode,
+                    audio_track_id,
+                    subtitle_track_id,
+                    video_track_id,
+                    tracks: payloads,
+                });
+                let selected_video = tracks
+                    .iter()
+                    .find(|track| track.kind == TrackKind::Video && track.selected)
+                    .or_else(|| tracks.iter().find(|track| track.kind == TrackKind::Video));
+                self.bus.publish(AppEvent::PlayerVideoChanged {
+                    item_id,
+                    episode,
+                    video_track_id: video_track_id.or_else(|| selected_video.map(|t| t.id)),
+                    codec: selected_video.and_then(|track| track.codec.clone()),
+                });
+            }
+            MpvEvent::PlaybackEnded { .. } => {
+                // 先让现有 Player 会话机制收尾（写最终进度 + 发 legacy/unified finished），
+                // 再广播结束后的状态；重复事件不会重复发 finished。
+                if let Err(err) = self.player.check_once() {
+                    tracing::warn!(error = %err, "内嵌播放结束收尾失败");
+                }
+                self.publish_current_player_state();
+            }
+            MpvEvent::Error { message, path } => {
+                let (item_id, episode) = self.embedded_session_ids();
+                self.bus.publish(AppEvent::PlayerErrorOccurred {
+                    item_id,
+                    episode,
+                    message,
+                    path,
+                });
+            }
+        }
+    }
+
+    async fn run_player_events(self: Arc<Self>) {
+        let mut receiver = self.embedded.subscribe_events();
+        loop {
+            match receiver.recv().await {
+                Ok(event) => self.process_embedded_event(event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "内嵌播放器事件订阅落后，已跳过部分事件");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
     }
 
     // ---- M3 同步（离线骨架） ----
@@ -1481,8 +2896,7 @@ impl Services {
     /// 永远「找不到第 N 集」的失败记录，还会在同步页常驻。
     /// 探测失败时按正片处理：目录暂时读不到，不该成为丢掉真实进度的理由。
     fn is_special_episode(&self, item: &LibraryItem, episode: u32) -> bool {
-        let folder = PathBuf::from(&item.folder_path);
-        match self.anime.probe(&folder, item.file_filter.as_deref()) {
+        match self.probe_result(item) {
             Ok(probe) => probe
                 .files
                 .iter()
@@ -1505,6 +2919,29 @@ impl Services {
         // 放在绑定判断之后：未绑定条目本来就不同步，没必要为它去探测目录。
         if item.kind == ItemKind::Anime && self.is_special_episode(&item, episode) {
             tracing::debug!(item = %item.id, episode, "附属内容不参与云端同步");
+            return Ok(());
+        }
+        // 去重：同一集最近的队列项（含已推送完成）与本次「看过 / 未看」语义相同就不重复入队。
+        // Bangumi 单集只有布尔看过状态，重复完成记录没有必要多次推送。
+        let entries = self.sync_queue.list_all()?;
+        let latest_watched = entries.iter().rev().find_map(|entry| {
+            if entry.item_id.as_deref() != Some(item.id.as_str())
+                || entry.op != library_core::model::sync_op::PROGRESS
+            {
+                return None;
+            }
+            ProgressPayload::from_json(&entry.payload_json)
+                .ok()
+                .filter(|payload| payload.episode == episode)
+                .map(|payload| payload.watched_seconds > 0)
+        });
+        if latest_watched == Some(watched_seconds > 0) {
+            tracing::debug!(
+                item = %item.id,
+                episode,
+                watched = watched_seconds > 0,
+                "相同看过状态的进度已在队列中或已推送，跳过重复入队"
+            );
             return Ok(());
         }
         let payload = ProgressPayload {
@@ -2156,11 +3593,16 @@ impl Services {
                 folder.display()
             )));
         }
+        let folder_abs = explorer_visible_path(
+            &folder
+                .canonicalize()
+                .map_err(|err| AppError::Internal(format!("条目目录不可访问：{err}")))?,
+        );
 
         match file_name {
             None => {
                 std::process::Command::new("explorer")
-                    .arg(&folder)
+                    .arg(&folder_abs)
                     .spawn()
                     .map_err(|err| AppError::Internal(format!("打开资源管理器失败：{err}")))?;
             }
@@ -2173,18 +3615,15 @@ impl Services {
                     )));
                 }
                 // 文件名来自前端，先 canonicalize 再确认没跑出条目目录。
-                let folder_abs = folder
-                    .canonicalize()
-                    .map_err(|err| AppError::Internal(format!("条目目录不可访问：{err}")))?;
-                let target_abs = target
-                    .canonicalize()
-                    .map_err(|err| AppError::Internal(format!("文件不可访问：{err}")))?;
+                let target_abs = explorer_visible_path(
+                    &target
+                        .canonicalize()
+                        .map_err(|err| AppError::Internal(format!("文件不可访问：{err}")))?,
+                );
                 if !target_abs.starts_with(&folder_abs) {
                     return Err(AppError::Validation("文件不在条目目录内".to_owned()));
                 }
-                std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", target_abs.display()))
-                    .spawn()
+                reveal_in_explorer(&target_abs)
                     .map_err(|err| AppError::Internal(format!("打开资源管理器失败：{err}")))?;
             }
         }
@@ -2227,6 +3666,11 @@ impl Services {
         let root = match item.kind {
             ItemKind::Anime => settings.anime_root.clone(),
             ItemKind::Game => settings.game_root.clone(),
+            ItemKind::Video => settings
+                .resource_roots
+                .iter()
+                .find(|root| root.kind == ItemKind::Video)
+                .map(|root| root.path.clone()),
         }
         .ok_or_else(|| AppError::Validation("尚未配置对应根目录，无法校验删除位置".to_owned()))?;
 
@@ -2259,6 +3703,7 @@ impl Services {
         crate::delete::remove_folder(&folder, mode, self.remover.as_ref())
             .map_err(AppError::Internal)?;
         self.repo.delete_item(&item.id)?;
+        let _ = std::fs::remove_file(self.item_cover_file(&item.id));
         self.prune_category_links();
         self.bus.publish(AppEvent::LibraryItemDeleted {
             id: item.id.clone(),
@@ -2571,7 +4016,7 @@ impl Services {
         let items = self.repo.list_items(None)?;
         let unbound: Vec<&LibraryItem> = items
             .iter()
-            .filter(|item| item.bangumi_subject_id.is_none())
+            .filter(|item| item.kind != ItemKind::Video && item.bangumi_subject_id.is_none())
             .collect();
         let mut report = AutoMatchReportDto {
             unbound_scanned: unbound.len(),
@@ -2583,6 +4028,7 @@ impl Services {
             let subject_type = match item.kind {
                 ItemKind::Anime => 2,
                 ItemKind::Game => 4,
+                ItemKind::Video => continue,
             };
             // 候选标题：先条目名（文件夹名），再目录内文件名派生的系列名。
             // 「壳目录」场景里文件夹名是用户随手起的，真正能对上 Bangumi 的往往是文件名。
@@ -2763,9 +4209,15 @@ impl Services {
             return Err(AppError::Sync(bangumi_sync::SyncError::NotAuthorized));
         }
         let item = self.require_item(item_id)?;
+        if item.kind == ItemKind::Video {
+            return Err(AppError::Validation(
+                "本地视频不支持在 Bangumi 搜索或绑定".to_owned(),
+            ));
+        }
         let subject_type = match item.kind {
             ItemKind::Anime => 2,
             ItemKind::Game => 4,
+            ItemKind::Video => unreachable!("本地视频已在上方拒绝"),
         };
         let query = keyword
             .map(|value| value.trim().to_owned())
@@ -3021,14 +4473,37 @@ impl Services {
     /// 顺带覆盖「刚关掉播放器就退出」的情况——那一跳会把会话结束事件发出去。
     /// 故意不额外入同步队列：半集进度不该被当成「看过」推到云端。
     pub fn flush_before_exit(&self) {
+        let mut finished_any = false;
         match self.player.check_once() {
-            Ok(finished) => {
-                if !finished.is_empty() {
-                    // 会话结束事件由后台订阅任务入队，给它一点时间跑完再让进程退出。
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            }
+            Ok(finished) => finished_any |= !finished.is_empty(),
             Err(err) => tracing::warn!(error = %err, "退出前刷新播放进度失败"),
+        }
+        // 内嵌引擎运行在本进程内：退出前先停止并做最后一次会话收尾/进度落盘，再释放 libmpv。
+        let embedded_active = self
+            .player
+            .active()
+            .map(|sessions| sessions.iter().any(|session| session.pid == EMBEDDED_PID))
+            .unwrap_or(false);
+        if embedded_active {
+            if let Err(err) = self.embedded.stop_playback() {
+                tracing::debug!(error = %err, "退出前停止内嵌播放器失败");
+            }
+            match self.player.check_once() {
+                Ok(finished) => finished_any |= !finished.is_empty(),
+                Err(err) => tracing::warn!(error = %err, "退出前收尾内嵌播放会话失败"),
+            }
+        }
+        if finished_any {
+            // 会话结束事件由后台订阅任务入队，给它一点时间跑完再让进程退出。
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // 先释放预览帧句柄（独立 libmpv），再释放主引擎。
+        if let Ok(mut guard) = self.thumbnailer.lock() {
+            let _ = guard.take();
+        }
+        if self.embedded.is_initialized() {
+            self.embedded.shutdown();
+            tracing::info!("退出前已释放内嵌播放器资源");
         }
     }
 
@@ -3264,6 +4739,7 @@ impl Services {
             return Ok(());
         }
         let backend: Arc<dyn PlayerBackend> = match &choice {
+            PlayerBackendChoice::Embedded => Arc::clone(&self.embedded_backend),
             PlayerBackendChoice::System => Arc::new(SystemDefaultPlayer::new()),
             PlayerBackendChoice::External(path, template) => {
                 Arc::new(ExternalPlayerAdapter::new(path.clone()).with_arguments(template))
@@ -3317,16 +4793,22 @@ impl Services {
         episode_count(&value)
     }
 
-    fn probe(&self, item: &LibraryItem) -> MediaProbe {
+    /// 按条目类型选择对应扫描器的文件探测；失败时原样返回错误给调用方处理。
+    fn probe_result(&self, item: &LibraryItem) -> library_core::Result<MediaProbe> {
         let folder = PathBuf::from(&item.folder_path);
-        let result = match item.kind {
+        match item.kind {
             ItemKind::Anime => {
                 let hint = self.first_season_episodes(item);
                 self.anime
                     .probe_with_hint(&folder, item.file_filter.as_deref(), hint)
             }
             ItemKind::Game => self.game.probe(&folder),
-        };
+            ItemKind::Video => self.video.probe(&folder, item.file_filter.as_deref()),
+        }
+    }
+
+    fn probe(&self, item: &LibraryItem) -> MediaProbe {
+        let result = self.probe_result(item);
         match result {
             Ok(probe) => probe,
             Err(err) => {
@@ -3364,6 +4846,7 @@ impl Services {
             player_args: settings
                 .player_args
                 .unwrap_or_else(|| crate::settings::DEFAULT_PLAYER_ARGS.to_owned()),
+            playback_mode: settings.playback_mode.as_str().to_owned(),
             bangumi_client_id: if builtin {
                 None
             } else {
@@ -3389,6 +4872,145 @@ impl Services {
             close_to_tray: settings.close_to_tray,
             hide_nsfw: settings.hide_nsfw,
         }
+    }
+}
+
+fn is_active_status(status: MpvStatus) -> bool {
+    matches!(
+        status,
+        MpvStatus::Opening | MpvStatus::Playing | MpvStatus::Paused
+    )
+}
+
+fn player_status_str(status: MpvStatus) -> &'static str {
+    match status {
+        MpvStatus::Idle => "idle",
+        MpvStatus::Opening => "opening",
+        MpvStatus::Playing => "playing",
+        MpvStatus::Paused => "paused",
+        MpvStatus::Stopped => "stopped",
+        MpvStatus::Ended => "ended",
+        MpvStatus::Error => "error",
+    }
+}
+
+fn track_kind_str(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Video => "video",
+        TrackKind::Audio => "audio",
+        TrackKind::Subtitle => "subtitle",
+        TrackKind::Unknown => "unknown",
+    }
+}
+
+fn parse_track_kind(raw: &str) -> ApiResult<TrackKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "audio" | "aid" => Ok(TrackKind::Audio),
+        "subtitle" | "sub" | "sid" => Ok(TrackKind::Subtitle),
+        "video" | "vid" => Ok(TrackKind::Video),
+        other => Err(AppError::Player(PlayerError::MpvInvalidArgument(format!(
+            "未知轨道类型：{other}"
+        )))),
+    }
+}
+
+fn track_dto(track: &TrackInfo) -> PlayerTrackDto {
+    PlayerTrackDto {
+        id: track.id,
+        kind: track_kind_str(track.kind).to_owned(),
+        title: track.title.clone(),
+        lang: track.lang.clone(),
+        codec: track.codec.clone(),
+        selected: track.selected,
+        default: track.default,
+        forced: track.forced,
+        external: track.external,
+        external_file_name: track.external_filename.clone(),
+    }
+}
+
+fn track_payload(track: &TrackInfo) -> PlayerTrackPayload {
+    PlayerTrackPayload {
+        id: track.id,
+        kind: track_kind_str(track.kind).to_owned(),
+        title: track.title.clone(),
+        lang: track.lang.clone(),
+        codec: track.codec.clone(),
+        selected: track.selected,
+        default: track.default,
+        forced: track.forced,
+        external: track.external,
+        external_filename: track.external_filename.clone(),
+    }
+}
+
+fn video_track_info(state: &MpvState) -> (Option<i64>, Option<String>) {
+    let selected = state
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video && track.selected);
+    let any_video = selected.or_else(|| {
+        state
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+    });
+    (
+        state
+            .video_track_id
+            .or_else(|| any_video.map(|track| track.id)),
+        any_video.and_then(|track| track.codec.clone()),
+    )
+}
+
+fn player_state_from_engine(
+    mode: &str,
+    state: Option<&MpvState>,
+    info: Option<&EmbeddedSessionInfo>,
+) -> PlayerStateDto {
+    match state {
+        Some(state) => PlayerStateDto {
+            mode: mode.to_owned(),
+            active: is_active_status(state.status),
+            status: player_status_str(state.status).to_owned(),
+            item_id: info.map(|info| info.item_id.clone()),
+            episode: info.map(|info| info.episode),
+            file_name: info.map(|info| info.file_name.clone()),
+            position_seconds: state.position_seconds,
+            duration_seconds: state.duration_seconds,
+            paused: state.paused,
+            volume: state.volume,
+            muted: state.muted,
+            speed: state.speed,
+            fullscreen: state.fullscreen,
+            audio_track_id: state.audio_track_id,
+            subtitle_track_id: state.subtitle_track_id,
+            video_track_id: state.video_track_id,
+            hwdec: state.hwdec.clone(),
+            error: state.error.clone(),
+            tracks: state.tracks.iter().map(track_dto).collect(),
+        },
+        None => PlayerStateDto {
+            mode: mode.to_owned(),
+            active: false,
+            status: "idle".to_owned(),
+            item_id: None,
+            episode: None,
+            file_name: None,
+            position_seconds: None,
+            duration_seconds: None,
+            paused: false,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            fullscreen: false,
+            audio_track_id: None,
+            subtitle_track_id: None,
+            video_track_id: None,
+            hwdec: None,
+            error: None,
+            tracks: Vec::new(),
+        },
     }
 }
 
@@ -3468,6 +5090,21 @@ fn candidate_from(item: LibraryItem) -> ItemCandidateDto {
     }
 }
 
+/// FNV-1a 64 位哈希：只用于缩略图缓存文件名，不需要密码学强度。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 自动连播生效值：条目显式设置优先；未设置时动画默认开、本地视频默认关。
+fn auto_next_enabled(item: &LibraryItem) -> bool {
+    item.auto_next.unwrap_or(item.kind != ItemKind::Video)
+}
+
 fn summary_from(item: &LibraryItem, probe: &MediaProbe) -> ItemSummaryDto {
     ItemSummaryDto {
         id: item.id.clone(),
@@ -3481,6 +5118,7 @@ fn summary_from(item: &LibraryItem, probe: &MediaProbe) -> ItemSummaryDto {
         rating: item.rating,
         collection_updated_at: item.collection_updated_at.clone(),
         nsfw: item.nsfw,
+        auto_next: auto_next_enabled(item),
         media: MediaSummaryDto {
             file_count: probe.file_count,
             episode_hint: probe.episode_hint.clone(),
@@ -3632,6 +5270,7 @@ fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Anime => "动画",
         ItemKind::Game => "游戏",
+        ItemKind::Video => "本地视频",
     }
 }
 
@@ -3652,9 +5291,126 @@ fn merge_scan_report(slot: &mut Option<ScanReport>, report: ScanReport) {
     }
 }
 
+/// 去掉 `canonicalize` 在 Windows 上附带的 verbatim 前缀（`\\?\`）。
+///
+/// 资源管理器不认 `\\?\D:\...` 形式，直接传过去 `/select` 会定位失败；
+/// UNC 前缀 `\\?\UNC\server\share` 还原成 `\\server\share`。
+fn explorer_visible_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// 在系统默认文件管理器里选中 `target`。
+///
+/// Windows 优先走 Shell API `SHOpenFolderAndSelectItems`：由系统交给默认文件管理器处理，
+/// 装了 Arke 等第三方文件管理器的机器也能正确接管；失败时回退 `explorer /select,"路径"`
+/// （用 `raw_arg` 避免带空格路径被整段加引号）。
+fn reveal_in_explorer(target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if shell_reveal(target) {
+            return Ok(());
+        }
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("explorer");
+        command.raw_arg(format!("/select,\"{}\"", target.display()));
+        command.spawn().map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(target);
+        command.spawn().map(|_| ())
+    }
+}
+
+/// 通过 `SHOpenFolderAndSelectItems` 打开父目录并选中目标文件（Windows）。
+#[cfg(windows)]
+fn shell_reveal(target: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Pidl = *const c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: Pidl,
+            cidl: u32,
+            apidl: *const Pidl,
+            dwflags: u32,
+        ) -> i32;
+        fn ILCreateFromPathW(pszpath: *const u16) -> *mut c_void;
+        fn ILFree(pidl: Pidl);
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pvreserved: *mut c_void, dwcoinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    let parent_w: Vec<u16> = parent
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+    unsafe {
+        let init = CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        let should_uninit = init >= 0;
+        if init < 0 && init != RPC_E_CHANGED_MODE {
+            return false;
+        }
+        let parent_pidl = ILCreateFromPathW(parent_w.as_ptr());
+        if parent_pidl.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return false;
+        }
+        let target_pidl = ILCreateFromPathW(target_w.as_ptr());
+        let mut ok = false;
+        if !target_pidl.is_null() {
+            let apidl = [target_pidl as Pidl];
+            let hr = SHOpenFolderAndSelectItems(parent_pidl as Pidl, 1, apidl.as_ptr(), 0);
+            ok = hr >= 0;
+            ILFree(target_pidl as Pidl);
+        }
+        ILFree(parent_pidl as Pidl);
+        if should_uninit {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use player_adapter::{
+        MpvEvent, MpvState, MpvStatus, PlaybackEndReason, PlayerState, Result as PlayerResult,
+        TrackInfo, TrackKind, EMBEDDED_PID,
+    };
     use std::fs;
     use std::time::Duration;
 
@@ -3945,9 +5701,9 @@ mod tests {
     fn category_detection_marks_depth_limit_as_truncated() {
         let base = temp_root("cat-depth");
         let root = base.join("anime");
-        // 根下连续 7 层目录，最后放一个视频：第 5 层应标记 truncated（第 6 层仍是分类）。
+        // 根下连续 10 层目录，最后放一个视频：第 8 层应标记 truncated（第 9 层及更深不再展开）。
         let mut dir = root.clone();
-        for level in 1..=7 {
+        for level in 1..=10 {
             dir = dir.join(format!("L{level}"));
         }
         fs::create_dir_all(&dir).expect("dirs");
@@ -3964,15 +5720,15 @@ mod tests {
             .expect("roots");
 
         let tree = services.detect_category_dirs().expect("detect");
-        // 根目录是第 1 层，向下最多展开到第 5 层。
+        // 根目录是第 1 层，向下最多展开到第 8 层（2026-12-17 由 5 放宽到 8）。
         let mut node = &tree[0].node;
         let mut depth = 1;
         while let Some(child) = node.children.first() {
             node = child;
             depth += 1;
         }
-        assert_eq!(depth, 5, "候选树最多展开到第 5 层");
-        assert!(node.truncated, "第 5 层还有子目录，应标记截断");
+        assert_eq!(depth, 8, "候选树最多展开到第 8 层");
+        assert!(node.truncated, "第 8 层还有子目录，应标记截断");
 
         fs::remove_dir_all(base).ok();
     }
@@ -4163,6 +5919,7 @@ mod tests {
                 metadata_cache_dir: None,
                 player_path: Some("C:\\Windows\\System32\\where.exe".into()),
                 player_args: Some("\"{file}\" /seek={seconds}".into()),
+                playback_mode: None,
                 plugins_dir: None,
                 close_to_tray: true,
                 hide_nsfw: true,
@@ -5267,6 +7024,22 @@ mod tests {
     }
 
     #[test]
+    fn explorer_visible_path_strips_verbatim_prefix() {
+        assert_eq!(
+            explorer_visible_path(Path::new(r"\\?\D:\gamev\动画\第 01 集.mkv")),
+            PathBuf::from(r"D:\gamev\动画\第 01 集.mkv")
+        );
+        assert_eq!(
+            explorer_visible_path(Path::new(r"\\?\UNC\server\share\a.mkv")),
+            PathBuf::from(r"\\server\share\a.mkv")
+        );
+        assert_eq!(
+            explorer_visible_path(Path::new(r"D:\gamev\a.mkv")),
+            PathBuf::from(r"D:\gamev\a.mkv")
+        );
+    }
+
+    #[test]
     fn open_in_explorer_rejects_missing_target() {
         let base = temp_root("explorer-guard");
         let services = services(&base);
@@ -5443,6 +7216,1078 @@ mod tests {
         assert_eq!(err.code(), "validation_error");
         assert!(show.exists());
         assert!(services.get_item(&id).is_ok());
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    // ---- 阶段三：内嵌播放后端与现有会话/进度/同步链路 ----
+
+    struct FakeEmbedded {
+        state: std::sync::Mutex<MpvState>,
+        events: tokio::sync::broadcast::Sender<MpvEvent>,
+        states: tokio::sync::broadcast::Sender<PlayerState>,
+        resume_applied: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeEmbedded {
+        fn new() -> Arc<Self> {
+            let (events, _) = tokio::sync::broadcast::channel(64);
+            let (states, _) = tokio::sync::broadcast::channel(8);
+            Arc::new(Self {
+                state: std::sync::Mutex::new(MpvState::default()),
+                events,
+                states,
+                resume_applied: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn snapshot(&self) -> MpvState {
+            self.state.lock().expect("state").clone()
+        }
+
+        fn set_position(&self, seconds: f64) {
+            let mut state = self.state.lock().expect("state");
+            state.position_seconds = Some(seconds);
+        }
+
+        fn finish(&self, reason: PlaybackEndReason) {
+            let mut state = self.state.lock().expect("state");
+            state.status = match reason {
+                PlaybackEndReason::Eof => MpvStatus::Ended,
+                PlaybackEndReason::Error => MpvStatus::Error,
+                _ => MpvStatus::Stopped,
+            };
+            state.paused = false;
+            state.last_end_reason = Some(reason);
+        }
+
+        fn seek_impl(&self, seconds: f64) -> PlayerResult<()> {
+            if !seconds.is_finite() || seconds < 0.0 {
+                return Err(PlayerError::MpvInvalidArgument(
+                    "跳转位置必须是非负有限秒数".to_owned(),
+                ));
+            }
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            if !matches!(
+                state.status,
+                MpvStatus::Opening | MpvStatus::Playing | MpvStatus::Paused
+            ) {
+                return Err(PlayerError::MpvNotPlaying);
+            }
+            if let Some(duration) = state.duration_seconds {
+                if duration > 0.0 && seconds > duration + 0.001 {
+                    return Err(PlayerError::MpvInvalidArgument(
+                        "跳转位置超过媒体时长".to_owned(),
+                    ));
+                }
+            }
+            state.position_seconds = Some(seconds);
+            Ok(())
+        }
+    }
+
+    fn fake_tracks() -> Vec<TrackInfo> {
+        vec![
+            TrackInfo {
+                id: 1,
+                kind: TrackKind::Video,
+                title: None,
+                lang: None,
+                codec: Some("h264".to_owned()),
+                selected: true,
+                default: true,
+                forced: false,
+                external: false,
+                external_filename: None,
+            },
+            TrackInfo {
+                id: 1,
+                kind: TrackKind::Audio,
+                title: Some("English".to_owned()),
+                lang: Some("eng".to_owned()),
+                codec: Some("aac".to_owned()),
+                selected: true,
+                default: true,
+                forced: false,
+                external: false,
+                external_filename: None,
+            },
+        ]
+    }
+
+    impl PlayerBackend for FakeEmbedded {
+        fn name(&self) -> &'static str {
+            "embedded-mpv"
+        }
+
+        fn play(&self, uri: &Path, start_seconds: u64) -> PlayerResult<u32> {
+            if !uri.is_file() {
+                return Err(PlayerError::MediaNotFound(uri.to_path_buf()));
+            }
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            *state = MpvState {
+                status: MpvStatus::Playing,
+                position_seconds: Some(start_seconds as f64),
+                duration_seconds: Some(120.0),
+                tracks: fake_tracks(),
+                audio_track_id: Some(1),
+                video_track_id: Some(1),
+                ..MpvState::default()
+            };
+            self.resume_applied
+                .store(start_seconds > 0, std::sync::atomic::Ordering::Release);
+            Ok(EMBEDDED_PID)
+        }
+
+        fn pause(&self) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            if !matches!(
+                state.status,
+                MpvStatus::Opening | MpvStatus::Playing | MpvStatus::Paused
+            ) {
+                return Err(PlayerError::MpvNotPlaying);
+            }
+            state.status = MpvStatus::Paused;
+            state.paused = true;
+            Ok(())
+        }
+
+        fn seek(&self, seconds: u64) -> PlayerResult<()> {
+            self.seek_impl(seconds as f64)
+        }
+
+        fn stop(&self) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            state.status = MpvStatus::Stopped;
+            state.paused = false;
+            state.last_end_reason = Some(PlaybackEndReason::Stop);
+            Ok(())
+        }
+
+        fn get_position(&self, pid: u32) -> PlayerResult<Option<u64>> {
+            if pid != EMBEDDED_PID {
+                return Ok(None);
+            }
+            let state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            Ok(state
+                .position_seconds
+                .map(|seconds| seconds.max(0.0) as u64))
+        }
+
+        fn on_state_change(&self) -> tokio::sync::broadcast::Receiver<PlayerState> {
+            self.states.subscribe()
+        }
+
+        fn resume_applied(&self) -> bool {
+            self.resume_applied
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn uses_process_liveness(&self) -> bool {
+            false
+        }
+
+        fn session_alive(&self, pid: u32) -> bool {
+            pid == EMBEDDED_PID
+                && matches!(
+                    self.snapshot().status,
+                    MpvStatus::Opening | MpvStatus::Playing | MpvStatus::Paused
+                )
+        }
+
+        fn single_session_pid(&self) -> Option<u32> {
+            Some(EMBEDDED_PID)
+        }
+
+        fn is_embedded(&self) -> bool {
+            true
+        }
+
+        fn finish_reason(&self, pid: u32) -> &'static str {
+            if pid != EMBEDDED_PID {
+                return "unknown";
+            }
+            match self.snapshot().last_end_reason {
+                Some(PlaybackEndReason::Eof) => "eof",
+                Some(PlaybackEndReason::Stop) => "stop",
+                Some(PlaybackEndReason::Error) => "error",
+                Some(PlaybackEndReason::Quit) => "quit",
+                _ => "unknown",
+            }
+        }
+    }
+
+    impl EmbeddedPlayer for FakeEmbedded {
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MpvEvent> {
+            self.events.subscribe()
+        }
+
+        fn engine_handle(&self) -> Option<Arc<player_adapter::MpvEngine>> {
+            None
+        }
+
+        fn is_initialized(&self) -> bool {
+            true
+        }
+
+        fn current_state(&self) -> Option<MpvState> {
+            Some(self.snapshot())
+        }
+
+        fn ensure_initialized(&self) -> PlayerResult<()> {
+            Ok(())
+        }
+
+        fn play_resume(&self) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            match state.status {
+                MpvStatus::Paused | MpvStatus::Playing | MpvStatus::Opening => {
+                    state.status = MpvStatus::Playing;
+                    state.paused = false;
+                    Ok(())
+                }
+                _ => Err(PlayerError::MpvNotPlaying),
+            }
+        }
+
+        fn pause_playback(&self) -> PlayerResult<()> {
+            PlayerBackend::pause(self)
+        }
+
+        fn stop_playback(&self) -> PlayerResult<()> {
+            PlayerBackend::stop(self)
+        }
+
+        fn seek_to(&self, seconds: f64) -> PlayerResult<()> {
+            self.seek_impl(seconds)
+        }
+
+        fn set_volume(&self, volume: f64) -> PlayerResult<()> {
+            if !volume.is_finite() || !(0.0..=100.0).contains(&volume) {
+                return Err(PlayerError::MpvInvalidArgument(
+                    "音量必须在 0 到 100 之间".to_owned(),
+                ));
+            }
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            state.volume = volume;
+            Ok(())
+        }
+
+        fn set_mute(&self, muted: bool) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            state.muted = muted;
+            Ok(())
+        }
+
+        fn set_speed(&self, speed: f64) -> PlayerResult<()> {
+            if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+                return Err(PlayerError::MpvInvalidArgument(
+                    "倍速必须在 0.25 到 4.0 之间".to_owned(),
+                ));
+            }
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            state.speed = speed;
+            Ok(())
+        }
+
+        fn set_fullscreen_flag(&self, enabled: bool) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            state.fullscreen = enabled;
+            Ok(())
+        }
+
+        fn list_tracks(&self) -> PlayerResult<Vec<TrackInfo>> {
+            Ok(self.snapshot().tracks)
+        }
+
+        fn select_track_kind(&self, kind: TrackKind, track_id: Option<i64>) -> PlayerResult<()> {
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            if let Some(id) = track_id {
+                if !state
+                    .tracks
+                    .iter()
+                    .any(|track| track.kind == kind && track.id == id)
+                {
+                    return Err(PlayerError::MpvInvalidArgument(format!(
+                        "未知轨道（{kind:?}，{id}）"
+                    )));
+                }
+            }
+            for track in &mut state.tracks {
+                if track.kind == kind {
+                    track.selected = track_id == Some(track.id);
+                }
+            }
+            match kind {
+                TrackKind::Audio => state.audio_track_id = track_id,
+                TrackKind::Subtitle => state.subtitle_track_id = track_id,
+                TrackKind::Video => state.video_track_id = track_id,
+                TrackKind::Unknown => {}
+            }
+            Ok(())
+        }
+
+        fn add_subtitle_file(&self, path: &Path) -> PlayerResult<()> {
+            if !path.is_file() {
+                return Err(PlayerError::SubtitleNotFound(path.to_path_buf()));
+            }
+            let mut state = self.state.lock().map_err(|_| PlayerError::LockPoisoned)?;
+            let next_id = state
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Subtitle)
+                .map(|track| track.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            for track in &mut state.tracks {
+                if track.kind == TrackKind::Subtitle {
+                    track.selected = false;
+                }
+            }
+            state.tracks.push(TrackInfo {
+                id: next_id,
+                kind: TrackKind::Subtitle,
+                title: None,
+                lang: None,
+                codec: Some("subrip".to_owned()),
+                selected: true,
+                default: false,
+                forced: false,
+                external: true,
+                external_filename: Some(path.to_string_lossy().into_owned()),
+            });
+            state.subtitle_track_id = Some(next_id);
+            Ok(())
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    fn embedded_services(base: &Path, fake: Arc<FakeEmbedded>) -> Services {
+        let embedded: Arc<dyn EmbeddedPlayer> = fake.clone();
+        let backend: Arc<dyn PlayerBackend> = fake;
+        Services::build_full_with_embedded(
+            &base.join("library.db"),
+            &base.join("cache"),
+            Arc::new(InMemoryTokenStore::new()),
+            None,
+            test_remover(),
+            embedded,
+            backend,
+        )
+        .expect("embedded services")
+    }
+
+    #[test]
+    fn embedded_playback_reuses_player_progress_guards_and_finishes_once() {
+        let base = temp_root("embedded-playback");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let invalid = services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("bogus".into()),
+                ..Default::default()
+            })
+            .expect_err("非法播放方式");
+        assert_eq!(invalid.code(), "validation_error");
+
+        let (_show, id) = anime_item(&services, &base);
+        assert_eq!(
+            services.get_settings().expect("settings").playback_mode,
+            "embedded"
+        );
+        services.set_progress(&id, 1, 30).expect("seed");
+
+        let session = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        assert_eq!(session.episode, 1);
+        assert_eq!(session.pid, EMBEDDED_PID);
+        assert_eq!(session.start_seconds, 30);
+        assert!(session.resume_applied, "内嵌引擎应从已有进度续播");
+
+        let active = services.active_sessions().expect("active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].pid, EMBEDDED_PID);
+        assert!(active[0].position_seconds >= 30);
+
+        let state = services.player_get_state().expect("state");
+        assert_eq!(state.mode, "embedded");
+        assert!(state.active);
+        assert_eq!(state.item_id.as_deref(), Some(id.as_str()));
+        assert_eq!(state.episode, Some(1));
+        assert_eq!(state.tracks.len(), 2);
+        assert_eq!(services.player_get_tracks().expect("tracks").len(), 2);
+
+        // 统一控制命令与参数校验。
+        assert!(services.player_pause().expect("pause").paused);
+        assert!(!services.player_play().expect("resume").paused);
+        assert_eq!(services.player_set_volume(40.0).expect("vol").volume, 40.0);
+        assert!(services.player_set_mute(true).expect("mute").muted);
+        assert_eq!(services.player_set_speed(1.5).expect("speed").speed, 1.5);
+        assert_eq!(
+            services.player_seek(12.0).expect("seek").position_seconds,
+            Some(12.0)
+        );
+        let after_seek = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(after_seek.watched_seconds, 12, "seek 后应立即同步本地进度");
+        assert_eq!(
+            services.player_set_volume(150.0).unwrap_err().code(),
+            "player_invalid_argument"
+        );
+        assert_eq!(
+            services
+                .player_select_track("unknown", None)
+                .unwrap_err()
+                .code(),
+            "player_invalid_argument"
+        );
+        let sub_path = base.join("sub.srt");
+        fs::write(
+            &sub_path,
+            "1
+00:00:00,000 --> 00:00:02,000
+hello
+",
+        )
+        .expect("sub");
+        let with_sub = services
+            .player_add_subtitle(&sub_path.to_string_lossy())
+            .expect("add sub");
+        assert!(with_sub
+            .tracks
+            .iter()
+            .any(|track| track.external && track.selected));
+        assert_eq!(
+            services
+                .player_add_subtitle(&base.join("missing.srt").to_string_lossy())
+                .unwrap_err()
+                .code(),
+            "player_subtitle_not_found"
+        );
+        services
+            .player_select_track("subtitle", None)
+            .expect("disable subtitle");
+        assert!(services
+            .player_get_state()
+            .expect("state")
+            .subtitle_track_id
+            .is_none());
+
+        // 播放中手动校正：同步 seek 内嵌引擎并被 Player::rebase 保护，不被下一轮覆盖。
+        services.set_progress(&id, 1, 60).expect("correct");
+        assert_eq!(fake.snapshot().position_seconds, Some(60.0));
+        services.tick().expect("tick");
+        let stored = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(stored.watched_seconds, 60);
+
+        // 活跃会话阻止删除和清空。
+        assert_eq!(
+            services
+                .delete_item(&id, DeleteMode::Permanent, Some("Test Show"))
+                .unwrap_err()
+                .code(),
+            "validation_error"
+        );
+        assert_eq!(
+            services.clear_items(None).unwrap_err().code(),
+            "validation_error"
+        );
+
+        // 结束事件只收尾一次并写入最终进度；重复事件不重复广播。
+        fake.set_position(75.0);
+        fake.finish(PlaybackEndReason::Eof);
+        let mut events = services.bus().subscribe();
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        let mut legacy_finished = 0usize;
+        let mut unified_finished = 0usize;
+        let mut finished_reason = None;
+        while let Ok(event) = events.try_recv() {
+            match event.as_ref() {
+                AppEvent::PlayerSessionFinished { embedded, .. } => {
+                    legacy_finished += 1;
+                    assert!(*embedded);
+                }
+                AppEvent::PlayerPlaybackFinished {
+                    reason, embedded, ..
+                } => {
+                    unified_finished += 1;
+                    finished_reason = Some((reason.clone(), *embedded));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(legacy_finished, 1);
+        assert_eq!(unified_finished, 1);
+        assert_eq!(finished_reason, Some(("eof".to_owned(), true)));
+        assert!(services.active_sessions().expect("active").is_empty());
+        let final_progress = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(final_progress.watched_seconds, 75);
+        assert!(final_progress.completed, "播放到 EOF 应标记完成");
+
+        // 自动连播/上一集/最后一集继续复用现有条目解析。
+        let next = services
+            .play_next_episode(&id, 1)
+            .expect("next")
+            .expect("ep2");
+        assert_eq!(next.episode, 2);
+        assert_eq!(next.pid, EMBEDDED_PID);
+        let previous = services
+            .player_previous(None, None)
+            .expect("previous")
+            .expect("ep1");
+        assert_eq!(previous.episode, 1);
+        assert_eq!(
+            previous.start_seconds, 0,
+            "已看完的第 1 集重播应从 0 开始，而不是从片尾续播"
+        );
+        assert!(services
+            .play_next_episode(&id, 2)
+            .expect("last next")
+            .is_none());
+
+        // 全屏标记与 stop 命令：停止后立即收尾，再播放返回 not_playing。
+        assert!(
+            services
+                .player_fullscreen(true)
+                .expect("fullscreen")
+                .fullscreen
+        );
+        let stopped = services.player_stop().expect("stop");
+        assert_eq!(stopped.status, "stopped");
+        assert!(!stopped.active);
+        assert!(services.active_sessions().expect("active").is_empty());
+        assert_eq!(
+            services.player_play().unwrap_err().code(),
+            "player_not_playing"
+        );
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn embedded_only_eof_enqueues_completion_once_and_replay_starts_from_zero() {
+        let base = temp_root("embedded-sync-complete");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+
+        let mut events = services.bus().subscribe();
+        let drain_finished = |events: &mut tokio::sync::broadcast::Receiver<Arc<AppEvent>>| {
+            let mut count = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(event.as_ref(), AppEvent::PlayerPlaybackFinished { .. }) {
+                    count += 1;
+                    services.handle_progress_sync_event(event.as_ref());
+                }
+            }
+            count
+        };
+
+        // 中途停止：保存进度、未完成、不进同步队列。
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        fake.set_position(75.0);
+        fake.finish(PlaybackEndReason::Stop);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Stop,
+        });
+        assert_eq!(drain_finished(&mut events), 1);
+        let stopped = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(stopped.watched_seconds, 75);
+        assert!(!stopped.completed);
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "中途退出不能把未看完的剧集推成看过"
+        );
+
+        // 重新播放并播到 EOF：写入完成、入队一条完成记录。
+        let resumed = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay");
+        assert_eq!(resumed.start_seconds, 75, "未完成的进度应续播");
+        fake.set_position(120.0);
+        fake.finish(PlaybackEndReason::Eof);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        assert_eq!(drain_finished(&mut events), 1);
+        let completed = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(completed.watched_seconds, 120);
+        assert!(completed.completed);
+        let queue = services.list_sync_queue().expect("queue");
+        assert_eq!(queue.len(), 1, "完成事件应进入同步队列");
+        assert_eq!(queue[0].op, "progress");
+
+        // 重复结束事件 / 重复完成通知不重复入队。
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        assert_eq!(drain_finished(&mut events), 0, "重复结束事件不重复广播");
+        services
+            .enqueue_session_progress(&id, 1, 120)
+            .expect("duplicate completion");
+        assert_eq!(
+            services.list_sync_queue().expect("queue").len(),
+            1,
+            "相同看过状态的完成记录不重复入队"
+        );
+
+        // 已看完的一集重新播放应从 0 开始，并清除完成标记。
+        let replay = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay completed");
+        assert_eq!(replay.start_seconds, 0);
+        let reset = services
+            .list_progress(&id)
+            .expect("progress")
+            .into_iter()
+            .find(|row| row.episode == 1)
+            .expect("row");
+        assert_eq!(reset.watched_seconds, 0);
+        assert!(!reset.completed, "重播开始后清除完成标记");
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn embedded_event_bridge_publishes_unified_camel_case_events() {
+        let base = temp_root("embedded-events");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        let mut events = services.bus().subscribe();
+        services.process_embedded_event(MpvEvent::FileLoaded {
+            path: "D:/anime/show/01.mkv".into(),
+            duration_seconds: Some(120.0),
+        });
+        services.process_embedded_event(MpvEvent::TimeChanged {
+            position_seconds: 3.5,
+            duration_seconds: Some(120.0),
+        });
+        services.process_embedded_event(MpvEvent::TracksChanged {
+            tracks: fake_tracks(),
+            audio_track_id: Some(1),
+            subtitle_track_id: None,
+            video_track_id: Some(1),
+        });
+        services.process_embedded_event(MpvEvent::Error {
+            message: "boom".into(),
+            path: Some("D:/anime/show/01.mkv".into()),
+        });
+
+        let mut topics: Vec<String> = Vec::new();
+        let mut track_envelope_checked = false;
+        let mut time_payload_checked = false;
+        while let Ok(event) = events.try_recv() {
+            topics.push(event.topic().to_owned());
+            let envelope = event.to_envelope().expect("envelope");
+            if envelope.topic == "player:time:updated" {
+                assert_eq!(envelope.payload["itemId"], id);
+                assert_eq!(envelope.payload["episode"], 1);
+                assert!((envelope.payload["positionSeconds"].as_f64().unwrap() - 3.5).abs() < 1e-6);
+                time_payload_checked = true;
+            }
+            if envelope.topic == "player:track:changed" {
+                assert_eq!(
+                    envelope.payload["tracks"][0]["externalFileName"],
+                    serde_json::Value::Null
+                );
+                assert_eq!(envelope.payload["audioTrackId"], 1);
+                track_envelope_checked = true;
+            }
+        }
+        for expected in [
+            "player:state:changed",
+            "player:video:changed",
+            "player:render:ready",
+            "player:time:updated",
+            "player:track:changed",
+            "player:error:occurred",
+        ] {
+            assert!(
+                topics.iter().any(|topic| topic == expected),
+                "缺少统一事件 {expected}，实际：{topics:?}"
+            );
+        }
+        assert!(track_envelope_checked);
+        assert!(time_payload_checked);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn play_history_tracks_regular_and_special_without_overwriting() {
+        let base = temp_root("play-history");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (show, id) = anime_item(&services, &base);
+        let specials = show.join("SPs");
+        fs::create_dir_all(&specials).expect("specials");
+        fs::write(specials.join("SP 01.mkv"), b"x").expect("sp1");
+        fs::write(specials.join("SP 02.mkv"), b"x").expect("sp2");
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+
+        let detail = services.get_item(&id).expect("detail");
+        let special_file = detail
+            .files
+            .iter()
+            .find(|file| file.special)
+            .expect("special file");
+        let special_episode = special_file.episode.expect("special episode");
+        assert_eq!(special_episode, 3, "特典接在正片之后拿全局唯一集号");
+
+        // 重复开始同一集：历史只有一行（更新而不是新增），状态为观看中。
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play ep1");
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("replay ep1");
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 1, "同一集重复播放不应产生重复历史");
+        assert_eq!(history[0].episode, 1);
+        assert_eq!(history[0].status, "watching");
+        assert!(!history[0].special);
+
+        // 播到 EOF：完成标记与观看状态更新为已看完。
+        fake.set_position(120.0);
+        fake.finish(PlaybackEndReason::Eof);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Eof,
+        });
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history[0].status, "watched");
+        assert!(history[0].completed);
+        assert_eq!(history[0].watched_seconds, 120);
+
+        // 播放特典：历史单独一行、进度互不覆盖，且不进入 Bangumi 同步队列。
+        let played = services
+            .play_episode(&id, &special_file.name)
+            .expect("play special");
+        assert_eq!(played.episode, special_episode);
+        let progress = services.list_progress(&id).expect("progress");
+        let regular = progress
+            .iter()
+            .find(|row| row.episode == 1 && row.source == "local")
+            .expect("regular row");
+        assert_eq!(regular.watched_seconds, 120);
+        assert!(regular.completed);
+        let special_row = progress
+            .iter()
+            .find(|row| row.episode == special_episode && row.source == "local")
+            .expect("special row");
+        assert_eq!(special_row.watched_seconds, 0);
+        assert!(!special_row.completed);
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].episode, special_episode, "最近播放排在最前");
+        assert!(history[0].special);
+        assert_eq!(history[0].special_index, Some(1));
+        services
+            .set_progress(&id, special_episode, 20)
+            .expect("special progress");
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "特典不参与云端同步"
+        );
+
+        // 手动校正为 0 秒 = 未看：移除对应历史；>0 则补齐/刷新历史。
+        services
+            .set_progress(&id, special_episode, 0)
+            .expect("clear special");
+        let history = services.list_play_history(None).expect("history");
+        assert!(history.iter().all(|row| row.episode != special_episode));
+        services.set_progress(&id, 2, 30).expect("manual ep2");
+        let history = services.list_play_history(None).expect("history");
+        let manual = history
+            .iter()
+            .find(|row| row.episode == 2)
+            .expect("manual history");
+        assert_eq!(manual.file_name, "Test Show - 02.mkv");
+        assert_eq!(manual.status, "watching");
+        assert_eq!(manual.watched_seconds, 30);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn failed_playback_does_not_leave_empty_history_row() {
+        let base = temp_root("failed-history");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services
+            .bind_bangumi_subject(&id, Some(400602))
+            .expect("bind");
+        let mut events = services.bus().subscribe();
+        services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        assert_eq!(
+            services.list_play_history(None).expect("history").len(),
+            1,
+            "开始播放时记录历史"
+        );
+        fake.finish(PlaybackEndReason::Error);
+        services.process_embedded_event(MpvEvent::PlaybackEnded {
+            reason: PlaybackEndReason::Error,
+        });
+        while let Ok(event) = events.try_recv() {
+            services.handle_progress_sync_event(event.as_ref());
+        }
+        assert!(
+            services
+                .list_play_history(None)
+                .expect("history")
+                .is_empty(),
+            "加载失败且 0 秒的会话不应留在播放历史里"
+        );
+        assert!(
+            services.list_sync_queue().expect("queue").is_empty(),
+            "错误退出不入同步队列"
+        );
+        assert!(services.active_sessions().expect("active").is_empty());
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn auto_next_stays_within_same_content_class() {
+        let base = temp_root("auto-next-class");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (show, id) = anime_item(&services, &base);
+        let specials = show.join("SPs");
+        fs::create_dir_all(&specials).expect("specials");
+        fs::write(specials.join("SP 01.mkv"), b"x").expect("sp1");
+        fs::write(specials.join("SP 02.mkv"), b"x").expect("sp2");
+
+        let next = services
+            .play_next_episode(&id, 1)
+            .expect("next")
+            .expect("ep2");
+        assert_eq!(next.episode, 2);
+        assert!(
+            services
+                .play_next_episode(&id, 2)
+                .expect("end of main")
+                .is_none(),
+            "正片最后一集结束后不应自动跳进特典"
+        );
+        assert!(
+            services
+                .play_previous_episode(&id, 3)
+                .expect("first special has no previous")
+                .is_none(),
+            "特典的上一集不应跨回正片"
+        );
+        let special_next = services
+            .play_next_episode(&id, 3)
+            .expect("special next")
+            .expect("special 2");
+        assert_eq!(special_next.episode, 4);
+        assert!(services
+            .play_next_episode(&id, 4)
+            .expect("end of specials")
+            .is_none());
+        let special_previous = services
+            .play_previous_episode(&id, 4)
+            .expect("special previous")
+            .expect("special 1");
+        assert_eq!(special_previous.episode, 3);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn unparsed_video_files_use_sequential_episodes_and_history() {
+        let base = temp_root("unparsed-videos");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let anime = base.join("anime");
+        let show = anime.join("[Group] No Episode Show");
+        fs::create_dir_all(&show).expect("show");
+        fs::write(show.join("first cut.mkv"), b"x").expect("first");
+        fs::write(show.join("second cut.mkv"), b"x").expect("second");
+        services
+            .save_settings(&SettingsInput {
+                anime_root: Some(anime.to_string_lossy().into()),
+                game_root: None,
+                resource_roots: None,
+                metadata_cache_dir: None,
+                player_path: None,
+                ..Default::default()
+            })
+            .expect("save");
+        services.scan().expect("scan");
+        let id = services.list_items(None).expect("list")[0].id.clone();
+
+        // 没有集号的文件按顺序补号，播放、进度与历史共用同一个入口集号。
+        let detail = services.get_item(&id).expect("detail");
+        let episodes: Vec<Option<u32>> = detail.files.iter().map(|file| file.episode).collect();
+        assert_eq!(episodes, [Some(1), Some(2)]);
+        let session = services.play_episode(&id, "second cut.mkv").expect("play");
+        assert_eq!(session.episode, 2);
+        let history = services.list_play_history(None).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].episode, 2);
+        assert_eq!(history[0].file_name, "second cut.mkv");
+        assert!(!history[0].special);
+
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn player_settings_persist_validate_and_control_resume() {
+        let base = temp_root("player-settings");
+        let fake = FakeEmbedded::new();
+        let services = embedded_services(&base, fake.clone());
+        services
+            .save_settings(&SettingsInput {
+                playback_mode: Some("embedded".into()),
+                ..Default::default()
+            })
+            .expect("mode");
+        let (_show, id) = anime_item(&services, &base);
+        services.set_progress(&id, 1, 30).expect("seed progress");
+
+        // 关闭断点续播：即使已有进度也从 0 开始；其余字段规范化后持久化。
+        let input = PlayerSettings {
+            resume_playback: false,
+            default_speed: 1.25,
+            subtitle_font: "  Noto Sans CJK SC  ".to_owned(),
+            subtitle_color: "#ff0000".to_owned(),
+            subtitle_position: "top".to_owned(),
+            audio_language: "jpn".to_owned(),
+            ..PlayerSettings::default()
+        };
+        let saved = services.save_player_settings(input).expect("save settings");
+        assert!(saved.hints.is_empty(), "无引擎时只持久化，不产生运行时提示");
+        assert_eq!(saved.settings.subtitle_font, "Noto Sans CJK SC");
+        assert_eq!(saved.settings.subtitle_color, "#FF0000");
+        let stored = services.get_player_settings().expect("get settings");
+        assert!(!stored.resume_playback);
+        assert_eq!(stored.default_speed, 1.25);
+        assert_eq!(stored.audio_language, "jpn");
+
+        let session = services
+            .play_episode(&id, "Test Show - 01.mkv")
+            .expect("play");
+        assert_eq!(session.start_seconds, 0, "关闭断点续播后应从 0 开始");
+        assert!(!session.resume_applied);
+
+        // 非法值与保留的高级参数必须拒绝，且不覆盖已保存配置。
+        let mut bad = stored.clone();
+        bad.subtitle_font_size = 500;
+        assert_eq!(
+            services
+                .save_player_settings(bad)
+                .expect_err("bad size")
+                .code(),
+            "validation_error"
+        );
+        let mut reserved = stored.clone();
+        reserved.extra_args = "vo=libmpv".to_owned();
+        assert_eq!(
+            services
+                .save_player_settings(reserved)
+                .expect_err("reserved extra arg")
+                .code(),
+            "validation_error"
+        );
+        assert_eq!(services.get_player_settings().expect("still saved"), stored);
+
+        // 恢复默认清除持久化键，回到默认值；引擎未初始化时统计返回空快照。
+        let reset = services.reset_player_settings().expect("reset");
+        assert_eq!(reset.settings, PlayerSettings::default());
+        assert_eq!(
+            services.get_player_settings().expect("default"),
+            PlayerSettings::default()
+        );
+        let stats = services.player_get_stats().expect("stats");
+        assert!(stats.fps.is_none() && stats.video_codec.is_none());
 
         fs::remove_dir_all(base).ok();
     }

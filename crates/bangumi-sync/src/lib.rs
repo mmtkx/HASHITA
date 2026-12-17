@@ -37,6 +37,6 @@ pub use rate_limit::{backoff_delay, RateLimiter};
 pub use title_table::native_title_for;
 pub use token::{InMemoryTokenStore, KeyringTokenStore, TokenSet, TokenStore};
 pub use types::{
-    AccountProfile, CloudCollection, CloudEpisodeProgress, CollectionPayload, LocalCollection,
-    LocalProgress, ProgressPayload, RelatedSubject, SubjectSearchHit,
+    AccountProfile, CloudCollection, CloudEpisodeProgress, CollectionPayload, EpisodeTitle,
+    LocalCollection, LocalProgress, ProgressPayload, RelatedSubject, SubjectSearchHit,
 };

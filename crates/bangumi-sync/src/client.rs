@@ -60,6 +60,14 @@ pub trait BangumiClient: Send + Sync {
         subject_id: i64,
     ) -> BoxFut<'_, SyncResult<Vec<RelatedSubject>>>;
 
+    /// 拉取条目剧集标题（`/v0/episodes`）；不支持或未授权的实现返回空列表。
+    fn fetch_episodes(
+        &self,
+        _subject_id: i64,
+    ) -> BoxFut<'_, SyncResult<Vec<crate::types::EpisodeTitle>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// 按关键词搜索条目。`subject_type`：2 动画 / 4 游戏（Bangumi 类型编号）。
     fn search_subjects(
         &self,

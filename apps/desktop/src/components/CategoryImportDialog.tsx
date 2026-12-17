@@ -189,7 +189,7 @@ function NodeRow({
 }: {
   node: CategoryDirNode;
   /** 只有根节点带类型标签。 */
-  kind?: 'anime' | 'game';
+  kind?: 'anime' | 'game' | 'video';
   selected: Set<string>;
   onToggle: (path: string) => void;
   disabled: boolean;
@@ -213,7 +213,7 @@ function NodeRow({
         <span className="min-w-0 flex-1 truncate font-bold">{node.name}</span>
         {kind && (
           <span className="font-mono-tech text-[10px] opacity-70">
-            {kind === 'anime' ? '动画' : '游戏'}
+            {kind === 'anime' ? '动画' : kind === 'video' ? '本地视频' : '游戏'}
           </span>
         )}
         {node.itemCount > 0 && (
@@ -222,7 +222,7 @@ function NodeRow({
           </span>
         )}
         {node.truncated && (
-          <span className="text-[10px] font-bold text-[var(--accent-tertiary)]">已达 5 层</span>
+          <span className="text-[10px] font-bold text-[var(--accent-tertiary)]">已达 8 层</span>
         )}
       </label>
       {node.children.map((child) => (

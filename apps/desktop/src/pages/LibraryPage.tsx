@@ -15,14 +15,17 @@ import {
   ApiError,
   activeSessions as fetchActiveSessions,
   autoMatch,
+  formatDuration,
+  getItem,
   getSettings,
   itemCover,
   detectCategoryDirs,
   itemCovers,
   listCategories,
   listItems,
+  listPlayHistory,
   listProgress,
-  playNextEpisode,
+  playEpisode,
   refreshMetadataBatch,
   runningGames,
   scanLibrary,
@@ -33,6 +36,8 @@ import {
   type CategoryDirRoot,
   type ItemKind,
   type ItemSummary,
+  type PlayHistoryRow,
+  type ProgressRow,
 } from '../api';
 import ClearItemsDialog from '../components/ClearItemsDialog';
 import CategoryImportDialog from '../components/CategoryImportDialog';
@@ -52,9 +57,11 @@ interface Props {
   presetShortcut?: (LibraryPresetShortcut & { nonce: number }) | null;
   onOpen: (id: string) => void;
   onConfigure: () => void;
+  /** 内嵌 libmpv 播放时打开全窗口播放器浮层。 */
+  onOpenPlayer: (itemId: string) => void;
 }
 
-const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏' };
+const KIND_LABEL: Record<ItemKind, string> = { anime: '动画', game: '游戏', video: '本地视频' };
 const UNCLASSIFIED = 0;
 
 const STATUS_ANIME: [number, string][] = [
@@ -82,11 +89,12 @@ const STATUS_MIXED: [number, string][] = [
 function statusOptions(kind: ItemKind | null): [number, string][] {
   if (kind === 'game') return STATUS_GAME;
   if (kind === 'anime') return STATUS_ANIME;
+  if (kind === 'video') return [];
   return STATUS_MIXED;
 }
 
 function statusLabel(kind: ItemKind, code: number | null): string | null {
-  if (code === null) return null;
+  if (code === null || kind === 'video') return null;
   const table = kind === 'game' ? STATUS_GAME : STATUS_ANIME;
   return table.find(([value]) => value === code)?.[1] ?? null;
 }
@@ -97,11 +105,17 @@ type BoundFilter = 'all' | 'bound' | 'unbound';
 function describeMedia(item: ItemSummary): string {
   const { fileCount, episodeHint } = item.media;
   if (fileCount === 0) return '未发现文件';
-  const unit = item.kind === 'anime' ? '个视频' : '个可执行';
+  const unit = item.kind === 'game' ? '个可执行' : '个视频';
   return episodeHint ? `${fileCount} ${unit} · ${episodeHint}` : `${fileCount} ${unit}`;
 }
 
-export default function LibraryPage({ version, presetShortcut, onOpen, onConfigure }: Props) {
+export default function LibraryPage({
+  version,
+  presetShortcut,
+  onOpen,
+  onConfigure,
+  onOpenPlayer,
+}: Props) {
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [kind, setKind] = useState<ItemKind | null>(presetShortcut?.kind ?? null);
   const [keyword, setKeyword] = useState('');
@@ -123,6 +137,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   const [picking, setPicking] = useState<{ id: string; title: string } | null>(null);
   const [runningIds, setRunningIds] = useState<string[]>([]);
   const [sessions, setSessions] = useState<ActiveSession[]>([]);
+  const [history, setHistory] = useState<PlayHistoryRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [issues, setIssues] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
@@ -173,6 +188,18 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   }, [version]);
 
   useEffect(() => {
+    let cancelled = false;
+    listPlayHistory(8)
+      .then((rows) => {
+        if (!cancelled) setHistory(rows);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [version]);
+
+  useEffect(() => {
     localStorage.setItem('hashita.viewMode', viewMode);
   }, [viewMode]);
 
@@ -210,6 +237,16 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         fetchActiveSessions()
           .then((active) => {
             if (!disposed) setSessions(active);
+          })
+          .catch(() => undefined);
+      }
+      if (
+        envelope.topic === 'player:playback:finished' ||
+        envelope.topic === 'player:session:finished'
+      ) {
+        listPlayHistory(8)
+          .then((rows) => {
+            if (!disposed) setHistory(rows);
           })
           .catch(() => undefined);
       }
@@ -463,16 +500,62 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
     setError(null);
     setNotice(null);
     try {
-      const rows = await listProgress(item.id);
-      const lastWatched = rows
-        .filter((row) => row.watchedSeconds > 0)
-        .reduce((max, row) => Math.max(max, row.episode), 0);
-      const session = await playNextEpisode(item.id, lastWatched);
-      setNotice(
-        session
-          ? `已开始播放《${item.title}》第 ${session.episode} 集`
-          : `《${item.title}》已是最后一集`,
-      );
+      const [detail, rows] = await Promise.all([getItem(item.id), listProgress(item.id)]);
+      const files = detail.files.map((file, index) => ({
+        file,
+        episode: file.episode ?? index + 1,
+      }));
+      // 主按钮只服务正片；只有特典时退回全部文件。特典从「选集」进入。
+      const regular = files.filter((entry) => !entry.file.special);
+      const pool = regular.length > 0 ? regular : files;
+      if (pool.length === 0) {
+        setNotice(`《${item.title}》没有可播放的视频文件`);
+        return;
+      }
+      const byEpisode = new Map<number, ProgressRow>();
+      for (const row of rows) {
+        const existing = byEpisode.get(row.episode);
+        if (!existing || row.source === 'local') byEpisode.set(row.episode, row);
+      }
+      // 1) 有本地未看完的进度：直接续播最近观看的那一集。
+      const partial = pool
+        .map((entry) => ({ entry, row: byEpisode.get(entry.episode) }))
+        .filter(
+          ({ row }) => row && row.source === 'local' && row.watchedSeconds > 0 && !row.completed,
+        )
+        .sort((left, right) =>
+          (right.row?.updatedAt ?? '').localeCompare(left.row?.updatedAt ?? ''),
+        )[0];
+      let target = partial?.entry;
+      if (!target) {
+        // 2) 否则找已看过的最后一集，播它之后的下一集（不会把特典当成正片下一集）。
+        const watched = pool.filter((entry) => {
+          const row = byEpisode.get(entry.episode);
+          return Boolean(row && (row.watchedSeconds > 0 || row.completed));
+        });
+        if (watched.length > 0) {
+          const lastIndex = Math.max(
+            ...watched.map((entry) =>
+              pool.findIndex((candidate) => candidate.episode === entry.episode),
+            ),
+          );
+          target = pool[lastIndex + 1];
+          if (!target) {
+            setNotice(`《${item.title}》已是最后一集`);
+            return;
+          }
+        } else {
+          // 3) 完全没看过：从第一集（正片）开始。
+          target = pool[0];
+        }
+      }
+      const session = await playEpisode(item.id, target.file.name);
+      if (session.pid === 0) {
+        setNotice(null);
+        onOpenPlayer(item.id);
+        return;
+      }
+      setNotice(`已开始播放《${item.title}》第 ${session.episode} 集`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -496,7 +579,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
   }
 
   function handleQuickAction(item: ItemSummary) {
-    if (item.kind === 'anime') {
+    if (item.kind !== 'game') {
       setPicking({ id: item.id, title: item.title });
     } else {
       void handleLaunchGame(item);
@@ -542,16 +625,18 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
             <Trash2 className="h-3.5 w-3.5" />
             清空条目
           </button>
-          <button
-            type="button"
-            onClick={() => void handleAutoMatch()}
-            disabled={matching}
-            title="搜索 Bangumi 并自动绑定当前未绑定条目"
-            className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {matching ? '匹配中…' : '自动匹配'}
-          </button>
+          {kind !== 'video' && (
+            <button
+              type="button"
+              onClick={() => void handleAutoMatch()}
+              disabled={matching}
+              title="搜索 Bangumi 并自动绑定当前未绑定条目"
+              className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-clash)] bg-[var(--accent-secondary-soft)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:bg-[var(--accent-secondary)] hover:text-[var(--text-on-secondary)] disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {matching ? '匹配中…' : '自动匹配'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleScan()}
@@ -577,6 +662,40 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
         />
       )}
 
+      {/* 播放历史：按最近播放排序，点击回到条目详情 */}
+      {history.length > 0 && (
+        <div className="clip-chamfer-md flex flex-wrap items-center gap-2 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2">
+          <span className="font-mono-tech text-[10px] font-bold tracking-[0.18em] text-[var(--accent-secondary)] uppercase">
+            RECENT // 播放历史
+          </span>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            {history.map((entry) => (
+              <button
+                key={`${entry.itemId}-${entry.episode}`}
+                type="button"
+                onClick={() => onOpen(entry.itemId)}
+                title={entry.fileName}
+                className="clip-chamfer-sm inline-flex max-w-[280px] items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)]"
+              >
+                <span className="truncate">{entry.itemTitle}</span>
+                <span className="font-mono-tech shrink-0 text-[var(--text-muted)]">
+                  {entry.special
+                    ? `特典 ${entry.specialIndex ?? entry.episode}`
+                    : `第 ${entry.episode} 集`}
+                </span>
+                <span className="font-mono-tech shrink-0 text-[10px] text-[var(--accent-secondary)]">
+                  {entry.completed
+                    ? '已看完'
+                    : entry.watchedSeconds > 0
+                      ? `观看中 ${formatDuration(entry.watchedSeconds)}`
+                      : '观看中'}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* 主筛选与视图工具栏 */}
       <div className="clip-chamfer-md flex flex-wrap items-center justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
         {/* 类型切分 */}
@@ -585,13 +704,21 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
             { key: null, label: '全部' },
             { key: 'anime' as ItemKind, label: '动画' },
             { key: 'game' as ItemKind, label: '游戏' },
+            { key: 'video' as ItemKind, label: '本地视频' },
           ].map((option) => {
             const active = kind === option.key;
             return (
               <button
                 key={option.label}
                 type="button"
-                onClick={() => setKind(option.key)}
+                onClick={() => {
+                  setKind(option.key);
+                  if (option.key === 'video') {
+                    // 本地视频不参与 Bangumi 绑定与收藏状态
+                    setBound('all');
+                    setStatus(null);
+                  }
+                }}
                 className={`clip-skew-badge px-3.5 py-1 text-xs font-extrabold transition ${
                   active
                     ? 'bg-[var(--accent-primary)] text-[var(--text-on-primary)]'
@@ -606,16 +733,18 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
 
         {/* 绑定、排序、搜索与视图切换 */}
         <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
-          <select
-            value={bound}
-            onChange={(event) => setBound(event.target.value as BoundFilter)}
-            title="按 Bangumi 绑定状态筛选"
-            className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
-          >
-            <option value="all">全部绑定状态</option>
-            <option value="bound">只看已绑定</option>
-            <option value="unbound">只看未绑定</option>
-          </select>
+          {kind !== 'video' && (
+            <select
+              value={bound}
+              onChange={(event) => setBound(event.target.value as BoundFilter)}
+              title="按 Bangumi 绑定状态筛选"
+              className="clip-chamfer-sm border border-[var(--border-subtle)] bg-[var(--bg-deep)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-secondary)] focus:outline-none"
+            >
+              <option value="all">全部绑定状态</option>
+              <option value="bound">只看已绑定</option>
+              <option value="unbound">只看未绑定</option>
+            </select>
+          )}
 
           <select
             value={sort}
@@ -703,7 +832,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
           );
         })}
 
-        {unclassified > 0 && (
+        {kind !== 'video' && unclassified > 0 && (
           <button
             type="button"
             onClick={() => setStatus(status === UNCLASSIFIED ? null : UNCLASSIFIED)}
@@ -863,8 +992,8 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
                   <th className="px-3 py-3">标题</th>
                   <th className="w-20 px-3 py-3">类型</th>
                   <th className="w-40 px-3 py-3">文件</th>
-                  <th className="w-28 px-3 py-3">Bangumi</th>
-                  <th className="w-24 px-3 py-3">状态</th>
+                  {kind !== 'video' && <th className="w-28 px-3 py-3">Bangumi</th>}
+                  {kind !== 'video' && <th className="w-24 px-3 py-3">状态</th>}
                   <th className="px-3 py-3">文件夹</th>
                   <th className="w-36 px-3 py-3 text-right">操作</th>
                 </tr>
@@ -894,29 +1023,37 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      <StatusBadge tone={item.kind === 'anime' ? 'primary' : 'clash'}>
+                      <StatusBadge
+                        tone={
+                          item.kind === 'anime' ? 'primary' : item.kind === 'video' ? 'ok' : 'clash'
+                        }
+                      >
                         {KIND_LABEL[item.kind]}
                       </StatusBadge>
                     </td>
                     <td className="font-mono-tech px-3 py-2.5 text-[var(--text-muted)]">
                       {describeMedia(item)}
                     </td>
-                    <td className="font-mono-tech px-3 py-2.5">
-                      {item.bangumiSubjectId === null ? (
-                        <span className="text-[var(--text-muted)]">未绑定</span>
-                      ) : (
-                        <StatusBadge tone="clash">#{item.bangumiSubjectId}</StatusBadge>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      {statusLabel(item.kind, item.collectionStatus) ? (
-                        <StatusBadge tone="warn">
-                          {statusLabel(item.kind, item.collectionStatus)}
-                        </StatusBadge>
-                      ) : (
-                        <span className="text-[var(--text-muted)]">—</span>
-                      )}
-                    </td>
+                    {item.kind !== 'video' && (
+                      <>
+                        <td className="font-mono-tech px-3 py-2.5">
+                          {item.bangumiSubjectId === null ? (
+                            <span className="text-[var(--text-muted)]">未绑定</span>
+                          ) : (
+                            <StatusBadge tone="clash">#{item.bangumiSubjectId}</StatusBadge>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {statusLabel(item.kind, item.collectionStatus) ? (
+                            <StatusBadge tone="warn">
+                              {statusLabel(item.kind, item.collectionStatus)}
+                            </StatusBadge>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </>
+                    )}
                     <td
                       className="font-mono-tech max-w-[220px] truncate px-3 py-2.5 text-[var(--text-muted)]"
                       title={item.folderPath}
@@ -928,7 +1065,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
                       onClick={(event) => event.stopPropagation()}
                     >
                       <div className="inline-flex items-center gap-1.5">
-                        {item.kind === 'anime' ? (
+                        {item.kind !== 'game' ? (
                           <>
                             <button
                               type="button"
@@ -972,6 +1109,7 @@ export default function LibraryPage({ version, presetShortcut, onOpen, onConfigu
           title={picking.title}
           onClose={() => setPicking(null)}
           onPlayed={() => setNotice(`已开始播放《${picking.title}》`)}
+          onPlayEmbedded={(id) => onOpenPlayer(id)}
         />
       )}
 

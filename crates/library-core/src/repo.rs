@@ -9,7 +9,7 @@ use crate::time::now_iso8601;
 
 pub(crate) const ITEM_COLUMNS: &str =
     "id, kind, title, bangumi_subject_id, folder_path, created_at, updated_at, \
-     collection_status, rating, collection_updated_at, file_filter, nsfw";
+     collection_status, rating, collection_updated_at, file_filter, nsfw, auto_next";
 
 /// 条目仓储接口。
 ///
@@ -38,6 +38,9 @@ pub trait LibraryRepository: Send + Sync {
 
     /// 设置成人内容标记（0004 迁移）。
     fn set_nsfw(&self, id: &str, state: NsfwState) -> Result<LibraryItem>;
+
+    /// 设置条目级自动连播覆盖（0010 迁移）；None 表示跟随类型默认。
+    fn set_auto_next(&self, id: &str, auto_next: Option<bool>) -> Result<LibraryItem>;
 
     /// 删除条目记录（仅数据库，不动磁盘文件）。关联 progress / game_binding_index 由外键级联清理。
     fn delete_item(&self, id: &str) -> Result<()>;
@@ -89,6 +92,7 @@ pub(crate) fn map_item(row: &Row<'_>) -> rusqlite::Result<LibraryItem> {
         collection_updated_at: row.get(9)?,
         file_filter: row.get(10)?,
         nsfw: NsfwState::parse(&row.get::<_, String>(11)?),
+        auto_next: row.get::<_, Option<i64>>(12)?.map(|value| value != 0),
     })
 }
 
@@ -239,6 +243,20 @@ impl LibraryRepository for SqliteRepository {
                  SET collection_status = ?2, rating = ?3, collection_updated_at = ?4, updated_at = ?5
                  WHERE id = ?1",
                 params![id, collection_status, rating, now, now],
+            )?;
+            if affected == 0 {
+                return Err(CoreError::ItemNotFound(id.to_owned()));
+            }
+            Self::fetch(conn, id)
+        })
+    }
+
+    fn set_auto_next(&self, id: &str, auto_next: Option<bool>) -> Result<LibraryItem> {
+        let now = now_iso8601();
+        self.db.with_conn(|conn| {
+            let affected = conn.execute(
+                "UPDATE library_item SET auto_next = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, auto_next.map(i64::from), now],
             )?;
             if affected == 0 {
                 return Err(CoreError::ItemNotFound(id.to_owned()));

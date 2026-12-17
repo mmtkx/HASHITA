@@ -15,6 +15,12 @@ pub mod keys {
     /// 播放器启动参数模板，占位符 `{file}` 与 `{seconds}`。
     pub const PLAYER_ARGS: &str = "player_args";
 
+    /// 播放方式：`embedded`（内嵌 libmpv）/ `external`（外部或系统默认播放器）。
+    pub const PLAYBACK_MODE: &str = "playback_mode";
+
+    /// 独立播放器设置中心（JSON，字段见 `app_services::player_settings`）。
+    pub const PLAYER_SETTINGS: &str = "player_settings";
+
     /// Bangumi OAuth App ID（`client_id`）。
     pub const BANGUMI_CLIENT_ID: &str = "bangumi_client_id";
     /// Bangumi OAuth App Secret（`client_secret`），仅存本机数据库。
@@ -43,6 +49,9 @@ pub mod keys {
 
     /// 是否已经提示过「关窗只是隐藏到托盘」（`1` 已提示）。
     pub const TRAY_HINT_SHOWN: &str = "tray_hint_shown";
+
+    /// 条目详情文件清单的表头显隐/顺序/排序配置（JSON，每个条目库各自保存）。
+    pub const ITEM_FILES_VIEW: &str = "item_files_view";
 }
 
 /// 键值设置存储的抽象。library-core 只负责落库，不做业务校验。
