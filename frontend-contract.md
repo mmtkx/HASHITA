@@ -149,6 +149,7 @@ return () => unlisten();
 | `item_covers` | `ids: string[]` | `Record<string,string>` | 批量取图，只返回已缓存的 |
 | `set_item_nsfw` | `id`, `state: NsfwState` | `ItemSummary` | |
 | `nsfw_candidates` | — | `ItemSummary[]` | 未判定条目，供人工裁定 |
+| `nsfw_items` | — | `ItemCandidate[]` | 全部条目的成人内容标记，只查库、不探测、不受隐藏开关影响 |
 | `rescan_nsfw` | — | `NsfwRescan` | |
 | `clear_items` | `kind?: ItemKind \| null` | `number` | 只删记录，不动文件 |
 | `trash_items` | `ids: string[]` | `BatchDeleteResult` | 移入回收站，逐条结果 |

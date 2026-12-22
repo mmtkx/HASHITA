@@ -1186,6 +1186,11 @@ export function nsfwCandidates(): Promise<ItemSummary[]> {
   return call<ItemSummary[]>('nsfw_candidates');
 }
 
+/** 全部条目及其成人内容标记（设置页「条目管理」用，只查库、不受隐藏开关影响）。 */
+export function nsfwItems(): Promise<ItemCandidate[]> {
+  return call<ItemCandidate[]>('nsfw_items');
+}
+
 /** 用已缓存的元数据重新判定成人内容，不联网。 */
 export function rescanNsfw(): Promise<NsfwRescan> {
   return call<NsfwRescan>('rescan_nsfw');

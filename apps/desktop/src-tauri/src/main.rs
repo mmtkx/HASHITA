@@ -337,6 +337,7 @@ fn main() {
             commands::install_update,
             commands::set_item_nsfw,
             commands::nsfw_candidates,
+            commands::nsfw_items,
             commands::rescan_nsfw,
             commands::app_version,
             commands::save_bangumi_config,

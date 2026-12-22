@@ -4538,6 +4538,21 @@ impl Services {
         Ok(items)
     }
 
+    /// 设置页「成人内容 · 条目管理」用：返回全部条目及其当前标记。
+    ///
+    /// 只查库、不逐条探测目录；不受「隐藏成人内容」开关影响（成人条目也要返回），
+    /// 否则隐藏后无法在管理页里把误判的条目改回正常。
+    pub fn nsfw_items(&self) -> ApiResult<Vec<ItemCandidateDto>> {
+        let mut items: Vec<ItemCandidateDto> = self
+            .repo
+            .list_items(None)?
+            .into_iter()
+            .map(candidate_from)
+            .collect();
+        items.sort_by_key(|item| item.title.to_lowercase());
+        Ok(items)
+    }
+
     /// 用**已缓存**的 subject.json 重新判定成人内容，不联网。
     ///
     /// 只处理「未判定」的条目：人工裁定与已判定的一律不动。
@@ -5473,6 +5488,42 @@ mod tests {
         services.scan().expect("scan");
         let id = services.list_items(None).expect("list")[0].id.clone();
         (show, id)
+    }
+
+    #[test]
+    fn nsfw_items_lists_all_states_and_allows_manual_override() {
+        let base = temp_root("nsfw-items");
+        let services = services(&base);
+        let (_, id) = anime_item(&services, &base);
+
+        let initial = services.nsfw_items().expect("items");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].nsfw, NsfwState::Unknown);
+
+        services
+            .set_item_nsfw(&id, NsfwState::Adult)
+            .expect("adult");
+        assert_eq!(
+            services.nsfw_items().expect("items")[0].nsfw,
+            NsfwState::Adult
+        );
+
+        // 已判定（自动或人工）的条目仍可被改回正常或恢复自动判定。
+        services.set_item_nsfw(&id, NsfwState::Safe).expect("safe");
+        assert_eq!(
+            services.nsfw_items().expect("items")[0].nsfw,
+            NsfwState::Safe
+        );
+
+        services
+            .set_item_nsfw(&id, NsfwState::Unknown)
+            .expect("auto");
+        assert_eq!(
+            services.nsfw_items().expect("items")[0].nsfw,
+            NsfwState::Unknown
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

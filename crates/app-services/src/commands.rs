@@ -798,6 +798,13 @@ pub async fn nsfw_candidates(services: State<'_, Arc<Services>>) -> ApiResult<Ve
     run_blocking(move || services.nsfw_candidates()).await
 }
 
+/// 设置页条目管理用：全部条目及其成人内容标记（不探测目录，不受隐藏开关影响）。
+#[tauri::command]
+pub async fn nsfw_items(services: State<'_, Arc<Services>>) -> ApiResult<Vec<ItemCandidateDto>> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.nsfw_items()).await
+}
+
 /// 用已缓存的元数据重新判定成人内容，不联网。
 #[tauri::command]
 pub async fn rescan_nsfw(services: State<'_, Arc<Services>>) -> ApiResult<NsfwRescanDto> {
