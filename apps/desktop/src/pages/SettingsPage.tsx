@@ -62,6 +62,8 @@ import type { CustomClashTokens, SurfaceMode } from '../theme/themes';
 
 type PickerTarget = 'cache' | 'player' | 'plugin' | 'plugins';
 
+const PROJECT_HOME_URL = 'https://github.com/mmtkx/HASHITA';
+
 const SETTINGS_SECTIONS: {
   group: string;
   items: { key: string; label: string; children?: { key: string; label: string }[] }[];
@@ -619,6 +621,15 @@ export default function SettingsPage({
     }
   }
 
+  async function handleOpenUrl(url: string) {
+    setError(null);
+    try {
+      await openExternal(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleCheckUpdate() {
     setUpdateBusy(true);
     setUpdateError(null);
@@ -804,8 +815,8 @@ export default function SettingsPage({
   }
 
   return (
-    <div className="space-y-4 pb-8">
-      <header className="flex flex-wrap items-end justify-between gap-4">
+    <div className="flex h-full min-h-0 flex-col gap-4">
+      <header className="flex shrink-0 flex-wrap items-end justify-between gap-4">
         <div>
           <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
             <span className="h-2 w-2 bg-[var(--accent-primary)]" />
@@ -845,9 +856,12 @@ export default function SettingsPage({
 
       <MessageBar message={message} onDismiss={dismissMessage} />
 
-      <div className="flex flex-col gap-5 lg:flex-row">
-        {/* 左侧两级分类导航 */}
-        <nav className="w-full shrink-0 space-y-4 lg:w-52" aria-label="设置分类">
+      <div className="flex min-h-0 flex-1 flex-col gap-5 lg:flex-row">
+        {/* 左侧两级分类导航：与右侧内容各自独立滚动 */}
+        <nav
+          className="max-h-48 min-h-0 w-full shrink-0 space-y-4 overflow-y-auto pr-2 pb-1 lg:max-h-none lg:w-52"
+          aria-label="设置分类"
+        >
           {SETTINGS_SECTIONS.map((section) => (
             <div key={section.group} className="space-y-1">
               <div className="font-mono-tech px-2 text-[10px] font-bold tracking-[0.18em] text-[var(--text-muted)] uppercase">
@@ -908,8 +922,8 @@ export default function SettingsPage({
           ))}
         </nav>
 
-        {/* 右侧区块内容 */}
-        <div className="min-w-0 flex-1 space-y-4">
+        {/* 右侧区块内容：独立滚动 */}
+        <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto pr-2 pb-4">
           {activeSection === 'roots' && (
             <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
               <div>
@@ -1786,6 +1800,19 @@ export default function SettingsPage({
                     : '正在准备下载…'}
                 </p>
               )}
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2.5 text-xs">
+                <span className="text-[var(--text-muted)]">
+                  项目主页、使用说明与问题反馈都在 GitHub 仓库。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenUrl(PROJECT_HOME_URL)}
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  前往 GitHub 仓库
+                </button>
+              </div>
               {update?.hasUpdate && update.notes && (
                 <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
                   {update.notes}
