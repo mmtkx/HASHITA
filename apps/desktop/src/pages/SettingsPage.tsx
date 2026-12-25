@@ -50,6 +50,7 @@ import {
   type UpdateProgress,
 } from '../api';
 import ExePicker from '../components/ExePicker';
+import NsfwItemManager from '../components/NsfwItemManager';
 import PlayerSettingsCenter from '../components/player/PlayerSettingsCenter';
 import MessageBar from '../components/MessageBar';
 import type { MessageContent } from '../components/MessageBar';
@@ -61,7 +62,12 @@ import type { CustomClashTokens, SurfaceMode } from '../theme/themes';
 
 type PickerTarget = 'cache' | 'player' | 'plugin' | 'plugins';
 
-const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[] }[] = [
+const PROJECT_HOME_URL = 'https://github.com/mmtkx/HASHITA';
+
+const SETTINGS_SECTIONS: {
+  group: string;
+  items: { key: string; label: string; children?: { key: string; label: string }[] }[];
+}[] = [
   {
     group: '资源与缓存',
     items: [
@@ -82,7 +88,7 @@ const SETTINGS_SECTIONS: { group: string; items: { key: string; label: string }[
     group: '界面与内容',
     items: [
       { key: 'theme', label: '和色主题' },
-      { key: 'nsfw', label: '成人内容' },
+      { key: 'nsfw', label: '成人内容', children: [{ key: 'nsfw-items', label: '条目管理' }] },
       { key: 'window', label: '窗口与托盘' },
     ],
   },
@@ -615,6 +621,15 @@ export default function SettingsPage({
     }
   }
 
+  async function handleOpenUrl(url: string) {
+    setError(null);
+    try {
+      await openExternal(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleCheckUpdate() {
     setUpdateBusy(true);
     setUpdateError(null);
@@ -800,8 +815,8 @@ export default function SettingsPage({
   }
 
   return (
-    <div className="space-y-4 pb-8">
-      <header className="flex flex-wrap items-end justify-between gap-4">
+    <div className="flex h-full min-h-0 flex-col gap-4">
+      <header className="flex shrink-0 flex-wrap items-end justify-between gap-4">
         <div>
           <div className="font-mono-tech flex items-center gap-2 text-[11px] font-bold tracking-[0.2em] text-[var(--accent-secondary)] uppercase">
             <span className="h-2 w-2 bg-[var(--accent-primary)]" />
@@ -841,9 +856,12 @@ export default function SettingsPage({
 
       <MessageBar message={message} onDismiss={dismissMessage} />
 
-      <div className="flex flex-col gap-5 lg:flex-row">
-        {/* 左侧两级分类导航 */}
-        <nav className="w-full shrink-0 space-y-4 lg:w-52" aria-label="设置分类">
+      <div className="flex min-h-0 flex-1 flex-col gap-5 lg:flex-row">
+        {/* 左侧两级分类导航：与右侧内容各自独立滚动 */}
+        <nav
+          className="max-h-48 min-h-0 w-full shrink-0 space-y-4 overflow-y-auto pr-2 pb-1 lg:max-h-none lg:w-52"
+          aria-label="设置分类"
+        >
           {SETTINGS_SECTIONS.map((section) => (
             <div key={section.group} className="space-y-1">
               <div className="font-mono-tech px-2 text-[10px] font-bold tracking-[0.18em] text-[var(--text-muted)] uppercase">
@@ -852,32 +870,60 @@ export default function SettingsPage({
               {section.items.map((item) => {
                 const active = activeSection === item.key;
                 return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => setActiveSection(item.key)}
-                    className={`clip-chamfer-sm relative flex w-full items-center px-3 py-2 text-left text-xs font-bold transition ${
-                      active
-                        ? 'bg-[var(--accent-secondary-soft)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {active && (
-                      <span
-                        aria-hidden
-                        className="absolute top-1.5 bottom-1.5 left-0 w-1 bg-[var(--accent-secondary)]"
-                      />
+                  <div key={item.key}>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection(item.key)}
+                      className={`clip-chamfer-sm relative flex w-full items-center px-3 py-2 text-left text-xs font-bold transition ${
+                        active
+                          ? 'bg-[var(--accent-secondary-soft)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {active && (
+                        <span
+                          aria-hidden
+                          className="absolute top-1.5 bottom-1.5 left-0 w-1 bg-[var(--accent-secondary)]"
+                        />
+                      )}
+                      <span className="pl-1.5">{item.label}</span>
+                    </button>
+                    {item.children && item.children.length > 0 && (
+                      <div className="mt-0.5 ml-4 space-y-0.5 border-l border-[var(--border-subtle)] pl-1.5">
+                        {item.children.map((child) => {
+                          const childActive = activeSection === child.key;
+                          return (
+                            <button
+                              key={child.key}
+                              type="button"
+                              onClick={() => setActiveSection(child.key)}
+                              className={`clip-chamfer-sm relative flex w-full items-center px-2.5 py-1.5 text-left text-[11px] font-bold transition ${
+                                childActive
+                                  ? 'bg-[var(--accent-secondary-soft)] text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {childActive && (
+                                <span
+                                  aria-hidden
+                                  className="absolute top-1.5 bottom-1.5 left-0 w-0.5 bg-[var(--accent-secondary)]"
+                                />
+                              )}
+                              <span className="pl-1">{child.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
-                    <span className="pl-1.5">{item.label}</span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
           ))}
         </nav>
 
-        {/* 右侧区块内容 */}
-        <div className="min-w-0 flex-1 space-y-4">
+        {/* 右侧区块内容：独立滚动 */}
+        <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto pr-2 pb-4">
           {activeSection === 'roots' && (
             <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
               <div>
@@ -1454,7 +1500,8 @@ export default function SettingsPage({
               </h2>
               <p className="text-xs leading-relaxed text-[var(--text-muted)]">
                 开启后会隐藏标记为成人内容的条目。判定依据依次是 Bangumi 的 nsfw
-                标记、条目标签与下方人工裁定。尚未判定的条目照常显示。
+                标记、条目标签与下方人工裁定。尚未判定的条目照常显示。已自动判定的条目可在左侧
+                「成人内容 → 条目管理」里随时改判或恢复自动判定。
               </p>
               <div className="flex items-center justify-between gap-4 border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
                 <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1548,6 +1595,8 @@ export default function SettingsPage({
               )}
             </ChamferBox>
           )}
+
+          {activeSection === 'nsfw-items' && <NsfwItemManager />}
 
           {activeSection === 'window' && (
             <ChamferBox cut="md" tone="surface" innerClassName="p-5 space-y-4">
@@ -1751,6 +1800,19 @@ export default function SettingsPage({
                     : '正在准备下载…'}
                 </p>
               )}
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2.5 text-xs">
+                <span className="text-[var(--text-muted)]">
+                  项目主页、使用说明与问题反馈都在 GitHub 仓库。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenUrl(PROJECT_HOME_URL)}
+                  className="clip-chamfer-sm inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-secondary)]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  前往 GitHub 仓库
+                </button>
+              </div>
               {update?.hasUpdate && update.notes && (
                 <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
                   {update.notes}

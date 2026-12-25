@@ -29,6 +29,7 @@ interface Props {
   activeMenu: PlayerMenu | null;
   playlistOpen: boolean;
   onSeek: (seconds: number) => void;
+  onScrub?: (seconds: number) => void;
   onPreview: (seconds: number | null) => void;
   onTogglePlay: () => void;
   onPrevious: () => void;
@@ -53,6 +54,7 @@ export default function PlayerControls({
   activeMenu,
   playlistOpen,
   onSeek,
+  onScrub,
   onPreview,
   onTogglePlay,
   onPrevious,
@@ -109,6 +111,7 @@ export default function PlayerControls({
             chapters={chapters}
             disabled={!canSeek}
             onSeek={onSeek}
+            onScrub={onScrub}
             onPreview={onPreview}
           />
 

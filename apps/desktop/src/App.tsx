@@ -409,8 +409,18 @@ export default function App() {
             onToggleCollapsed={() => setNavCollapsed((value) => !value)}
           />
 
-          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">
-            <div className="mx-auto max-w-[1440px]">
+          <main
+            className={`min-h-0 min-w-0 flex-1 px-6 py-5 ${
+              view.name === 'settings' ? 'overflow-hidden' : 'overflow-y-auto'
+            }`}
+          >
+            <div
+              className={
+                view.name === 'settings'
+                  ? 'mx-auto flex h-full min-h-0 max-w-[1440px] flex-col'
+                  : 'mx-auto max-w-[1440px]'
+              }
+            >
               {view.name === 'library' && (
                 <LibraryPage
                   version={libraryVersion}

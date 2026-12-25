@@ -1,16 +1,139 @@
 // 发布构建不弹控制台窗口；调试构建保留控制台以便看 tracing 输出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use app_services::{bridge, commands, Services};
+use app_services::{bridge, commands, ApiResult, AppError, Services};
+use player_adapter::PlayingSession;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 mod logging;
 #[cfg(windows)]
 mod render_host;
+
+/// 内嵌播放器空闲释放的生命周期协调：generation 变化即取消尚未执行的延迟释放。
+#[derive(Default)]
+struct PlayerLifecycle {
+    generation: AtomicU64,
+    lock: Mutex<()>,
+}
+
+/// 关闭播放器后延迟释放内嵌播放器/渲染器/预览资源的秒数。
+const PLAYER_RELEASE_DELAY_SECS: u64 = 10;
+
+/// 在 UI 线程把内嵌渲染器挂到主窗口（幂等）；引擎/渲染器被空闲释放后再次播放时调用。
+fn attach_embedded_renderer(
+    app: &AppHandle,
+    engine: &Arc<player_adapter::MpvEngine>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let Some(window) = app.get_webview_window("main") else {
+            return Err("找不到主窗口".to_owned());
+        };
+        let engine = Arc::clone(engine);
+        let ui_window = window.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        window
+            .run_on_main_thread(move || {
+                let result = match ui_window.hwnd() {
+                    Ok(hwnd) => render_host::attach(&engine, hwnd.0 as isize),
+                    Err(err) => Err(format!("读取主窗口句柄失败：{err}")),
+                };
+                let _ = tx.send(result);
+            })
+            .map_err(|err| format!("调度渲染器挂载失败：{err}"))?;
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "等待渲染器挂载超时".to_owned())??;
+    }
+    #[cfg(not(windows))]
+    let _ = (app, engine);
+    Ok(())
+}
+
+/// 播放入口包装：内嵌模式下先取消待执行的空闲释放，并在打开文件前恢复引擎与渲染器。
+#[tauri::command]
+async fn play_episode(
+    app: AppHandle,
+    services: State<'_, Arc<Services>>,
+    lifecycle: State<'_, Arc<PlayerLifecycle>>,
+    item_id: String,
+    file_name: String,
+) -> ApiResult<PlayingSession> {
+    let services = Arc::clone(services.inner());
+    let lifecycle = Arc::clone(lifecycle.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        if services.embedded_playback_selected() {
+            let _guard = lifecycle
+                .lock
+                .lock()
+                .map_err(|_| AppError::Internal("播放器生命周期锁不可用".to_owned()))?;
+            lifecycle.generation.fetch_add(1, Ordering::AcqRel);
+            let engine = services.ensure_embedded_engine()?;
+            attach_embedded_renderer(&app, &engine).map_err(AppError::Internal)?;
+            services.play_episode(&item_id, &file_name)
+        } else {
+            services.play_episode(&item_id, &file_name)
+        }
+    })
+    .await
+    .map_err(|err| AppError::Join(err.to_string()))?
+}
+
+/// 关闭播放器时启动 10 秒空闲释放计时；期间重新开始内嵌播放会取消本次释放。
+#[tauri::command]
+fn player_schedule_release(
+    app: AppHandle,
+    services: State<'_, Arc<Services>>,
+    lifecycle: State<'_, Arc<PlayerLifecycle>>,
+) -> Result<(), String> {
+    let services = Arc::clone(services.inner());
+    let lifecycle = Arc::clone(lifecycle.inner());
+    let token = lifecycle.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    std::thread::Builder::new()
+        .name("player-release".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(PLAYER_RELEASE_DELAY_SECS));
+            if lifecycle.generation.load(Ordering::Acquire) != token {
+                return;
+            }
+            let Ok(_guard) = lifecycle.lock.lock() else {
+                return;
+            };
+            if lifecycle.generation.load(Ordering::Acquire) != token {
+                return;
+            }
+            if services.embedded_session_active() {
+                return;
+            }
+            #[cfg(windows)]
+            {
+                let Some(window) = app.get_webview_window("main") else {
+                    return;
+                };
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                if window
+                    .run_on_main_thread(move || {
+                        render_host::detach();
+                        let _ = tx.send(());
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return;
+                }
+            }
+            services.release_embedded_resources();
+        })
+        .map_err(|err| format!("启动播放器空闲释放计时失败：{err}"))?;
+    Ok(())
+}
 
 /// 把主窗口显示出来并置前。托盘左键、托盘菜单都走这里。
 fn show_main_window(app: &AppHandle) {
@@ -215,6 +338,7 @@ fn main() {
             services.spawn_background_tasks();
             let close_services = Arc::clone(&services);
             app.manage(Arc::clone(&services));
+            app.manage(Arc::new(PlayerLifecycle::default()));
 
             // 关闭主窗口：留驻模式下只隐藏窗口并阻止关闭，后台轮询继续跑；
             // 关掉留驻则什么也不做，交给默认行为——最后一个窗口关闭即退出进程。
@@ -277,12 +401,14 @@ fn main() {
             commands::start_game,
             commands::running_games,
             commands::active_sessions,
-            commands::play_episode,
+            play_episode,
+            player_schedule_release,
             commands::play_next_episode,
             commands::player_open,
             commands::player_play,
             commands::player_pause,
             commands::player_stop,
+            commands::player_scrub,
             commands::player_seek,
             commands::player_set_volume,
             commands::player_set_mute,
@@ -337,6 +463,7 @@ fn main() {
             commands::install_update,
             commands::set_item_nsfw,
             commands::nsfw_candidates,
+            commands::nsfw_items,
             commands::rescan_nsfw,
             commands::app_version,
             commands::save_bangumi_config,

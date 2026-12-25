@@ -1129,6 +1129,7 @@ export default function PlayerPage({ itemId, onClose }: Props) {
         }
         playlistOpen={activePanel === 'playlist'}
         onSeek={(seconds) => void player.seek(seconds)}
+        onScrub={(seconds) => player.scrub(seconds)}
         onPreview={setPreviewPosition}
         onTogglePlay={handleTogglePlay}
         onPrevious={handlePrevious}

@@ -28,6 +28,7 @@ enum Message {
     Snapshot {
         media: PathBuf,
         time_seconds: f64,
+        exact: bool,
         reply: SyncSender<Result<Vec<u8>>>,
     },
     Shutdown {
@@ -93,7 +94,9 @@ impl MpvThumbnailer {
     }
 
     /// 截取 `media` 在 `time_seconds` 处的画面（JPEG 字节）。
-    pub fn snapshot(&self, media: &Path, time_seconds: f64) -> Result<Vec<u8>> {
+    ///
+    /// `exact` 为真时精确解码到目标时间；为假时只跳到目标前的最近关键帧（快速预览）。
+    pub fn snapshot(&self, media: &Path, time_seconds: f64, exact: bool) -> Result<Vec<u8>> {
         if !media.is_file() {
             return Err(PlayerError::MediaNotFound(media.to_path_buf()));
         }
@@ -111,6 +114,7 @@ impl MpvThumbnailer {
             .send(Message::Snapshot {
                 media: media.to_path_buf(),
                 time_seconds,
+                exact,
                 reply: reply_tx,
             })
             .map_err(|_| PlayerError::MpvShutdown)?;
@@ -146,7 +150,7 @@ struct ThumbWorker {
 impl ThumbWorker {
     fn new(api: Arc<MpvApi>, shot_path: PathBuf) -> Result<Self> {
         let handle = api.create_handle()?;
-        let options: [(&str, &str); 18] = [
+        let options: [(&str, &str); 20] = [
             ("config", "no"),
             ("terminal", "no"),
             ("msg-level", "all=error"),
@@ -156,6 +160,9 @@ impl ThumbWorker {
             ("pause", "yes"),
             ("keep-open", "no"),
             ("hwdec", "no"),
+            ("vd-lavc-threads", "4"),
+            ("demuxer-max-bytes", "16MiB"),
+            ("cache", "no"),
             ("osc", "no"),
             ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"),
@@ -164,7 +171,6 @@ impl ThumbWorker {
             ("vf", THUMBNAIL_SCALE),
             ("screenshot-format", "jpg"),
             ("screenshot-jpeg-quality", "80"),
-            ("screenshot-sw", "yes"),
         ];
         for (name, value) in options {
             if let Err(err) = api.set_option(handle, name, value) {
@@ -192,9 +198,10 @@ impl ThumbWorker {
                 Ok(Message::Snapshot {
                     media,
                     time_seconds,
+                    exact,
                     reply,
                 }) => {
-                    let _ = reply.send(self.snapshot(&media, time_seconds));
+                    let _ = reply.send(self.snapshot(&media, time_seconds, exact));
                 }
                 Ok(Message::Shutdown { reply }) => {
                     let _ = reply.send(());
@@ -211,7 +218,7 @@ impl ThumbWorker {
         }
     }
 
-    fn snapshot(&mut self, media: &Path, time_seconds: f64) -> Result<Vec<u8>> {
+    fn snapshot(&mut self, media: &Path, time_seconds: f64, exact: bool) -> Result<Vec<u8>> {
         if self.loaded.as_deref() != Some(media) {
             self.loaded = None;
             let mpv_path = media.to_string_lossy().replace('\\', "/");
@@ -227,8 +234,13 @@ impl ThumbWorker {
         }
 
         let target = format!("{time_seconds:.3}");
+        let seek_mode = if exact {
+            "absolute+exact"
+        } else {
+            "absolute+keyframes"
+        };
         self.api
-            .command(self.handle, &["seek", &target, "absolute+exact"])
+            .command(self.handle, &["seek", &target, seek_mode])
             .map_err(|err| err.into_player_error("seek（预览帧）"))?;
         if !self.wait_event(MPV_EVENT_PLAYBACK_RESTART, EVENT_TIMEOUT, true) {
             return Err(PlayerError::MpvInit("预览帧定位超时".to_owned()));

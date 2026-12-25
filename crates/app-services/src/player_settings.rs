@@ -108,8 +108,8 @@ impl Default for PlayerSettings {
             gpu_shader_cache: true,
             gpu_dumb_mode: false,
             framedrop: "vo".to_owned(),
-            demuxer_max_mb: 256,
-            cache_secs: 30,
+            demuxer_max_mb: 64,
+            cache_secs: 15,
             show_perf_monitor: false,
             extra_args: String::new(),
         }
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(map.get("sub-align-y"), Some(&"bottom"));
         assert_eq!(map.get("sub-ass-override"), Some(&"scale"));
         assert_eq!(map.get("volume"), Some(&"100"));
-        assert_eq!(map.get("demuxer-max-bytes"), Some(&"256MiB"));
+        assert_eq!(map.get("demuxer-max-bytes"), Some(&"64MiB"));
         assert!(map.contains_key("alang"));
 
         let mut custom = defaults.clone();

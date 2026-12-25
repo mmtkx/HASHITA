@@ -10,7 +10,9 @@ import {
   playerOpen,
   playerPause,
   playerPlay,
+  playerScrub,
   playerSeek,
+  playerScheduleRelease,
   playerSelectTrack,
   playerSetMute,
   playerSetSpeed,
@@ -36,6 +38,8 @@ interface Options {
 }
 
 const ACTIVE_STATUSES = new Set(['opening', 'playing', 'paused']);
+/// 拖动进度条时主画面实时跳转的最小间隔；忙时只保留最新目标，过快时画面保留上一帧。
+const SCRUB_MIN_INTERVAL_MS = 100;
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -109,6 +113,12 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
   const openSeqRef = useRef(0);
   const seekTimerRef = useRef<number | null>(null);
   const errorTimerRef = useRef<number | null>(null);
+  const scrubPendingRef = useRef<number | null>(null);
+  const scrubBusyRef = useRef(false);
+  const scrubTimerRef = useRef<number | null>(null);
+  const scrubLastStartRef = useRef(0);
+  const scrubInFlightRef = useRef<Promise<void> | null>(null);
+  const scrubRunRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
     onFinishedRef.current = onPlaybackFinished;
@@ -306,6 +316,11 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
         window.clearTimeout(errorTimerRef.current);
         errorTimerRef.current = null;
       }
+      scrubPendingRef.current = null;
+      if (scrubTimerRef.current !== null) {
+        window.clearTimeout(scrubTimerRef.current);
+        scrubTimerRef.current = null;
+      }
     };
   }, [itemId, applySnapshot, applyState, showActionError]);
 
@@ -356,6 +371,44 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     void withSnapshot(() => playerSetMute(!current.muted));
   }, [withSnapshot]);
 
+  // 拖动进度条时让主画面实时跟随：单请求在飞 + 只保留最新目标；拖动过快时保留上一帧等待新图。
+  scrubRunRef.current = () => {
+    if (scrubBusyRef.current) return;
+    const target = scrubPendingRef.current;
+    if (target === null) return;
+    const wait = Math.max(
+      0,
+      SCRUB_MIN_INTERVAL_MS - (performance.now() - scrubLastStartRef.current),
+    );
+    if (scrubTimerRef.current !== null) {
+      window.clearTimeout(scrubTimerRef.current);
+      scrubTimerRef.current = null;
+    }
+    scrubTimerRef.current = window.setTimeout(() => {
+      scrubTimerRef.current = null;
+      if (scrubBusyRef.current) return;
+      const next = scrubPendingRef.current;
+      if (next === null) return;
+      scrubPendingRef.current = null;
+      scrubBusyRef.current = true;
+      scrubLastStartRef.current = performance.now();
+      const request = playerScrub(next).catch(() => undefined);
+      scrubInFlightRef.current = request;
+      void request.finally(() => {
+        scrubBusyRef.current = false;
+        if (scrubInFlightRef.current === request) scrubInFlightRef.current = null;
+        if (!aliveRef.current) return;
+        if (scrubPendingRef.current !== null) scrubRunRef.current();
+      });
+    }, wait);
+  };
+
+  const scrub = useCallback((seconds: number) => {
+    const target = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+    scrubPendingRef.current = target;
+    scrubRunRef.current();
+  }, []);
+
   const seek = useCallback(
     async (seconds: number) => {
       const target = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
@@ -365,6 +418,20 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
         seekTimerRef.current = null;
         if (aliveRef.current) setSeekOverride(null);
       }, 900);
+      // 取消尚未发出的实时跳转，并等待在途请求结束，确保最终 seek 排在后面执行。
+      scrubPendingRef.current = null;
+      if (scrubTimerRef.current !== null) {
+        window.clearTimeout(scrubTimerRef.current);
+        scrubTimerRef.current = null;
+      }
+      const inFlight = scrubInFlightRef.current;
+      if (inFlight) {
+        try {
+          await inFlight;
+        } catch {
+          // 忽略实时跳转失败，继续最终定位
+        }
+      }
       try {
         await playerSeek(target);
       } catch (err) {
@@ -472,6 +539,11 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     } catch {
       // 会话已结束时停止会返回错误，忽略
     }
+    try {
+      await playerScheduleRelease();
+    } catch {
+      // 释放计时启动失败不影响关闭播放器
+    }
     if (aliveRef.current) setSwitching(false);
   }, []);
 
@@ -517,6 +589,7 @@ export function usePlayerState({ itemId, onPlaybackFinished }: Options) {
     pause,
     togglePlay,
     seek,
+    scrub,
     setVolume,
     setMute,
     toggleMute,
