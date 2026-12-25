@@ -45,3 +45,5 @@ handoff.md
 rename-plan.md
 # 功能变更时间线：本地记录，不对外
 functionlog.md
+# 发版说明：仅打包时读取，留在本地不入库
+release-notes/
