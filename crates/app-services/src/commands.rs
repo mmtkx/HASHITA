@@ -219,6 +219,13 @@ pub async fn player_stop(services: State<'_, Arc<Services>>) -> ApiResult<Player
     run_blocking(move || services.player_stop()).await
 }
 
+/// 拖动进度条期间实时跳转主画面（只 seek 引擎，不写进度 / 不重置会话基线）。
+#[tauri::command]
+pub async fn player_scrub(services: State<'_, Arc<Services>>, seconds: f64) -> ApiResult<()> {
+    let services = Arc::clone(services.inner());
+    run_blocking(move || services.player_scrub(seconds)).await
+}
+
 #[tauri::command]
 pub async fn player_seek(
     services: State<'_, Arc<Services>>,
@@ -374,9 +381,10 @@ pub async fn player_get_chapters(
 pub async fn player_preview_frame(
     services: State<'_, Arc<Services>>,
     time_seconds: f64,
+    exact: bool,
 ) -> ApiResult<String> {
     let services = Arc::clone(services.inner());
-    run_blocking(move || services.player_preview_frame(time_seconds)).await
+    run_blocking(move || services.player_preview_frame(time_seconds, exact)).await
 }
 
 /// 扫描系统已安装字体列表（播放器设置中心「字幕字体」下拉选择）。

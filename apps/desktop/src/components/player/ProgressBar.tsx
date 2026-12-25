@@ -9,10 +9,13 @@ interface Props {
   chapters: PlayerChapter[];
   disabled?: boolean;
   onSeek: (seconds: number) => void;
+  onScrub?: (seconds: number) => void;
   onPreview?: (seconds: number | null) => void;
 }
 
-const PREVIEW_MIN_INTERVAL_MS = 80;
+const PREVIEW_MIN_INTERVAL_MS = 50;
+/// 指针停在同一时间点超过该时长后，再补一帧精确 seek 的画面。
+const PREVIEW_EXACT_DELAY_MS = 150;
 
 function chapterAt(
   chapters: PlayerChapter[],
@@ -40,6 +43,7 @@ export default function ProgressBar({
   chapters,
   disabled = false,
   onSeek,
+  onScrub,
   onPreview,
 }: Props) {
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -49,10 +53,12 @@ export default function ProgressBar({
   const [frame, setFrame] = useState<{ time: number; src: string } | null>(null);
 
   const mountedRef = useRef(true);
-  const pendingTimeRef = useRef<number | null>(null);
+  const activeTimeRef = useRef<number | null>(null);
+  const pendingRef = useRef<{ time: number; exact: boolean } | null>(null);
   const runningRef = useRef(false);
   const lastStartRef = useRef(0);
   const timerRef = useRef<number | null>(null);
+  const dwellTimerRef = useRef<number | null>(null);
   const runRef = useRef<() => void>(() => undefined);
 
   const canSeek = !disabled && Number.isFinite(duration) && duration > 0;
@@ -61,42 +67,50 @@ export default function ProgressBar({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      pendingTimeRef.current = null;
+      activeTimeRef.current = null;
+      pendingRef.current = null;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      if (dwellTimerRef.current !== null) {
+        window.clearTimeout(dwellTimerRef.current);
+        dwellTimerRef.current = null;
+      }
     };
   }, []);
 
-  // 串行拉取最新目标时间的预览帧：同一时间只允许一个请求在飞，期间只记最新目标。
+  // 两段式预览：快速移动/悬停只请求关键帧（exact=false，快、省资源）；
+  // 串行拉取：同一时间只允许一个请求在飞，期间只记最新目标。
   runRef.current = () => {
     if (runningRef.current) return;
-    const target = pendingTimeRef.current;
-    if (target === null) return;
+    const request = pendingRef.current;
+    if (request === null) return;
     const now = performance.now();
     const wait = Math.max(0, PREVIEW_MIN_INTERVAL_MS - (now - lastStartRef.current));
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      const next = pendingTimeRef.current;
+      if (runningRef.current) return;
+      const next = pendingRef.current;
       if (next === null) return;
+      pendingRef.current = null;
       runningRef.current = true;
       lastStartRef.current = performance.now();
-      void playerPreviewFrame(next)
+      void playerPreviewFrame(next.time, next.exact)
         .then((src) => {
-          if (mountedRef.current && pendingTimeRef.current !== null) {
-            setFrame({ time: next, src });
+          if (mountedRef.current && activeTimeRef.current !== null) {
+            setFrame({ time: next.time, src });
           }
         })
         .catch(() => undefined)
         .finally(() => {
           runningRef.current = false;
           if (!mountedRef.current) return;
-          const latest = pendingTimeRef.current;
-          if (latest !== null && Math.abs(latest - next) > 0.05) {
-            runRef.current();
-          }
+          if (pendingRef.current !== null) runRef.current();
         });
     }, wait);
   };
@@ -105,15 +119,31 @@ export default function ProgressBar({
 
   useEffect(() => {
     if (!canSeek || activeTime === null) {
-      pendingTimeRef.current = null;
+      activeTimeRef.current = null;
+      pendingRef.current = null;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      if (dwellTimerRef.current !== null) {
+        window.clearTimeout(dwellTimerRef.current);
+        dwellTimerRef.current = null;
+      }
       setFrame(null);
       return;
     }
-    pendingTimeRef.current = activeTime;
+    activeTimeRef.current = activeTime;
+    pendingRef.current = { time: activeTime, exact: false };
+    if (dwellTimerRef.current !== null) {
+      window.clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
+    dwellTimerRef.current = window.setTimeout(() => {
+      dwellTimerRef.current = null;
+      if (!mountedRef.current || activeTimeRef.current === null) return;
+      pendingRef.current = { time: activeTimeRef.current, exact: true };
+      if (!runningRef.current) runRef.current();
+    }, PREVIEW_EXACT_DELAY_MS);
     if (!runningRef.current) runRef.current();
   }, [activeTime, canSeek]);
 
@@ -128,6 +158,7 @@ export default function ProgressBar({
     const next = valueAt(clientX);
     setDragValue(next);
     onPreview?.(next);
+    onScrub?.(next);
   }
 
   function finishDrag(clientX: number | null) {
@@ -135,6 +166,7 @@ export default function ProgressBar({
     draggingRef.current = false;
     const finalValue = clientX === null ? null : valueAt(clientX);
     setDragValue(null);
+    setHoverValue(null);
     onPreview?.(null);
     if (finalValue !== null) onSeek(finalValue);
   }
@@ -144,6 +176,7 @@ export default function ProgressBar({
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     draggingRef.current = true;
+    setHoverValue(null);
     updateDrag(event.clientX);
   }
 
@@ -189,10 +222,7 @@ export default function ProgressBar({
       : null;
   const previewChapter =
     tooltipValue !== null && chapters.length > 0 ? chapterAt(chapters, tooltipValue) : null;
-  const frameSrc =
-    frame !== null && tooltipValue !== null && Math.abs(frame.time - tooltipValue) <= 10
-      ? frame.src
-      : null;
+  const frameSrc = frame?.src ?? null;
 
   return (
     <div
@@ -252,25 +282,19 @@ export default function ProgressBar({
         />
       </div>
 
-      {/* 拖动/悬停预览小窗：章节标题 + 实时画面 + 时间 */}
-      {tooltipRatio !== null && tooltipValue !== null && canSeek && (
+      {/* 拖动/悬停预览小窗：章节标题 + 实时画面 + 时间；帧未就绪时不显示占位块，拖动过快时保留上一帧 */}
+      {tooltipRatio !== null && tooltipValue !== null && canSeek && frameSrc && (
         <div
           className="pointer-events-none absolute bottom-full z-30 mb-2 -translate-x-1/2"
           style={{ left: `clamp(116px, ${tooltipRatio * 100}%, calc(100% - 116px))` }}
         >
           <div className="relative w-[224px] overflow-hidden rounded-[3px] border border-white/25 bg-black shadow-[0_8px_24px_rgba(0,0,0,0.65)]">
-            {frameSrc ? (
-              <img
-                src={frameSrc}
-                alt=""
-                draggable={false}
-                className="block aspect-video w-full object-cover"
-              />
-            ) : (
-              <div className="flex aspect-video w-full items-center justify-center bg-[#0b0d12] font-mono text-[11px] text-white/55">
-                载入预览…
-              </div>
-            )}
+            <img
+              src={frameSrc}
+              alt=""
+              draggable={false}
+              className="block aspect-video w-full object-cover"
+            />
             <div className="pointer-events-none absolute inset-0 flex flex-col justify-between bg-gradient-to-b from-black/45 via-transparent to-black/55 p-1.5">
               <div className="truncate text-center text-[13px] font-bold text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.95)]">
                 {previewChapter ? previewChapter.chapter.title : '\u00a0'}

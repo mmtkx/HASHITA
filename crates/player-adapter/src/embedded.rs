@@ -55,16 +55,14 @@ impl EmbeddedMpvAdapter {
             .unwrap_or(false)
     }
 
-    /// 替换引擎启动配置；只在引擎尚未初始化时生效（已运行的引擎通过属性即时更新设置）。
+    /// 替换引擎启动配置；已运行的引擎通过属性即时更新设置，但这里也保存一份，
+    /// 供关闭播放后延迟释放、下次重建引擎时使用最新配置。
     ///
     /// 锁顺序与 `ensure_engine` 保持一致（先 engine 再 config），避免并发初始化/保存设置死锁。
     pub fn configure(&self, config: MpvConfig) {
-        let Ok(engine_guard) = self.engine.lock() else {
+        let Ok(_engine_guard) = self.engine.lock() else {
             return;
         };
-        if engine_guard.is_some() {
-            return;
-        }
         if let Ok(mut config_guard) = self.config.lock() {
             *config_guard = config;
         }

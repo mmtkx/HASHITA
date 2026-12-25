@@ -457,6 +457,16 @@ export function playerStop(): Promise<PlayerState> {
   return call<PlayerState>('player_stop');
 }
 
+/** 关闭播放器后启动空闲释放计时；期间重新开始内嵌播放会自动取消释放。 */
+export function playerScheduleRelease(): Promise<void> {
+  return call<void>('player_schedule_release');
+}
+
+/** 拖动进度条期间实时跳转主画面（只 seek 引擎，不写进度；松手后仍走 playerSeek）。 */
+export function playerScrub(seconds: number): Promise<void> {
+  return call<void>('player_scrub', { seconds });
+}
+
 export function playerSeek(seconds: number): Promise<PlayerState> {
   return call<PlayerState>('player_seek', { seconds });
 }
@@ -609,9 +619,12 @@ export function playerGetChapters(): Promise<PlayerChapter[]> {
   return call<PlayerChapter[]>('player_get_chapters');
 }
 
-/** 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。 */
-export function playerPreviewFrame(timeSeconds: number): Promise<string> {
-  return call<string>('player_preview_frame', { timeSeconds });
+/**
+ * 截取当前播放文件在指定时间点的画面（JPEG data URL），用于进度条拖动预览。
+ * exact=false 时跳到最近关键帧（快速预览），exact=true 时精确解码到目标时间。
+ */
+export function playerPreviewFrame(timeSeconds: number, exact: boolean): Promise<string> {
+  return call<string>('player_preview_frame', { timeSeconds, exact });
 }
 
 export function listSystemFonts(): Promise<string[]> {
