@@ -47,3 +47,5 @@ rename-plan.md
 functionlog.md
 # 发版说明：仅打包时读取，留在本地不入库
 release-notes/
+# 前端接口契约：开发协作用，留在本地不入库
+frontend-contract.md
